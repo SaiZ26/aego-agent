@@ -129,15 +129,29 @@ validate wiring. A tiny example input lives in `examples/tpj_test100/`
 └── pipeline.log
 ```
 
-## External PPI inference API
+## External PPI prediction model
 
-Stage 2 scores all gene pairs with an external PPI inference service hosted at
-**`https://yanglab.hzau.edu.cn/test_ppi`** (Yang lab, Huazhong Agricultural
-University). Access requires a key issued by the service maintainers; a direct
-IP deployment with additional genomes (e.g. *T. aestivum* IWGSC RefSeq v1.1)
-is available on request. Configure via `.api_keys` (see above),
-`PPI_API_URL`/`PPI_API_KEY`, or `--api_url`/`--api_key`. A self-contained
-client demo: `python main/agents/GenePrioritizer_Agent/1_Gene_PPI/client_example.py`.
+Stage 2 scores all within-theme gene pairs with **ESMAraPPI**, a plant
+protein–protein interaction (PPI) prediction model built on a pre-trained
+protein language model. ESMAraPPI embeds each protein sequence with the
+pretrained **ESM-1b** language model and classifies the pair with a
+multilayer-perceptron (MLP) head, returning a continuous interaction score
+per gene pair. Predictions are sequence-based rather than
+database-curated, so every pair receives a score even without prior
+experimental evidence (i.e. **not** a STRING/BioGRID-derived network).
+
+> Zhou K, Lei C, Zheng J, Huang Y, Zhang Z. Pre-trained protein language
+> model sheds new light on the prediction of Arabidopsis protein–protein
+> interactions. *Plant Methods* 2023;19:141.
+> https://doi.org/10.1186/s13007-023-01119-6 (ESMAraPPI: ESM-1b embeddings
+> + MLP classifier)
+
+The model is served as a GPU inference API. Access requires a key issued by
+the service maintainers; a direct IP deployment with additional genomes
+(e.g. *T. aestivum* IWGSC RefSeq v1.1) is available on request. Configure
+via `.api_keys` (see above), `PPI_API_URL`/`PPI_API_KEY`, or
+`--api_url`/`--api_key`. A self-contained client demo:
+`python main/agents/GenePrioritizer_Agent/1_Gene_PPI/client_example.py`.
 
 TLS note: the https endpoint serves a leaf certificate without the
 intermediate chain. The client keeps **strict verification on by default** and
