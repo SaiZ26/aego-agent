@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""InputParse_Agent 单元测试 (LLM 用 monkeypatch mock, 不联网)。
+"""InputParse_Agent unit tests (LLM mocked via monkeypatch, no network).
 
-运行: python -m pytest main/agents/InputParse_Agent/tests -q
+Run: python -m pytest main/agents/InputParse_Agent/tests -q
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "1_Detect_extract")
 import input_profiler as ip  # noqa: E402
 
 
-# ---------- 构造输入 ----------
+# ---------- build inputs ----------
 def write_csv(path: Path, rows: list[list[str]], delim: str = ",") -> Path:
     path.write_text("\n".join(delim.join(r) for r in rows) + "\n", encoding="utf-8")
     return path
@@ -29,7 +29,7 @@ DE_ROWS = [
     ["AT3G50480", "HR4", "HOMOLOG OF RPW8 4", "10.04", "1.1e-09"],
     ["AT3G54530", "", "hypothetical protein", "-2.5", "1.9e-07"],
     ["AT1G18830", "", "", "0.3", "0.5"],
-    ["AT3G50480", "HR4", "HOMOLOG OF RPW8 4", "10.04", "1.1e-09"],  # 重复基因
+    ["AT3G50480", "HR4", "HOMOLOG OF RPW8 4", "10.04", "1.1e-09"],  # duplicate gene
 ]
 
 
@@ -52,14 +52,14 @@ def patch_llm(monkeypatch, result: dict, calls: list = None):
     monkeypatch.setattr(ip, "judge_by_llm", fake)
 
 
-# ---------- 快路径 ----------
+# ---------- fast paths ----------
 def test_single_column_no_header(tmp_path):
     src = write_csv(tmp_path / "genes.csv", [["AT1G18830"], ["AT3G50480"], ["AT3G50480"]])
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["detection"]["final"]["input_type"] == "gene_only"
     assert m["detection"]["resolution"] == "single_column"
     genes = [r[0] for r in list(csv.reader(open(m["outputs"]["genes_csv"])))][1:]
-    assert genes == ["AT1G18830", "AT3G50480"]      # 去重保序
+    assert genes == ["AT1G18830", "AT3G50480"]      # dedup, order preserved
 
 
 def test_single_column_with_header(tmp_path):
@@ -70,7 +70,7 @@ def test_single_column_with_header(tmp_path):
 
 
 def test_multi_column_no_signal(tmp_path, monkeypatch):
-    # 基因列不在第一列 (h2o2 key-genes 格式); LLM 不应被调用
+    # Gene column not in the first column (h2o2 key-genes format); the LLM should not be called
     calls: list = []
     patch_llm(monkeypatch, llm_reply(None, "error"), calls)
     src = write_csv(tmp_path / "kg.csv", [
@@ -87,14 +87,14 @@ def test_multi_column_no_signal(tmp_path, monkeypatch):
     assert genes == ["AT1G77120", "AT2G46680"]
 
 
-# ---------- 完整通道 ----------
+# ---------- full pipeline ----------
 def test_de_table_case_format(tmp_path, monkeypatch):
     calls: list = []
     patch_llm(monkeypatch, llm_reply({
         "input_type": "de", "gene_col": "GeneID",
         "logfc_col": "erfVII vs WT (Hypo)_FC",
         "padj_col": "erfVII vs WT (Hypo)_FDR",
-        "expr_cols": [], "confidence": 0.95, "reason": "FC/FDR 命名"}), calls)
+        "expr_cols": [], "confidence": 0.95, "reason": "FC/FDR naming"}), calls)
     write_csv(tmp_path / "erfVII.csv", [DE_HEADER, *DE_ROWS])
     m = ip.profile_input(tmp_path / "erfVII.csv", log=lambda *_: None)
     assert m["detection"]["resolution"] == "agree"
@@ -102,7 +102,7 @@ def test_de_table_case_format(tmp_path, monkeypatch):
     assert m["stats"]["n_unique_genes"] == 3
     assert m["stats"]["n_up"] == 2 and m["stats"]["n_down"] == 1
     rows = list(csv.reader(open(m["outputs"]["de_table"])))
-    assert rows[0][:3] == ["gene", "logFC", "padj"]  # 规范列名在前, 其余列原样保留
+    assert rows[0][:3] == ["gene", "logFC", "padj"]  # canonical columns first, remaining columns kept verbatim
     assert "Gene Name" in rows[0] and "Description" in rows[0]
     assert rows[1][:3] == ["AT3G50480", "10.04", "1.1e-09"]
     genes = list(csv.reader(open(m["outputs"]["genes_csv"])))
@@ -110,7 +110,7 @@ def test_de_table_case_format(tmp_path, monkeypatch):
 
 
 def test_llm_override_valid(tmp_path, monkeypatch):
-    # LLM 补充代码漏判的表达量列
+    # LLM supplements an abundance column the code missed
     src = write_csv(tmp_path / "weird.csv", [
         ["gene", "logFC", "ratio_vs_wt"],
         ["G1", "1.5", "120.5"],
@@ -119,7 +119,7 @@ def test_llm_override_valid(tmp_path, monkeypatch):
     patch_llm(monkeypatch, llm_reply({
         "input_type": "de", "gene_col": "gene", "logfc_col": "logFC",
         "padj_col": None, "expr_cols": ["ratio_vs_wt"], "confidence": 0.8,
-        "reason": "ratio 列数值全正, 应为表达量"}))
+        "reason": "ratio column values all positive, should be abundance"}))
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["detection"]["resolution"] == "llm_override"
     assert m["detection"]["final"]["expr_cols"] == ["ratio_vs_wt"]
@@ -128,7 +128,7 @@ def test_llm_override_valid(tmp_path, monkeypatch):
 
 
 def test_llm_override_invalid_falls_back(tmp_path, monkeypatch):
-    # LLM 把文本列指认为 logFC → 校验失败 → 回退代码结果
+    # LLM points a text column out as logFC -> validation fails -> falls back to code result
     src = write_csv(tmp_path / "weird.csv", [
         ["gene", "logFC", "note"],
         ["G1", "1.5", "up"],
@@ -136,11 +136,11 @@ def test_llm_override_invalid_falls_back(tmp_path, monkeypatch):
     ])
     patch_llm(monkeypatch, llm_reply({
         "input_type": "de", "gene_col": "gene", "logfc_col": "note",
-        "padj_col": None, "expr_cols": [], "confidence": 0.9, "reason": "误判"}))
+        "padj_col": None, "expr_cols": [], "confidence": 0.9, "reason": "misjudged"}))
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["detection"]["final"]["logfc_col"] == "logFC"
     header = list(csv.reader(open(m["outputs"]["de_table"])))[0]
-    assert "note" in header                          # 非法列只被丢弃, 原样保留
+    assert "note" in header                          # invalid column only dropped from roles, kept verbatim
 
 
 def test_llm_unavailable_code_only(de_csv, monkeypatch):
@@ -165,7 +165,7 @@ def test_expression_table(tmp_path, monkeypatch):
     ])
     patch_llm(monkeypatch, llm_reply({
         "input_type": "expression", "gene_col": "gene", "logfc_col": None,
-        "padj_col": "padj", "expr_cols": ["baseMean"], "confidence": 0.9, "reason": "全正"}))
+        "padj_col": "padj", "expr_cols": ["baseMean"], "confidence": 0.9, "reason": "all positive"}))
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["detection"]["final"]["input_type"] == "expression"
     rows = list(csv.reader(open(m["outputs"]["expression_table"])))
@@ -184,7 +184,7 @@ def test_multiple_logfc_first_taken(tmp_path, monkeypatch):
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["detection"]["final"]["logfc_col"] == "d1_FC"
     rows = list(csv.reader(open(m["outputs"]["de_table"])))
-    assert rows[0] == ["gene", "logFC", "d2_FC"]     # 其余 logFC 列原样保留
+    assert rows[0] == ["gene", "logFC", "d2_FC"]     # remaining logFC columns kept verbatim
 
 
 def test_tab_delimited(tmp_path, monkeypatch):
@@ -195,7 +195,7 @@ def test_tab_delimited(tmp_path, monkeypatch):
     assert m["detection"]["final"]["input_type"] == "de"
 
 
-# ---------- 缓存 / 手动覆盖 / 边界 ----------
+# ---------- cache / manual override / edge cases ----------
 def test_cache_hit_and_force(tmp_path, monkeypatch):
     src = write_csv(tmp_path / "erfVII.csv", [DE_HEADER, *DE_ROWS])
     calls = {"n": 0}
@@ -206,9 +206,9 @@ def test_cache_hit_and_force(tmp_path, monkeypatch):
         return llm_reply(None, "error")
     monkeypatch.setattr(ip, "judge_by_llm", counting)
     ip.profile_input(src, log=lambda *_: None)
-    ip.profile_input(src, log=lambda *_: None)       # 第二次应命中缓存
+    ip.profile_input(src, log=lambda *_: None)       # second call should hit the cache
     assert calls["n"] == 1
-    m = ip.profile_input(src, force=True, log=lambda *_: None)  # force 重算
+    m = ip.profile_input(src, force=True, log=lambda *_: None)  # force recompute
     assert calls["n"] == 2 and m["detection"]["resolution"] == "code_only"
 
 
@@ -216,7 +216,7 @@ def test_cache_invalidated_by_content_change(tmp_path, monkeypatch):
     patch_llm(monkeypatch, llm_reply(None, "error"))
     src = write_csv(tmp_path / "x.csv", [["gene"], ["G1"]])
     ip.profile_input(src, log=lambda *_: None)
-    write_csv(src, [["gene"], ["G1"], ["G2"]])       # 内容变化 → 缓存失效
+    write_csv(src, [["gene"], ["G1"], ["G2"]])       # content changed -> cache invalidated
     m = ip.profile_input(src, log=lambda *_: None)
     assert m["stats"]["n_unique_genes"] == 2
 
@@ -241,12 +241,12 @@ def test_empty_and_missing(tmp_path):
         ip.profile_input(tmp_path / "nope.csv", log=lambda *_: None)
     empty = tmp_path / "empty.csv"
     empty.write_text("\n\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="为空"):
+    with pytest.raises(ValueError, match="empty"):
         ip.profile_input(empty, log=lambda *_: None)
 
 
 def test_real_llm_reply_contract(de_csv, monkeypatch):
-    """_roles_from_reply: 列名大小写/空白容错 + 表头不存在列被拒。"""
+    """_roles_from_reply: case/whitespace tolerance for column names + unknown header columns rejected."""
     profiles = ip.column_profiles(ip.read_table(de_csv)[0], True)[1]
     name_map = {ip._norm(p.name): p for p in profiles}
     roles, notes = ip._roles_from_reply({
@@ -257,4 +257,4 @@ def test_real_llm_reply_contract(de_csv, monkeypatch):
     assert roles.logfc_col == "erfVII vs WT (Hypo)_FC"
     assert roles.padj_col is None and not roles.expr_cols
     assert len(notes) == 2
-    assert json.dumps(roles.as_dict())               # 可序列化
+    assert json.dumps(roles.as_dict())               # serializable

@@ -1,199 +1,197 @@
-# gene_direction_predict.py 详细文档
+# gene_direction_predict.py Detailed Documentation
 
-> 基因表型方向预测（直接判定版 v4.1，重写自 v4 规则引擎）
-> 脚本路径：`main/agents/Mechanism_Agent/gene_direction_predict.py`（约 1934 行）
-> 版本常量：`SCRIPT_VERSION = 4.1.0`，`PROMPT_VERSION = 1`，`LLM_CACHE_VERSION = 8`
-> 依赖：`requests`（标准库之外的唯一第三方依赖）、`ThreadPoolExecutor` 并行判定
+> Gene-to-phenotype direction prediction (direct judgment edition v4.1, rewritten from the v4 rule engine)
+> Script path: `main/agents/Mechanism_Agent/gene_direction_predict.py` (~1934 lines)
+> Version constants: `SCRIPT_VERSION = 4.1.0`, `PROMPT_VERSION = 1`, `LLM_CACHE_VERSION = 8`
+> Dependencies: `requests` (the only third-party dependency beyond the standard library), `ThreadPoolExecutor` for parallel judgment
 
-## 一、概述与目标
+## 1. Overview and Goals
 
-本脚本判断每个候选基因对目标表型（默认：甘蓝型油菜 *Brassica napus* 对核盘菌
-*Sclerotinia sclerotiorum* 的抗性，即菌核病抗性 SSR）的**作用方向**：
+This script determines the **direction of effect** of each candidate gene on the target phenotype (default: resistance of *Brassica napus* to *Sclerotinia sclerotiorum*, i.e. sclerotinia stem rot resistance, SSR):
 
-| direction | 含义 |
+| direction | Meaning |
 |---|---|
-| `positive` | 基因功能或表达增强 → 抗性增强（抗病） |
-| `negative` | 基因功能或表达增强 → 抗性减弱 / 感病性增强 |
-| `unknown` | 证据不足 / 证据冲突 / 跨物种不确定（正常结论，不强行判定） |
+| `positive` | Enhanced gene function or expression → increased resistance (disease-resistant) |
+| `negative` | Enhanced gene function or expression → reduced resistance / increased susceptibility |
+| `unknown` | Insufficient evidence / conflicting evidence / cross-species uncertainty (a normal outcome; no forced judgment) |
 
-设计原则：**程序做硬过滤，LLM 做软判定，三层校验防幻觉**。程序先以确定性规则
-剔除无关文献，LLM 只阅读幸存文献并输出可验证的结构化结论（quote 必须逐字
-摘自原文），缓存与一致性复核进一步保证可复现性。
+Design principle: **the program performs hard filtering, the LLM performs soft judgment, and three-layer validation guards against hallucination**. The program first uses deterministic rules to discard irrelevant literature; the LLM only reads the surviving papers and outputs verifiable structured conclusions (quotes must be copied verbatim from the source text). Caching and consistency re-checks further guarantee reproducibility.
 
-## 二、端到端流程
+## 2. End-to-End Flow
 
 ```mermaid
 flowchart TD
-    A[解析参数 / 自测] --> B[加载 9 类输入]
-    B --> C[构建 universe 与 symbol/别名]
-    C --> D[同源组分组 at_gene_id / symbol 基名]
-    D --> E[文献收集 collect_papers + homolog_papers_for]
-    E --> F[四步过滤]
-    F -->|无文献| G1[unknown/no_literature]
-    F -->|主语不命中| G2[unknown/subject_filtered]
-    F -->|无表型语境| G3[unknown/phenotype_filtered]
-    F -->|通过| H[build_gene_bundle + prompt 预算]
-    H --> I[渲染 prompt 写 prompts.jsonl]
-    I --> J{LLM 可用?}
-    J -->|否| K[unknown/llm_disabled]
-    J -->|是| L[ThreadPool 并行 judge_gene + 缓存]
-    L --> M[validate_judgement 校验 / 反馈重试]
-    M --> N{一致性复核?}
-    N -->|unstable| O[改写 unknown + flag unstable]
-    N -->|stable/未启用| P[组装 CSV/JSON 输出 + 统计]
+    A[Parse arguments / self-test] --> B[Load 9 input sources]
+    B --> C[Build universe and symbols/aliases]
+    C --> D[Homology grouping by at_gene_id / symbol base name]
+    D --> E[Collect papers: collect_papers + homolog_papers_for]
+    E --> F[Four-step filtering]
+    F -->|No papers| G1[unknown/no_literature]
+    F -->|No subject hit| G2[unknown/subject_filtered]
+    F -->|No phenotype context| G3[unknown/phenotype_filtered]
+    F -->|Pass| H[build_gene_bundle + prompt budget]
+    H --> I[Render prompts, write prompts.jsonl]
+    I --> J{LLM available?}
+    J -->|No| K[unknown/llm_disabled]
+    J -->|Yes| L[ThreadPool parallel judge_gene + cache]
+    L --> M[validate_judgement validation / feedback retry]
+    M --> N{Consistency re-check?}
+    N -->|unstable| O[Rewrite to unknown + flag unstable]
+    N -->|stable/disabled| P[Assemble CSV/JSON output + stats]
 ```
 
-### 四步过滤详解（L1734–1800）
+### Four-Step Filtering Details (L1734–1800)
 
-1. **文献有无过滤**：基因自身与同源组均无任何检索文献 → 剔除
-   （`filter_stage = no_literature`）
-2. **主语过滤**（`paper_subject_match`）：每篇文献做完整词匹配——
-   - 本基因别名命中 → `self`
-   - 同源组成员别名命中 → `homolog`
-   - relation = direct 兜底 → `self`
-   - 否则 → `none`（剔除；全部剔除 → `subject_filtered`）
-3. **表型过滤**（`paper_phenotype_ctx`）：按 profile 词表检测语境，
-   优先级 `unrelated > target > related > general > unknown`；
-   仅保留 target/related/general，全部剔除 → `phenotype_filtered`
-4. **Agent 判定**：幸存文献 + 程序预标注 + 基因辅助信息交给 LLM，
-   不划分证据等级，直接输出 direction
+1. **Literature presence filter**: no retrieved papers for the gene itself or its homology group → discard
+   (`filter_stage = no_literature`)
+2. **Subject filter** (`paper_subject_match`): full-word matching on each paper —
+   - Alias of this gene hits → `self`
+   - Alias of a homology-group member hits → `homolog`
+   - relation = direct fallback → `self`
+   - Otherwise → `none` (discarded; if all discarded → `subject_filtered`)
+3. **Phenotype filter** (`paper_phenotype_ctx`): detects context using the profile vocabulary,
+   priority `unrelated > target > related > general > unknown`;
+   only target/related/general are kept; if all discarded → `phenotype_filtered`
+4. **Agent judgment**: surviving papers + program pre-annotations + gene auxiliary info go to the LLM,
+   no evidence grading; the direction is output directly
 
-### 同源组分组规则（L1702–1711）
+### Homology Group Rules (L1702–1711)
 
-- 有 `at_gene_id` → 组键 `at:<At 基因>`
-- 否则取 symbol 基名（去掉数字后缀）→ 组键 `sym:<基名小写>`
-- 兜底 `gene:<gene_id>`；同组其它成员的文献以 `H1、H2…` 编号借入本基因档案
+- With `at_gene_id` → group key `at:<At gene>`
+- Otherwise take the symbol base name (strip numeric suffix) → group key `sym:<base name lowercased>`
+- Fallback `gene:<gene_id>`; papers of other group members are borrowed into this gene's profile, numbered `H1, H2, ...`
 
-## 三、输入数据源
+## 3. Input Data Sources
 
-| 来源 Agent | 路径（相对 `--output_name`） | 用途 | 必需 |
+| Source Agent | Path (relative to `--output_name`) | Purpose | Required |
 |---|---|---|---|
-| GenePrioritizer | `GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv` | RRA 排名 | ✅ |
-| GenePrioritizer | `GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json` | 综合分/功能/别名/主题 | ✅ |
-| BioTheme | `BioTheme_Agent/3_Gene_annotate/GeneProfiler.json` | Function/Family/Domains/GO/KEGG/亚细胞定位 | ✅ |
-| BioTheme | `BioTheme_Agent/2_Themebuild/03_module_themes.csv` | 共表达主题标签 | ✅ |
-| Mechanism | `Mechanism_Agent/00_literature/literature_summary.json` | 文献标题/结论句/结论 | 可选 |
-| Mechanism | `Mechanism_Agent/lit_phenotype_relation_report.json` | 基因-文献 direct/indirect 关系 | 可选 |
-| Mechanism | `Mechanism_Agent/03_final/gene_pass_revise_evidence.csv` | regulator flags | 可选 |
-| 根目录 | `top20.csv` | 同源信息、引文串 | 可选 |
-| 根目录 | `zs11_gene_info_addSymbol_Did.txt` | ZS11/At 同源映射（TSV） | 可选 |
-| DE 表 | `--deg_table` 或自动寻找 `Traceviz_Agent/merged_DE_results_final_DEG.csv` | log2FC / baseMean | 可选 |
+| GenePrioritizer | `GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv` | RRA ranking | ✅ |
+| GenePrioritizer | `GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json` | Composite score/function/aliases/themes | ✅ |
+| BioTheme | `BioTheme_Agent/3_Gene_annotate/GeneProfiler.json` | Function/Family/Domains/GO/KEGG/subcellular localization | ✅ |
+| BioTheme | `BioTheme_Agent/2_Themebuild/03_module_themes.csv` | Co-expression theme labels | ✅ |
+| Mechanism | `Mechanism_Agent/00_literature/literature_summary.json` | Paper titles/conclusion sentences/conclusions | Optional |
+| Mechanism | `Mechanism_Agent/lit_phenotype_relation_report.json` | Gene-paper direct/indirect relations | Optional |
+| Mechanism | `Mechanism_Agent/03_final/gene_pass_revise_evidence.csv` | regulator flags | Optional |
+| Root directory | `top20.csv` | Homology info, citation strings | Optional |
+| Root directory | `zs11_gene_info_addSymbol_Did.txt` | ZS11/At homology mapping (TSV) | Optional |
+| DE table | `--deg_table` or auto-discovered `Traceviz_Agent/merged_DE_results_final_DEG.csv` | log2FC / baseMean | Optional |
 
-**Symbol 解析优先级**（`resolve_symbols`，L324–338）：
-stage2 `display_id` > top20 `gene_symbol` > gene_rank `gene_names` > zs11 At `Name[0]`。
+**Symbol resolution priority** (`resolve_symbols`, L324–338):
+stage2 `display_id` > top20 `gene_symbol` > gene_rank `gene_names` > zs11 At `Name[0]`.
 
-## 四、输出
+## 4. Output
 
-目录：`<output_name>/Mechanism_Agent/04_global/`，文件名后缀默认 `_direct`
-（`--out_suffix` 可改）。
+Directory: `<output_name>/Mechanism_Agent/04_global/`; filename suffix defaults to `_direct`
+(change via `--out_suffix`).
 
-| 文件 | 内容 |
+| File | Content |
 |---|---|
-| `gene_direction_prediction.csv` | 主结果表（见 §六字段说明） |
-| `gene_direction_details.json` | 逐基因：filter_stage、各阶段文献计数、幸存文献（pmid/relation/预标注/语境/供体基因）、LLM 原始输出、validation_status、consistency |
-| `gene_direction_prompts.jsonl` | 每个送审基因渲染后的完整 user prompt（含字符数） |
-| `gene_direction_llm_raw.jsonl` | 每次 LLM 调用的原始响应、attempts、phase、violations |
-| `gene_direction_llm_cache.json` | 结果缓存，键 = sha256(模型\|system\|user) |
-| `gene_direction_system_prompt.txt` | 本次运行的 system prompt 全文 |
+| `gene_direction_prediction.csv` | Main result table (see §6 field reference) |
+| `gene_direction_details.json` | Per gene: filter_stage, paper counts per stage, surviving papers (pmid/relation/pre-annotation/context/donor gene), raw LLM output, validation_status, consistency |
+| `gene_direction_prompts.jsonl` | Full rendered user prompt for each submitted gene (with character count) |
+| `gene_direction_llm_raw.jsonl` | Raw response, attempts, phase, violations for each LLM call |
+| `gene_direction_llm_cache.json` | Result cache, key = sha256(model\|system\|user) |
+| `gene_direction_system_prompt.txt` | Full system prompt for this run |
 
-## 五、模块地图（按行号）
+## 5. Module Map (by line number)
 
-### 1. 基础设施（L58–114）
+### 1. Infrastructure (L58–114)
 `log` / `load_json` / `write_json` / `clean_text` / `read_csv_rows` / `read_tsv_rows`
-/ `load_env_file`——从 `aego-agent/main/.env` 读取 `GLM_BASE_URL`、`GLM_API_KEY`、
-`GLM_MODEL_NAME`（已存在的环境变量优先）。
+/ `load_env_file` — reads `GLM_BASE_URL`, `GLM_API_KEY`,
+`GLM_MODEL_NAME` from `aego-agent/main/.env` (existing environment variables take precedence).
 
-### 2. 输入 loader（L120–338）
-每个数据源一个专用 loader；`build_universe` = stage2 ∪ gene_rank ∪ profiler；
-`resolve_symbols` 见 §三。
+### 2. Input loaders (L120–338)
+One dedicated loader per data source; `build_universe` = stage2 ∪ gene_rank ∪ profiler;
+see §3 for `resolve_symbols`.
 
-### 3. 表型 profile（L344–535）
-- `DEFAULT_PROFILE`：内置 SSR 菌核病 profile，含 `trait`（中英文名、物种、
-  positive/negative 含义、context_notes_zh）、`context` 词表
-  （target/related/unrelated 语境词）、GO 分类词表、主题正负词表
-- `build_profile`：支持 `--phenotype_profile` JSON 深度合并覆盖、
-  `--phenotype` / `--species` 快速覆盖、`--write_profile_template` 导出模板
-- `normalize_profile`：校验各 section 存在且正则可编译
+### 3. Phenotype profile (L344–535)
+- `DEFAULT_PROFILE`: built-in SSR (sclerotinia stem rot) profile, containing `trait` (English/Chinese names, species,
+  positive/negative meaning, context_notes_zh), the `context` vocabulary
+  (target/related/unrelated context words), the GO classification vocabulary, and theme positive/negative word lists
+- `build_profile`: supports `--phenotype_profile` JSON deep-merge override,
+  `--phenotype` / `--species` quick overrides, and `--write_profile_template` to export a template
+- `normalize_profile`: verifies each section exists and its regexes compile
 
-### 4. 正则工具与预标注（L541–700）
-- 扰动词检测：敲除类 / 过表达类
-- 物种检测：target / other / unknown
-- 语境检测：`unrelated > target > related > general > unknown`
-- `derive_aliases`：从 gene_id / symbol / at_symbol / gene_names 派生别名与基名
-- `alias_hits_in` / `other_gene_tokens_in`：**完整词匹配**（`\b` 词边界），
-  避免子串误命中（如 JAZ 不误命中 AZ）
+### 4. Regex utilities and pre-annotation (L541–700)
+- Perturbation word detection: knockout-type / overexpression-type
+- Species detection: target / other / unknown
+- Context detection: `unrelated > target > related > general > unknown`
+- `derive_aliases`: derives aliases and base names from gene_id / symbol / at_symbol / gene_names
+- `alias_hits_in` / `other_gene_tokens_in`: **full-word matching** (`\b` word boundaries),
+  avoiding false substring hits (e.g. JAZ must not match AZ)
 
-### 5. 文献收集（L706–833）
-- `collect_papers`：三来源（literature_summary + lit_relations + top20 引文串）
-  按 PMID/标题去重合并为「篇」，relation=direct 优先
-- `homolog_papers_for`：同源组其它基因的文献（按 paper key 去重，编号 H1、H2…）
-- 每篇附 `preann` 预标注：别名命中、其它基因 token、物种、语境词命中、扰动词
+### 5. Literature collection (L706–833)
+- `collect_papers`: merges three sources (literature_summary + lit_relations + top20 citation strings),
+  deduplicating by PMID/title into individual papers; relation=direct takes priority
+- `homolog_papers_for`: papers of other genes in the homology group (deduplicated by paper key, numbered H1, H2, ...)
+- Each paper gets a `preann` pre-annotation: alias hits, other-gene tokens, species, context word hits, perturbation words
 
-### 6. 过滤与档案组装（L839–987）
-- `paper_subject_match` / `paper_phenotype_ctx`：见 §二
-- `classify_go_term`：GO 辅助分类——A 显式调控（带方向倾向）/ B 表型相关参与 /
-  C 无方向 / D 其它 / EXCLUDED 共生相关；仅影响展示，不直接决定方向
-- `build_gene_bundle`：组装送审档案（基因身份 + 幸存文献 + 辅助信息 + DE + 排名）
+### 6. Filtering and profile assembly (L839–987)
+- `paper_subject_match` / `paper_phenotype_ctx`: see §2
+- `classify_go_term`: GO auxiliary classification — A explicit regulation (with direction tendency) / B phenotype-relevant participation /
+  C no direction / D other / EXCLUDED symbiosis-related; display only, does not directly determine direction
+- `build_gene_bundle`: assembles the submitted profile (gene identity + surviving papers + auxiliary info + DE + ranking)
 
-### 7. Prompt 渲染（L993–1185）
-- **system prompt** 六节：①表型与方向定义（unknown 是正常结论）②信息边界
-  （只用档案内容、预标注可能有误以原文为准、辅助信息不能单独定方向）③逐篇
-  阅读方法（主语/物种/表型语境/遗传扰动逻辑：方向 = 扰动 × 表型变化；表达诱导
-  只算相关性；被否定陈述不算证据）④判定规则（证据优先级：本基因目标物种 >
-  同物种同源拷贝 > 跨物种同源；跨物种需多物种一致+机制清晰；冲突 → unknown）
-  ⑤表型背景知识 ⑥输出 JSON schema 与约束
-- **user prompt** 四节：§0 任务 / §1 基因身份（ID、别名、At 同源、同源组、
-  家族/结构域、regulator flags）/ §2 幸存文献（每篇含编号、PMID、关系、标题、
-  结论句、入选理由、程序预标注行）/ §3 辅助信息（Function、GO A/B、KEGG、
-  主题、DE、RRA 排名）/ §4 输出要求；支持 `shuffle_seed` 打乱文献顺序
-- `apply_prompt_budget`：文献 direct 优先最多 12 篇、每篇结论句最多 6 条、
-  Function 截 400 字、GO/KEGG/主题各截若干条
+### 7. Prompt rendering (L993–1185)
+- **System prompt**, six sections: ① phenotype and direction definitions (unknown is a normal outcome) ② information boundaries
+  (use only profile content; pre-annotations may be wrong — the source text prevails; auxiliary info alone cannot determine direction) ③ paper-by-paper
+  reading method (subject/species/phenotype context/genetic perturbation logic: direction = perturbation × phenotype change; expression induction
+  counts only as correlation; negated statements do not count as evidence) ④ judgment rules (evidence priority: this gene in the target species >
+  same-species homologous copies > cross-species homologs; cross-species requires multi-species consistency + a clear mechanism; conflict → unknown)
+  ⑤ phenotype background knowledge ⑥ output JSON schema and constraints
+- **User prompt**, four sections: §0 task / §1 gene identity (ID, aliases, At homolog, homology group,
+  family/domains, regulator flags) / §2 surviving papers (each with number, PMID, relation, title,
+  conclusion sentences, inclusion rationale, program pre-annotation line) / §3 auxiliary info (Function, GO A/B, KEGG,
+  themes, DE, RRA ranking) / §4 output requirements; supports `shuffle_seed` to shuffle paper order
+- `apply_prompt_budget`: direct papers first, up to 12 papers; up to 6 conclusion sentences per paper;
+  Function truncated to 400 characters; GO/KEGG/themes each truncated to a few entries
 
-### 8. 输出校验与 LLM 传输（L1191–1286）
-`validate_judgement` 三级校验：
-- **V1 结构/枚举**：direction 合法；unknown 时 `unknown_reason` 必须是枚举值且
-  `decision_basis` 为空列表；非 unknown 时 `unknown_reason` 空串、`decision_basis`
-  非空且每条是 `{id, quote}` 对象；`reasoning_zh` 非空
-- **V2 引用编号**：id（P1/H1…）必须存在于档案 §2
-- **V3 原文核对**：quote 空白折叠（`\s+→空格`、lower）后必须是该文献全文的
-  归一化子串；长度限制 ≤30 英文单词或 60 汉字（实际按 40 词/80 汉字上限报错）
+### 8. Output validation and LLM transport (L1191–1286)
+`validate_judgement` three-level validation:
+- **V1 structure/enums**: direction must be valid; when unknown, `unknown_reason` must be an enum value and
+  `decision_basis` an empty list; when not unknown, `unknown_reason` must be an empty string, `decision_basis`
+  non-empty with each entry an `{id, quote}` object; `reasoning_zh` non-empty
+- **V2 citation ids**: ids (P1/H1, ...) must exist in profile §2
+- **V3 source-text check**: after whitespace folding (`\s+ → space`, lowercase), the quote must be a
+  normalized substring of the paper's full text; length limit ≤30 English words or 60 Chinese characters
+  (errors are reported with actual caps of 40 words/80 Chinese characters)
 
-`_post_chat`：OpenAI 兼容 `POST {api_url}/chat/completions`，
-`temperature=0`、`response_format=json_object`、`max_tokens=4000`、超时 300s；
-DeepSeek 主机 → `extra_body.thinking.disabled`；bigmodel/GLM 主机 →
-`thinking.disabled`。空响应抛错。
+`_post_chat`: OpenAI-compatible `POST {api_url}/chat/completions`,
+`temperature=0`, `response_format=json_object`, `max_tokens=4000`, timeout 300s;
+DeepSeek hosts → `extra_body.thinking.disabled`; bigmodel/GLM hosts →
+`thinking.disabled`. Raises on empty responses.
 
-`extract_json`：剥 ``` 代码围栏；整体解析失败则截取首个 `{` 到最后 `}` 重试。
+`extract_json`: strips ``` code fences; if full-text parsing fails, retries with the substring from the first `{` to the last `}`.
 
-### 9. LLM 判定 `judge_gene`（L1289–1367）
-- **缓存优先**：键 = sha256(模型|system|user)，命中返回深拷贝（计 cache_hit）
-- **重试**：最多 6 次尝试；网络错误指数退避；429 限流更长退避；401/403 直接抛错
-- **反馈重试**：校验失败将 violations 清单追加到 prompt 尾部重试；
-  连续 3 次内容校验失败 → `validation_status = failed`
-- `_load_cache`（L1370–1385）：缓存版本/模型/prompt 版本不匹配时，旧缓存备份
-  为 `.bak` 后从空开始
+### 9. LLM judgment `judge_gene` (L1289–1367)
+- **Cache first**: key = sha256(model|system|user); on hit, returns a deep copy (counted as cache_hit)
+- **Retries**: up to 6 attempts; exponential backoff on network errors; longer backoff on 429 rate limits; 401/403 raise immediately
+- **Feedback retry**: on validation failure, the violations list is appended to the end of the prompt and retried;
+  3 consecutive content validation failures → `validation_status = failed`
+- `_load_cache` (L1370–1385): on cache version/model/prompt version mismatch, the old cache is backed up
+  as `.bak` and a fresh cache starts empty
 
-### 10. 输出组装（L1391–1539）
-`build_row` 按 filter_stage / validation_status 组装行；LLM 禁用 → `llm_disabled`；
-校验失败 → `validation_failed`。`compute_stats` / `print_stats` 输出
-direction / unknown_reason / filter_stage / validation / consistency / review_flags
-六维统计。
+### 10. Output assembly (L1391–1539)
+`build_row` assembles rows by filter_stage / validation_status; LLM disabled → `llm_disabled`;
+validation failed → `validation_failed`. `compute_stats` / `print_stats` report
+direction / unknown_reason / filter_stage / validation / consistency / review_flags —
+six dimensions of statistics.
 
-### 11. 自测 `run_self_tests`（L1545–1645）
-覆盖：主语过滤、表型过滤、`validate_judgement`（合法输出 / 编造 quote /
-缺 reasoning / 未知引用编号 / unknown 约束）、GO 分类。`--run_self_tests` 运行
-后退出（0=通过）。
+### 11. Self-tests `run_self_tests` (L1545–1645)
+Covers: subject filtering, phenotype filtering, `validate_judgement` (valid output / fabricated quote /
+missing reasoning / unknown citation id / unknown constraints), GO classification. `--run_self_tests` runs
+then exits (0 = pass).
 
-### 12. CLI 与 main（L1651–1934）
-参数解析 → 输入检查 → 各 loader → profile → universe/别名/同源组 →
-`collect_papers` 全集 → 逐基因四步过滤 → prompt 渲染并写 prompts.jsonl →
-按 RRA 名次排序（`--llm_max_genes` 截断）→ ThreadPoolExecutor（默认 6 线程）
-并行 `judge_gene`，每 20 个打进度日志（calls/cache_hits/failures/retries）→
-可选一致性复核（对 positive/negative 基因以 `shuffle_seed=gene_id` 打乱文献
-顺序重判；不一致 → direction 改写 unknown、reason=insufficient_evidence、
-flag=unstable；复核失败 → not_checked）→ 写 5 类输出文件 → 打印统计。
+### 12. CLI and main (L1651–1934)
+Argument parsing → input checks → loaders → profile → universe/aliases/homology groups →
+`collect_papers` full set → four-step filtering per gene → prompt rendering and writing prompts.jsonl →
+sort by RRA rank (truncated by `--llm_max_genes`) → ThreadPoolExecutor (default 6 threads)
+parallel `judge_gene`, progress log every 20 genes (calls/cache_hits/failures/retries) →
+optional consistency re-check (for positive/negative genes, re-judge with paper order shuffled via `shuffle_seed=gene_id`;
+on mismatch → direction rewritten to unknown, reason=insufficient_evidence,
+flag=unstable; if re-check fails → not_checked) → write 5 output files → print stats.
 
-## 六、CSV 字段说明
+## 6. CSV Field Reference
 
 ```
 gene_id, symbol, at_gene_id, at_symbol, phenotype_id, direction, unknown_reason,
@@ -203,51 +201,51 @@ consistency, rra_rank, final_score, de_log2fc, de_basemean, regulator_flags,
 prompt_chars
 ```
 
-| 字段组 | 字段 | 说明 |
+| Field group | Fields | Description |
 |---|---|---|
-| 身份 | `gene_id/symbol/at_gene_id/at_symbol/phenotype_id` | 基因与表型标识 |
-| 结论 | `direction/unknown_reason/reasoning_zh/decision_basis` | decision_basis 为 `{id, quote}` 序列化文本 |
-| 过滤 | `filter_stage` | `passed / no_literature / subject_filtered / phenotype_filtered` |
-| 计数 | `n_papers_raw / n_papers_subject_ok / n_papers_pheno_ok / n_homolog_papers` | 各阶段幸存文献数 |
-| 质量 | `review_flags / validation_status / consistency` | 见下方枚举 |
-| 辅助 | `rra_rank / final_score / de_log2fc / de_basemean / regulator_flags / prompt_chars` | 排名/表达/调控标记/prompt 规模 |
+| Identity | `gene_id/symbol/at_gene_id/at_symbol/phenotype_id` | Gene and phenotype identifiers |
+| Conclusion | `direction/unknown_reason/reasoning_zh/decision_basis` | decision_basis is serialized `{id, quote}` text |
+| Filtering | `filter_stage` | `passed / no_literature / subject_filtered / phenotype_filtered` |
+| Counts | `n_papers_raw / n_papers_subject_ok / n_papers_pheno_ok / n_homolog_papers` | Surviving paper counts per stage |
+| Quality | `review_flags / validation_status / consistency` | See enums below |
+| Auxiliary | `rra_rank / final_score / de_log2fc / de_basemean / regulator_flags / prompt_chars` | Ranking/expression/regulatory flags/prompt size |
 
-- `unknown_reason`：`insufficient_evidence / evidence_conflict /
+- `unknown_reason`: `insufficient_evidence / evidence_conflict /
   cross_species_uncertain / no_literature / subject_filtered /
   phenotype_filtered / llm_disabled / validation_failed`
-- `validation_status`：`valid / valid_after_retry / failed / skipped`
-- `consistency`：`not_checked / stable / unstable`
-- `review_flags` 常见：`retried`、`unstable`、`via_homolog`
+- `validation_status`: `valid / valid_after_retry / failed / skipped`
+- `consistency`: `not_checked / stable / unstable`
+- Common `review_flags`: `retried`, `unstable`, `via_homolog`
 
-## 七、用法
+## 7. Usage
 
 ```bash
-# 标准运行（凭据读 aego-agent/main/.env）
+# Standard run (credentials read from aego-agent/main/.env)
 python main/agents/Mechanism_Agent/gene_direction_predict.py --output_name out/bnapus
 
-# 常用参数
---deg_table PATH            差异表达 CSV（默认自动寻找）
---phenotype_profile PATH    表型 profile JSON 深度合并覆盖
---phenotype NAME / --species NAME   快速覆盖目标表型/物种
---write_profile_template    导出 profile 模板后退出
---llm_max_genes N           最多送审基因数（0=不限，按 RRA 名次截断）
---llm_workers N             并行 LLM 线程数（默认 6）
---prompt_max_chars N        prompt 字符预算（默认 12000）
---consistency_check         打乱文献顺序重判，不一致 -> unknown(unstable)
---no_llm                    不调用 LLM（全部走程序过滤 -> llm_disabled）
---out_suffix STR            输出文件名后缀（默认 _direct）
---api_url / --api_key / --model  LLM 连接配置（默认取 .env）
---run_self_tests            运行内置自测后退出
+# Common arguments
+--deg_table PATH            Differential expression CSV (auto-discovered by default)
+--phenotype_profile PATH    Phenotype profile JSON deep-merge override
+--phenotype NAME / --species NAME   Quick override of target phenotype/species
+--write_profile_template    Export a profile template then exit
+--llm_max_genes N           Max genes submitted to LLM (0 = unlimited; truncated by RRA rank)
+--llm_workers N             Number of parallel LLM threads (default 6)
+--prompt_max_chars N        Prompt character budget (default 12000)
+--consistency_check         Re-judge with shuffled paper order; mismatch -> unknown(unstable)
+--no_llm                    Do not call the LLM (all genes go through program filtering -> llm_disabled)
+--out_suffix STR            Output filename suffix (default _direct)
+--api_url / --api_key / --model  LLM connection settings (default from .env)
+--run_self_tests            Run built-in self-tests then exit
 ```
 
-## 八、注意事项与运维要点
+## 8. Caveats and Operations Notes
 
-- **凭据**：`GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME` 不完整时 LLM 自动
-  禁用（打 WARNING），通过过滤的基因标 `llm_disabled`；不要硬编码凭据
-- **缓存**：键含模型 + 两个 prompt 全文，任何 prompt 逻辑改动自动失效旧缓存；
-  `LLM_CACHE_VERSION` 变更时旧缓存备份为 `.bak`；重跑同配置只花缓存命中
-- **DE 解读**：输入集合全为显著上调基因时，正 log2FC 只表示受侵染诱导、
-  不携带方向信息（`de_note` 会写入 prompt §3）
-- **一致性复核代价**：对每个已定向基因额外多一次 LLM 调用（有独立缓存）
-- **跨物种推断**：system prompt 明确要求跨物种结论必须在 reasoning_zh 中声明，
-  单一物种/机制不明时判 `cross_species_uncertain`
+- **Credentials**: when `GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME` are incomplete, the LLM is
+  automatically disabled (WARNING logged) and genes that pass filtering are marked `llm_disabled`; never hardcode credentials
+- **Cache**: keys include the model plus the full text of both prompts, so any prompt logic change automatically invalidates the old cache;
+  when `LLM_CACHE_VERSION` changes, the old cache is backed up as `.bak`; reruns with the same configuration only pay for cache misses
+- **DE interpretation**: when the input set consists entirely of significantly upregulated genes, a positive log2FC only means infection-induced
+  upregulation and carries no direction information (`de_note` is written into prompt §3)
+- **Consistency re-check cost**: one extra LLM call per gene that already has a direction (with its own cache)
+- **Cross-species inference**: the system prompt explicitly requires cross-species conclusions to be declared in reasoning_zh;
+  when evidence comes from a single species or the mechanism is unclear, judge `cross_species_uncertain`

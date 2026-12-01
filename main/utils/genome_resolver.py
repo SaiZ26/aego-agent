@@ -2,20 +2,21 @@
 # -*- coding: utf-8 -*-
 
 """
-参考基因组解析器 ReferenceGenomeResolver
-========================================
-根据显式提供的 species_id 与 genome_token 选择参考基因组，并定位
-species/gene-info 与 species/gokegg 下对应的数据文件。
+Reference genome resolver ReferenceGenomeResolver
+=================================================
+Selects the reference genome based on an explicitly provided species_id and genome_token, and
+locates the corresponding data files under species/gene-info and species/gokegg.
 
-判定依据：species/species_reference_genomes.csv（每个「物种 × 参考基因组」一行，
-含 gokegg_file 列指向 species/gokegg/<file>）。解析器只接受精确匹配的组合，
-不再根据输入基因 ID 自动推测参考基因组。
+Basis of determination: species/species_reference_genomes.csv (one row per "species × reference
+genome", with a gokegg_file column pointing to species/gokegg/<file>). The resolver only accepts
+exact-matching combinations and no longer infers the reference genome from input gene IDs.
 
-非 NCBI token 直接使用相应分基因组文件；公开 token ``NCBI`` 对应原表中的
-NCBI 聚合记录，并通过 GeneIdResolver 转换到 NCBI 命名空间。
+Non-NCBI tokens use the corresponding per-genome files directly; the public token ``NCBI``
+corresponds to the NCBI aggregate record in the original table, and converts to the NCBI
+namespace via GeneIdResolver.
 
-返回 dict 包含 taxid、参考基因组、数据文件路径、converted_genes、
-gene_id_mapping、n_matched 与 n_convert。
+The returned dict contains taxid, reference genome, data file paths, converted_genes,
+gene_id_mapping, n_matched and n_convert.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Any, Dict, List, Optional
 from utils import GeneIdResolver, load_gokegg_gene_ids, log, normalize_genes_to_ref
 
 class ReferenceGenomeResolver:
-    NCBI_LABEL = "NCBI 参考基因组"
+    NCBI_LABEL = "NCBI reference genome"
     NCBI_TOKEN = "NCBI"
 
     def __init__(self, species_ref_csv: str, gokegg_dir: str, gene_info_dir: str,
@@ -43,7 +44,7 @@ class ReferenceGenomeResolver:
     # ------------------------------------------------------------------ load
     def _load_ref_rows(self) -> List[Dict[str, Any]]:
         if not os.path.exists(self.species_ref_csv):
-            log(f"⚠️  [GenomeResolver] 参考基因组表不存在: {self.species_ref_csv}")
+            log(f"⚠️  [GenomeResolver] Reference genome table not found: {self.species_ref_csv}")
             return []
         rows: List[Dict[str, Any]] = []
         with open(self.species_ref_csv, encoding="utf-8-sig", newline="") as f:
@@ -95,7 +96,8 @@ class ReferenceGenomeResolver:
             mode = "direct"
             genome_token = selected["genome_token"]
             reference_genome = selected["reference_genome"]
-            # isoform 归一化: 输入带蛋白 isoform 后缀 (.n.m) 与 gokegg 参考 (.n) 不匹配时剥末段
+            # isoform normalization: when the input carries a protein isoform suffix (.n.m) that
+            # does not match the gokegg reference (.n), strip the last segment
             ref_set = load_gokegg_gene_ids(gokegg_path)
             converted_genes, n_convert = (normalize_genes_to_ref(inputs, ref_set)
                                           if ref_set else (list(inputs), 0))

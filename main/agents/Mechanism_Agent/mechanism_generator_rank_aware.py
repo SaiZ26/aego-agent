@@ -1,54 +1,66 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Stage 3 v2 (network-first refactor, plan-v2.txt): 输入 n 个基因 -> 输出
-有向、逐边挂证据的调控网络（第一产物），机制文本围绕网络生成（叙述化）。
+"""Stage 3 v2 (network-first refactor, plan-v2.txt): n input genes -> a directed,
+per-edge evidence-cited regulatory network (the primary product); mechanism text is
+narrated around the network.
 
-与 v1 的根本区别（主从倒转）：v1 LLM 先写自由文本、relations.tsv 从文本
-派生；v2 网络先立——结构化边逐条引用证据图 ID、本地硬校验逐边审计，
-最终文本叙述网络，文本三元组必须 ⊆ 网络有向边（超纲即重试）。
+Fundamental difference from v1 (roles inverted): in v1 the LLM wrote free text first
+and relations.tsv was derived from the text; in v2 the network comes first -- each
+structured edge cites evidence-graph IDs, local hard validation audits every edge,
+and the final text narrates the network; text triples must be a subset of the
+network's directed edges (violations trigger a retry).
 
-零外部 TF 数据库（plan-v2 总原则）：不使用 PlantTFDB / PlantRegMap
-FunTFBS / iGRN / species/tf_target/。方向的证据全部来自管线内部：
-注释线索（激酶/底物、泛素连接酶/底物、受体-配体、TF 家族弱线索）+
-logFC 符号组合 + PPI/共主题无向关联。任何物种、任何参考基因组命名空间
-直接可跑（无 ID 映射步骤）。
+Zero external TF databases (plan-v2 general principle): no PlantTFDB / PlantRegMap
+FunTFBS / iGRN / species/tf_target/. All direction evidence comes from inside the
+pipeline: annotation clues (kinase/substrate, ubiquitin ligase/substrate,
+receptor-ligand, weak TF-family clues) + logFC sign combinations + PPI/shared-theme
+undirected associations. Runs directly on any species and any reference-genome
+namespace (no ID-mapping step).
 
-流程（五个阶段）：
-  00_evidence  build_evidence_graph 把全部非 TF 信息标准化成可引用条目
-               （EV-<gene>-<field> / EV-PPI / EV-THEME / CLUE-<n>），随后
-               mine_directional_clues 对每条无向边挖方向线索。
-  01_generator Generator schema v2「先出边后成文」：{edges:[{source,target,
-               relation,evidence[IDs],hedged,rationale}], draft_passage}；
-               无证据引用的边在 validator 层直接判非法重试。
-  02_review    Reviewer 证据不相干原则保留，改审边（逐条 pass/revise +
-               修订，只许降级不许升级）；随后本地硬校验 enforce_edges
-               五规则（外来基因/幻觉引用/符号矛盾/无线索方向/源头 flag
-               缺失）强制降级 undirected 并标 issue。
-  03_final     assemble_network 跨批去重/冲突裁决/S0-S3 内部证据分级 ->
-               directed_network.tsv + network_summary.json；
-               Narrator 按网络模块叙述（validator 校验三元组 ⊆ 边）。
-  04_global    --global-synthesis 时用确定性模块摘要做一次 Pass 2 全局叙事。
+Pipeline (five stages):
+  00_evidence  build_evidence_graph normalizes all non-TF information into citable
+               entries (EV-<gene>-<field> / EV-PPI / EV-THEME / CLUE-<n>); then
+               mine_directional_clues mines direction clues for every undirected edge.
+  01_generator Generator schema v2 "edges first, then prose": {edges:[{source,target,
+               relation,evidence[IDs],hedged,rationale}], draft_passage};
+               edges without evidence citations are rejected and retried at the validator layer.
+  02_review    The Reviewer's evidence-disjoint principle is kept, now auditing edges
+               (per-edge pass/revise + revision, downgrades only, no upgrades); then local
+               hard validation enforce_edges applies five rules (foreign gene / phantom
+               citation / sign conflict / direction without clue / missing source flag)
+               forcing downgrade to undirected with an issue tag.
+  03_final     assemble_network cross-batch dedup / conflict adjudication / S0-S3 internal
+               evidence grading -> directed_network.tsv + network_summary.json;
+               the Narrator narrates per network module (validator checks triples ⊆ edges).
+  04_global    with --global-synthesis, one Pass 2 global narrative from deterministic
+               module summaries.
 
-保留自 v1 的部分：表达方向扩展全套（load_expression / R6 /
-expression_audit）、call_json_llm 基础设施、Reviewer 证据不相交设计、
---deg-table 系列 CLI、relations.tsv（作为 claims 视角的对照输出）。
+Kept from v1: the full expression-direction extension (load_expression / R6 /
+expression_audit), call_json_llm infrastructure, the Reviewer evidence-disjoint
+design, the --deg-table CLI family, relations.tsv (as a claims-perspective
+comparison output).
 
 Schema: ``gene-regulatory-network-v2``.
 
-2026-11 文献阶段升级（源测试见 old-agents/Mechanism_Agent.bak-20261110）:
-  * 检索: 阶梯命中池 ∪ 裸符号（无物种）池无条件并入（via_bare_symbol 留痕）,
-    跨物种同符号直系同源文献进入池子; 池内重复文献合并——同 PMID/DOI 跨源
-    归并 + 预印本->正式版合并（PPR/预印本平台 DOI 与正式发表版标题词集
-    包含度 >= 0.6 只留正式版）;
-  * 筛选: 五布尔 -> 七布尔: homolog_match（同源放行）+ is_review（综述一票
-    否决）+ phenotype_other（主线表型无关论文一票否决, 如分支角/株高）,
-    annotation_match 收紧为"该基因的具体实验结果", payload 携带 gene_symbol;
-  * 表型关系分类 phenotype_relation: direct（直接研究目标表型如菌核病）/
-    indirect（同类表型, 菌核病=真菌病害 -> 只认其它真菌病害）/ none（纯机制/
-    激素发育/非生物胁迫/不同病原类型, 一律不入选）, 标签随选中论文下发;
-  * 符号: gene id -> symbol 三级解析链覆盖 307 表 ∪ crop 表 317 物种
-    （本地 gene-info / zs11 特例 -> 在线 mygene[uid 回环]/uniprot/kegg,
-    符号过 locus 回显/蛋白名严格校验）。
+2026-11 literature-stage upgrade (source tests in old-agents/Mechanism_Agent.bak-20261110):
+  * Retrieval: ladder-hit pool ∪ bare-symbol (no-species) pool merged unconditionally
+    (via_bare_symbol traces it); same-symbol ortholog papers from other species enter
+    the pool; duplicate papers in the pool are merged -- same PMID/DOI across sources
+    are consolidated + preprint->published-version merge (PPR/preprint-platform DOI vs
+    published version title word-set containment >= 0.6 keeps only the published version);
+  * Filtering: five booleans -> seven booleans: homolog_match (homologs admitted)
+    + is_review (reviews vetoed) + phenotype_other (papers unrelated to the main
+    phenotype vetoed, e.g. branching angle/plant height), annotation_match tightened
+    to "this gene's specific experimental results", payload carries gene_symbol;
+  * Phenotype-relation classification phenotype_relation: direct (studies the target
+    phenotype directly, e.g. sclerotinia rot) / indirect (same phenotype class,
+    sclerotinia rot = fungal disease -> only other fungal diseases count) / none (pure
+    mechanism / hormone-development / abiotic stress / different pathogen type, never
+    selected); labels ship with the selected papers;
+  * Symbols: gene id -> symbol three-tier resolution chain covering 307-table ∪ crop
+    table = 317 species (local gene-info / zs11 special case -> online
+    mygene[uid loop-back]/uniprot/kegg; symbols pass strict locus-echo/protein-name
+    validation).
 """
 
 from __future__ import annotations
@@ -73,13 +85,14 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent  # aego-agent/main（.env 所在处）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent  # aego-agent/main (where .env lives)
 SCHEMA_VERSION = "gene-regulatory-network-v2"
 
-# 重组后的输出布局 (镜像 main/agents/ 的 <Agent>/<步骤>): 输入优先取新布局,
-# 回退旧目录名 (evidence_agent/ 等), 两代布局的 output_name 均可直接分析。
+# Reorganized output layout (mirrors main/agents/'s <Agent>/<stage>): inputs prefer the new
+# layout, falling back to the old directory names (evidence_agent/ etc.); output_name from
+# either layout generation can be analyzed directly.
 _INPUT_DIRS = {
-    # 候选顺序: 当前新布局 -> 重组前旧编号布局 -> 扁平旧目录名 (旧 run 仍可分析)
+    # Candidate order: current new layout -> pre-reorganization old numbered layout -> flat old directory names (old runs still analyzable)
     "evidence": ("BioTheme_Agent/4_Evidence_map",
                  "GenePrioritizer_Agent/2_Evidence_map", "evidence_agent"),
     "ppi": ("GenePrioritizer_Agent/1_Gene_PPI",
@@ -93,17 +106,19 @@ _INPUT_DIRS = {
 
 
 def resolve_input(output_base: Path, key: str, filename: str = "") -> Path:
-    """按「新布局优先、旧名回退」解析输入路径; 都不存在时返回新布局路径 (供报错指位)。"""
+    """Resolve input paths "new layout first, old names as fallback"; when nothing exists,
+    return the new-layout path (so the error message points there)."""
     candidates = [output_base / rel / filename for rel in _INPUT_DIRS[key]]
     return next((c for c in candidates if c.exists()), candidates[0])
 
 
 def load_env_file(path: Path) -> None:
-    """把 .env 的键值注入进程环境（已存在的真实环境变量优先，不覆盖）。
+    """Inject key/value pairs from a .env file into the process environment (real environment
+    variables already set take precedence, not overwritten).
 
-    优先用 python-dotenv（main/ 下 run_* 驱动脚本同款依赖）；未安装时退回
-    内置迷你解析器：跳过空行与 # 注释，KEY=VALUE 两侧成对引号剥掉。
-    """
+    Prefers python-dotenv (same dependency as the run_* driver scripts under main/); falls back
+    to a built-in mini parser when it is not installed: skips blank lines and # comments, strips
+    paired quotes around KEY=VALUE."""
     if not path.exists():
         return
     try:
@@ -122,8 +137,9 @@ def load_env_file(path: Path) -> None:
             os.environ[key] = value
 
 
-# LLM 配置唯一来源：进程环境变量 / main/.env 的 GLM_*（源码不再硬编码
-# URL、密钥、模型名）。优先级：CLI 显式参数 > 进程环境变量 > main/.env。
+# Sole source of LLM configuration: process environment variables / GLM_* from main/.env
+# (no more hardcoded URLs, keys, or model names in source). Priority: explicit CLI args >
+# process environment variables > main/.env.
 load_env_file(PROJECT_ROOT / ".env")
 DEFAULT_API_URL = os.environ.get("GLM_BASE_URL", "")
 DEFAULT_API_KEY = os.environ.get("GLM_API_KEY", "")
@@ -162,13 +178,15 @@ DIRECTIONAL_POS = r"\b(activat|induc|upregulat|promot|enhanc)"
 DIRECTIONAL_NEG = r"\b(repress|inhibit|downregulat|suppress)"
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 4-7 步的核心枚举：网络边的 relation 集合、动词->relation 的文本
-# 分类表（叙述校验用）、每种 relation 对源头基因的 regulator flag 要求。
+# Core enums for plan-v2 steps 4-7: the relation set of network edges, the verb->relation
+# text classification table (for narration validation), and each relation's regulator-flag
+# requirement on its source gene.
 # --------------------------------------------------------------------------- #
 RELATION_ENUM = ["activate", "repress", "phosphorylate", "ubiquitinate", "undirected"]
 DIRECTIONAL_RELATIONS = {"activate", "repress", "phosphorylate", "ubiquitinate"}
-# 文本动词 -> relation 类（Narrator 校验「三元组 ⊆ 网络边」时分类动词用；
-# 同一个动词干只归一类，未命中任何模式的动词不构成方向性三元组）。
+# Text verb -> relation class (used when the Narrator validates "triples ⊆ network edges" to
+# classify verbs; a verb stem belongs to exactly one class, and verbs matching no pattern do
+# not form directional triples).
 RELATION_VERB_PATTERNS: Dict[str, List[str]] = {
     "activate": [r"\bactivat", r"\binduc", r"\bupregulat", r"\bpromot", r"\benhanc"],
     "repress": [r"\brepress", r"\binhibit", r"\bdownregulat", r"\bsuppress"],
@@ -181,23 +199,25 @@ RELATION_SUMMARY_VERB = {"activate": "activates", "repress": "represses",
                          "phosphorylate": "phosphorylates",
                          "ubiquitinate": "ubiquitinates",
                          "undirected": "associated with"}
-# 每种 relation 对源头基因（source）的 regulator flag 要求（R4 的 v2 内化版：
-# 转录方向须 dna_binding_tf 线索，磷酸化须激酶/磷酸酶，泛素化须连接酶）。
+# Each relation's regulator-flag requirement on the source gene (the v2-internalized R4:
+# transcription direction requires a dna_binding_tf clue, phosphorylation requires
+# kinase/phosphatase, ubiquitination requires a ligase).
 RELATION_SOURCE_FLAGS: Dict[str, Tuple[str, ...]] = {
     "activate": ("dna_binding_tf",),
     "repress": ("dna_binding_tf",),
     "phosphorylate": ("protein_kinase", "phosphatase"),
     "ubiquitinate": ("ubiquitin_ligase",),
 }
-# plan-v2 第 3 步：方向线索挖掘用的对侧注释模式（源头侧用 REGULATOR_PATTERNS
-# 的 flag 判定，对侧须命中对应底物/响应模式才算一条完整线索）。
+# Counterpart annotation patterns for direction-clue mining in plan-v2 step 3 (the source side
+# is judged by the flags in REGULATOR_PATTERNS; the counterpart must hit the corresponding
+# substrate/response pattern for a complete clue).
 CLUE_SUBSTRATE_RE = {
     "phosphorylate": re.compile(r"phosphorylat|dephosphorylat|kinase activity", re.IGNORECASE),
     "ubiquitinate": re.compile(r"ubiquitinat|ubiquitylat|proteasome|proteolytic|protein catabolic", re.IGNORECASE),
     "signal": re.compile(r"response to \w*\s*hormone|auxin|ethylene|jasmonat|salicylic|abscisic|gibberell|brassinosteroid|cytokinin|strigolactone", re.IGNORECASE),
     "transcriptional": re.compile(r"regulation of transcription|DNA-templated transcription|transcription by RNA polymerase|nucleic acid binding transcription", re.IGNORECASE),
 }
-# signal 线索的源头 flag（受体/激素组分 -> 下游响应基因）。
+# Source flag of signal clues (receptor/hormone component -> downstream response gene).
 CLUE_SIGNAL_SOURCE_FLAGS = ("hormone_signaling",)
 
 # Deterministic regulator-flag detection (plan §4.2). The data carries GO term
@@ -237,8 +257,9 @@ REGULATOR_PATTERNS: Dict[str, List[str]] = {
     ],
 }
 
-# plan-v2 第 4 步：Generator schema v2「先出边、后成文」——输出结构化边而非
-# 自由段落；每条边必须引用证据图 ID，方向边只允许出现在有注释线索的基因对上。
+# plan-v2 step 4: Generator schema v2 "edges first, prose later" -- outputs structured edges
+# instead of free paragraphs; every edge must cite evidence-graph IDs, and directional edges
+# are only allowed on gene pairs with annotation clues.
 GENERATOR_SYSTEM = """You are a plant molecular biology regulatory-network builder.
 
 You receive an experimental background (including the phenotype under study)
@@ -294,11 +315,12 @@ Return ONLY valid JSON with EXACTLY these keys (do not rename them):
 
 
 def generator_system() -> str:
-    """v2 的 Generator system prompt 固定单一版本（表达方向已内化进约束）。"""
+    """The v2 Generator system prompt has a single fixed version (expression direction is
+    internalized into its constraints)."""
     return GENERATOR_SYSTEM
 
-# plan-v2 第 5 步：Reviewer v2 改审边（证据不相交原则保留——仍拿 Generator
-# 没看的注释面），只许降级不许升级/加边。
+# plan-v2 step 5: Reviewer v2 audits edges (evidence-disjoint principle kept -- it still sees
+# the annotation face the Generator never saw); downgrades only, no upgrades or new edges.
 REVIEWER_SYSTEM_BASE = """You are an independent auditor of a hypothesized gene
 regulatory network. You receive: (a) the experimental background, (b) for each
 gene, the annotation classes the network builder did NOT see -- Gene Ontology
@@ -337,7 +359,8 @@ Rules:
 - R5 Never introduce a gene, pathway, phenotype, or reference not supplied.
 """
 
-# plan.txt §2.5（v2 保留）：表达方向一致性 R6，只约束转录层面边。
+# plan.txt §2.5 (kept in v2): expression-direction consistency R6, constraining only
+# transcription-level edges.
 REVIEWER_RULE_R6 = """- R6 (expression-direction consistency)
   For any edge asserting that gene A activates gene B: both A and B must have
   usable_for_direction = true and A.direction must equal B.direction. For any
@@ -362,14 +385,17 @@ REVIEWER_RETURN_SPEC = """Return ONLY valid JSON with EXACTLY these keys and key
 
 
 def reviewer_system(expression_enabled: bool) -> str:
-    """无 DEG 数据时不注入 R6；有 DEG 数据时追加（v2 固定单一 prompt 结构）。"""
+    """Without DEG data R6 is not injected; with DEG data it is appended (v2 keeps a single
+    fixed prompt structure)."""
     if not expression_enabled:
         return REVIEWER_SYSTEM_BASE + "\n" + REVIEWER_RETURN_SPEC
     return REVIEWER_SYSTEM_BASE + "\n" + REVIEWER_RULE_R6 + "\n" + REVIEWER_RETURN_SPEC
 
 
-# plan-v2 第 7 步：Narrator——拿最终网络（边+tier+证据）按模块写机制段落。
-# validator 在重试层校验「文本三元组 ⊆ 网络有向边」，超纲即非法重试。
+# plan-v2 step 7: Narrator -- takes the final network (edges + tiers + evidence) and writes
+# mechanism passages per module.
+# The validator checks at the retry layer that "text triples ⊆ network directed edges";
+# violations are rejected and retried.
 NARRATOR_SYSTEM = """You are a plant molecular biology mechanism writer. You receive the FINAL,
 audited regulatory network for one module of genes -- each edge with its
 relation, evidence tier (S0-S3) and evidence -- plus each gene's function text
@@ -409,8 +435,8 @@ Hard constraints:
 Return ONLY valid JSON with EXACTLY this key (do not rename it):
 {"module_passage": "<your English passage, may contain newlines>"}"""
 
-# plan-v2 第 7 步：Pass 2 全局综合——输入只喂确定性模块摘要（不是全文），
-# 规模 ∝ 模块数而非基因数。
+# plan-v2 step 7: Pass 2 global synthesis -- the input is only deterministic module summaries
+# (not full text), so scale scales with the number of modules, not genes.
 GLOBAL_SYNTH_SYSTEM = """You are a plant regulatory-network synthesis writer. You receive
 deterministic per-module summaries (member genes, edge counts, evidence tiers,
 hubs, themes) of the FINAL audited regulatory network for one experiment. Write
@@ -425,10 +451,11 @@ evidence support) -- treat them as topological scaffolding, never as
 mechanistic evidence.
 Return ONLY valid JSON with EXACTLY this key: {"global_narrative": "<passage>"}"""
 
-# 文献扩展：每基因按 gene ID（回退基因符号+物种）四源检索（Europe PMC /
-# PubMed / OpenAlex / Crossref，合并去重），
-# 用 LLM 总结摘要 -> EV-LIT-<gene> 证据（Generator/Narrator 可见；Reviewer
-# 保持证据不相交不看文献；方向边仍需内部独立线索，文献只支撑无向关联）。
+# Literature extension: per gene, four-source retrieval (Europe PMC / PubMed / OpenAlex /
+# Crossref, merged and deduplicated) by gene ID (falling back to symbol + species),
+# summarized by the LLM -> EV-LIT-<gene> evidence (visible to Generator/Narrator; the
+# Reviewer stays evidence-disjoint and never sees the literature; directional edges still
+# require internal independent clues -- literature only supports undirected associations).
 LITERATURE_SYSTEM = """You are a plant molecular biology literature analyst. You receive ONE gene:
 its gene_id, its organism, a short annotation snippet, and up to five papers
 (title, truncated abstract, year, PMID) retrieved from Europe PMC / PubMed /
@@ -453,12 +480,14 @@ Rules:
 - If the papers are not about this gene (ID collision, wrong species), say so
   briefly in "summary" and return an empty "pmids" list.
 """
-# 文献筛选（LLM）：检索层只按基因本身召回（不带表型约束），且裸符号（无物种）
-# 池无条件并入——跨物种同符号直系同源文献由此进入；表型与同源判定在本层完成
-# ——检索池整体交给 LLM 按「基因注释 / 同源匹配 / GO+KEGG 相关性 + 表型条件
-# 规则（phenotype_discussed/phenotype_match + is_review/phenotype_other 否决）」
-# 七布尔逐篇判定，只有通过的论文
-# 才进入总结与机制生成。
+# Literature filtering (LLM): the retrieval layer recalls only by the gene itself (no
+# phenotype constraint), and the bare-symbol (no-species) pool is merged unconditionally --
+# same-symbol ortholog papers from other species enter this way; phenotype and homolog
+# judgment happens in this layer -- the whole retrieval pool is handed to the LLM, which
+# judges each paper on the seven booleans (gene annotation / homolog match / GO+KEGG
+# relevance + phenotype conditional rules (phenotype_discussed/phenotype_match +
+# is_review/phenotype_other vetoes)); only papers that pass
+# proceed to summarization and mechanism generation.
 LIT_FILTER_SYSTEM = """You are a plant molecular biology literature relevance filter.
 You receive ONE gene: its gene_id, its gene_symbol, its Function annotation, its Gene
 Ontology (GO) terms and its KEGG pathway annotation (any of these may be empty), the
@@ -543,39 +572,50 @@ NCBI_ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 NCBI_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 OPENALEX_SEARCH_URL = "https://api.openalex.org/works"
 CROSSREF_SEARCH_URL = "https://api.crossref.org/works"
-LIT_ABSTRACT_CHARS = 1200      # 进筛选/总结 payload 的单篇摘要截断
+LIT_ABSTRACT_CHARS = 1200      # per-paper abstract truncation into filter/summary payloads
 LIT_SUMMARY_MAX_WORDS = 150
-LIT_EV_TEXT_CHARS = 600        # EV-LIT 证据条目 text 截断
+LIT_EV_TEXT_CHARS = 600        # EV-LIT evidence entry text truncation
 LIT_HTTP_TIMEOUT = 30
-LIT_NCBI_MIN_INTERVAL = 0.4    # NCBI 无 api_key 限 3 req/s
-LIT_POOL_HARD_CAP = 50         # 检索安全上限（不设人工篇数，仅防病态大池撑爆 payload）
-LIT_FILTER_CHUNK = 6           # 筛选 LLM 每次判定的论文数（分批调用）
-LIT_CACHE_HARD_CAP = 60        # 每基因缓存论文数上限（略高于检索池上限）
+LIT_NCBI_MIN_INTERVAL = 0.4    # NCBI rate limit without api_key: 3 req/s
+LIT_POOL_HARD_CAP = 50         # retrieval safety cap (no artificial paper count, only guards against pathological pools blowing up payloads)
+LIT_FILTER_CHUNK = 6           # papers per LLM filter call (batched)
+LIT_CACHE_HARD_CAP = 60        # max cached papers per gene (slightly above the retrieval pool cap)
 LIT_USER_AGENT = "mechanism-generator-literature/2.0"
-LIT_GET_MAX_TRIES = 6          # 单次 HTTP 总尝试上限（selector 式 429/退避重试）
-LIT_CROSSREF_ROWS = 200        # Crossref 单页行数（实测 200≈2.3s 可靠；400+ 慢至 60s）
-LIT_OPENALEX_MAX_PAGES = 5     # OpenAlex 游标翻页上限（每页 200，pool_cap 内通常 1 页）
-# 检索源代数：4 = selector（00.literature_selector.py）式 HTTP 层（线程本地
-# Session + 4xx/429 区分重试）+ OpenAlex 游标翻页/400 降级 + Crossref rows=200
-# + PubMed 解析增强（ArticleDate/期刊/DOI 三处）+ 去重时互补缺失字段。
-# 6 = 检索与表型解耦：查询不再 AND 表型 OR 组（先按基因本身全量召回，
-# 表型相关性交给 LLM 筛选层判定），旧缓存须整体重检。
-# 7 = 裸符号无条件并入（阶梯命中池 ∪ 裸符号无物种池，via_bare_symbol 留痕）
-# + 同源筛选第五布尔 homolog_match（跨物种同符号直系同源证据放行）
-# + 第七/八布尔 is_review/phenotype_other（综述与主线表型无关论文否决）
-# + 317 物种
-# 8 = 七布尔筛选: is_review（综述一票否决）+ phenotype_other（论文主线
-# 表型与实验表型无关一票否决, 如分支角/株高/花期）+ annotation_match 收紧
-# 为「该基因的具体实验结果」（家族综述不再算注释匹配）。
-# 9 = phenotype_relation 表型关系分类（direct/indirect/none）。
-# 10 = 表型同类要求: indirect 仅限与目标同类的表型（菌核病=真菌病害 ->
-# 只认其它真菌病害）, relation=none（纯机制/激素发育/非生物胁迫/不同病原
-# 类型）一律不入选; 无该字段的旧缓存重筛。
-# 11 = 检索层重复文献合并: 池合并改用跨源去重键（同 PMID/DOI 归并, EPMC
-# PPR 记录与 OpenAlex DOI 条目不再双计）+ 预印本->正式版合并（标题词集
-# 包含度 >= 0.6 且年份吻合时只留正式版）; 旧池含重复条目须重检。
-# gene id->symbol 解析链（本地 gene-info/zs11 -> mygene/uniprot/kegg 在线），
-# 旧缓存（四布尔判定/无裸符号池）须整体重检。
+LIT_GET_MAX_TRIES = 6          # total HTTP attempts per request (selector-style 429/backoff retries)
+LIT_CROSSREF_ROWS = 200        # Crossref rows per page (measured: 200 ≈ 2.3s reliable; 400+ slows to 60s)
+LIT_OPENALEX_MAX_PAGES = 5     # OpenAlex cursor pagination cap (200 per page; usually 1 page within pool_cap)
+# Retrieval source generations: 4 = selector (00.literature_selector.py)-style HTTP layer
+# (thread-local Session + differentiated 4xx/429 retries) + OpenAlex cursor pagination/400
+# downgrade + Crossref rows=200
+# + enhanced PubMed parsing (ArticleDate/journal/DOI in three places) + complementary missing
+# fields on dedup.
+# 6 = retrieval decoupled from phenotype: queries no longer AND phenotype OR groups (recall
+# everything for the gene itself first; phenotype relevance is judged by the LLM filter
+# layer); old caches must be re-checked entirely.
+# 7 = bare symbols merged unconditionally (ladder-hit pool ∪ bare-symbol no-species pool,
+# via_bare_symbol traces it)
+# + homolog filtering fifth boolean homolog_match (same-symbol ortholog evidence from other
+# species admitted)
+# + sixth/seventh booleans is_review/phenotype_other (reviews and papers unrelated to the
+# main phenotype vetoed)
+# + 317 species
+# 8 = seven-boolean filtering: is_review (reviews vetoed) + phenotype_other (papers whose
+# main phenotype is unrelated to the experimental phenotype vetoed, e.g. branching angle /
+# plant height / flowering time) + annotation_match tightened
+# to "this gene's specific experimental results" (family reviews no longer count as
+# annotation matches).
+# 9 = phenotype_relation classification (direct/indirect/none).
+# 10 = same-phenotype-class requirement: indirect is limited to phenotypes of the same class
+# as the target (sclerotinia rot = fungal disease -> only other fungal diseases count);
+# relation=none (pure mechanism / hormone-development / abiotic stress / different pathogen
+# type) is never selected; old caches without this field are re-filtered.
+# 11 = retrieval-layer duplicate merging: pool merging now uses cross-source dedup keys
+# (same PMID/DOI consolidated; EPMC
+# PPR records and OpenAlex DOI entries no longer double-counted) + preprint->published merge
+# (title word-set containment >= 0.6 with matching year keeps only the published version);
+# old pools containing duplicates must be re-retrieved.
+# gene id->symbol resolution chain (local gene-info/zs11 -> online mygene/uniprot/kegg);
+# old caches (four-boolean judgments / no bare-symbol pool) must be re-checked entirely.
 LIT_CACHE_SCHEMA = 11
 
 
@@ -694,11 +734,10 @@ def load_theme_confidence(path: Path) -> Dict[str, float]:
 
 def reduce_mappings_to_top_conf(mappings: Dict[str, Dict[str, dict]],
                                 theme_conf: Dict[str, float]) -> Dict[str, Dict[str, dict]]:
-    """每个基因只保留 evidence theme_confidence 最高的那个主题。
+    """Keep only the theme with the highest evidence theme_confidence per gene.
 
-    tie-break: theme_confidence 相同时取基因-主题 mapping confidence 高的。
-    无 theme_confidence 信息则原样返回（保留全部主题）。
-    """
+    tie-break: when theme_confidence ties, take the higher gene-theme mapping confidence.
+    Without theme_confidence info, return unchanged (keep all themes)."""
     if not theme_conf:
         return mappings
     reduced: Dict[str, Dict[str, dict]] = {}
@@ -719,7 +758,7 @@ def parse_rank_entries(path: Path) -> List[dict]:
 
 
 def parse_rank_csv(path: Path) -> List[str]:
-    """读 5_Gene_Rank/scheme_3/stage2_final_ranking.csv, 返回按 rank 列升序的 gene_id 列表。"""
+    """Read 5_Gene_Rank/scheme_3/stage2_final_ranking.csv, return gene_ids sorted ascending by the rank column."""
     with path.open(newline="", encoding="utf-8-sig") as fh:
         rows = [row for row in csv.DictReader(fh) if clean_text(row.get("gene_id"))]
     rows.sort(key=lambda r: (float(r.get("rank") or 1e9), clean_text(r.get("gene_id"))))
@@ -886,10 +925,11 @@ def parse_background(text: str) -> dict:
 
 
 def load_input_genes(path: Optional[Path]) -> Optional[List[str]]:
-    """读取单列基因 ID CSV; 自动判断首行是否列名。
+    """Read a single-column gene-ID CSV; auto-detects whether the first line is a header.
 
-    判定规则: 首 token 是常见表头名 (gene/gene_id/id/...), 或其本身不含数字
-    而后续行是「字母+数字」式基因 ID 时, 视为表头并跳过。"""
+    Rule: treat it as a header and skip it when the first token is a common column name
+    (gene/gene_id/id/...), or when it contains no digits while later lines are
+    "letters+digits" style gene IDs."""
     if not path:
         return None
     if not path.exists():
@@ -911,7 +951,7 @@ def load_input_genes(path: Optional[Path]) -> Optional[List[str]]:
 
 
 def load_ppi_edges(output_base: Path) -> Dict[Tuple[str, str], float]:
-    """Scan GenePrioritizer_Agent/3_Gene_PPI/theme_*/ppi_edges.tsv (旧布局
+    """Scan GenePrioritizer_Agent/3_Gene_PPI/theme_*/ppi_edges.tsv (old layout
     evidence_agent/ppi_api/) into a normalized pair->score map.
 
     Multiple themes may report the same pair; keep the max score (strongest
@@ -961,22 +1001,24 @@ def _bucket(x: float) -> str:
 def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
                     lfc_col: str, padj_col: str, padj_max: float,
                     logfc_min: float, basemean_col: str = "baseMean") -> Dict[str, dict]:
-    """读取一/多份 DEG 表，聚合为 {gene_id: expr_record}（plan.txt §2.2）。
+    """Read one or more DEG tables, aggregated into {gene_id: expr_record} (plan.txt §2.2).
 
-    多表（重复）时按 padj 过滤后聚合方向：符号一致 -> consistent_up/down
-    （部分表缺失 -> partial）；符号冲突 -> conflicting（不给保守值）。
-    ``usable_for_direction`` 是本函数真正的产出：后面所有逻辑只看这个布尔值，
-    不直接碰原始数字。
+    With multiple (replicate) tables, directions are aggregated after padj filtering:
+    consistent signs -> consistent_up/down (some tables missing -> partial); conflicting signs
+    -> conflicting (no conservative value is given).
+    ``usable_for_direction`` is this function's real output: all later logic only reads this
+    boolean and never touches the raw numbers.
 
-    v2 表达量扩展（用户决策）：方向仍由 logFC 符号给出（方向的唯一来源），
-    表达强度/可用性改用 baseMean（DESeq2 标准化平均表达量）——在 DEG 表
-    全集上按四分位分桶 high(>q75)/mid(q25-q75)/low(<q25)；low 表达基因
-    不参与方向判断（usable_for_direction=False）。表里没有 basemean 列时
-    该维度退化为 None，行为回到纯 logFC 判定。
+    v2 expression extension (user decision): direction still comes from the logFC sign (the
+    sole source of direction), while expression strength/availability now uses baseMean
+    (DESeq2 normalized mean expression) -- bucketed by quartiles over the full DEG table set
+    as high(>q75)/mid(q25-q75)/low(<q25); low-expression genes do not participate in
+    direction judgment (usable_for_direction=False). When the table has no basemean column,
+    this dimension degrades to None and behavior reverts to pure logFC judgment.
 
-    适配：本数据集 merged_DE_results_final_DEG.csv 只有 combined_logFC 没有
-    padj 列 —— padj 列整个缺失时跳过显著性过滤（padj_pass=True），单列NaN
-    （"NA"）仍按不通过处理。
+    Adaptation: this dataset's merged_DE_results_final_DEG.csv only has combined_logFC and no
+    padj column -- when the padj column is entirely missing, significance filtering is skipped
+    (padj_pass=True); single-column NaN ("NA") still counts as failing.
     """
     raw: Dict[str, List[dict]] = defaultdict(list)
     any_basemean = False
@@ -1001,7 +1043,7 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
                     except ValueError:
                         padj = float("nan")
                 else:
-                    padj = None  # 表里根本没有 padj 列 -> 不过滤
+                    padj = None  # the table has no padj column at all -> no filtering
                 bm = None
                 if has_basemean:
                     try:
@@ -1010,7 +1052,8 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
                         bm = None
                 raw[gid].append({"label": label, "logfc": lfc, "padj": padj, "basemean": bm})
 
-    # baseMean 分桶阈值：在 DEG 表全集（有效值）上取四分位，数据自适应。
+    # baseMean bucketing thresholds: quartiles over the full DEG table set (valid values),
+    # data-adaptive.
     basemean_quartiles: Optional[Tuple[float, float]] = None
     if any_basemean:
         all_bm = [r["basemean"] for recs in raw.values() for r in recs
@@ -1029,7 +1072,7 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
 
     out: Dict[str, dict] = {}
     for gid, recs in raw.items():
-        # padj 过滤：不删记录，只标记，保留可追溯性
+        # padj filtering: records are not deleted, only marked, keeping traceability
         for r in recs:
             r["padj_pass"] = True if r["padj"] is None else (r["padj"] == r["padj"] and r["padj"] <= padj_max)
 
@@ -1042,7 +1085,7 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
         elif len(signs) > 1:
             status, direction = "conflicting", None
             agg = statistics.fmean(r["logfc"] for r in valid)
-            cons = None                      # 冲突时不给保守值
+            cons = None                      # no conservative value on conflict
         else:
             sign = signs.pop()
             agg = statistics.fmean(r["logfc"] for r in valid)
@@ -1058,7 +1101,7 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
         level = _bm_bucket(basemean) if basemean is not None else None
         out[gid] = {
             "gene_id": gid,
-            "replicates": recs,                    # 完整明细，给 Reviewer
+            "replicates": recs,                    # full detail, for the Reviewer
             "logfc_agg": round(agg, 3) if agg is not None else None,
             "logfc_conservative": round(cons, 3) if cons is not None else None,
             "direction": direction,
@@ -1070,7 +1113,8 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
             "usable_for_direction": (
                 status in ("consistent_up", "consistent_down", "partial")
                 and cons is not None and abs(cons) >= logfc_min
-                # 低表达基因不参与方向判断（无 basemean 列时该维度不生效）
+                # low-expression genes do not participate in direction judgment (this dimension
+                # is inactive without a basemean column)
                 and level in (None, "mid", "high")
             ),
         }
@@ -1078,11 +1122,10 @@ def load_expression(deg_tables: List[str], labels: List[str], gene_col: str,
 
 
 def audit_claim_expression(claim: dict, expr_index: Dict[str, dict]) -> Optional[str]:
-    """本地（不调 LLM）审核一条 claim 的方向一致性（plan.txt §2.6）。
+    """Locally (no LLM) audit one claim's direction consistency (plan.txt §2.6).
 
-    返回 consistent / INCONSISTENT / non_directional / direction_unverifiable，
-    或 None（该 claim 没有足够的带表达数据的基因，无法判定）。
-    """
+    Returns consistent / INCONSISTENT / non_directional / direction_unverifiable,
+    or None (the claim lacks enough genes with expression data to be judged)."""
     genes = [g for g in claim.get("genes_involved", []) if g in expr_index]
     if len(genes) < 2:
         return None
@@ -1102,8 +1145,8 @@ def audit_claim_expression(claim: dict, expr_index: Dict[str, dict]) -> Optional
 
 
 def run_expression_audit(claims: List[dict], expr_index: Dict[str, dict]) -> Tuple[dict, Counter]:
-    """跑一遍本地 claim 审计，产出 expression_audit.json 的主体和
-    每基因 INCONSISTENT 计数（给 gene_pass_revise_evidence.csv 的第 4 列）。"""
+    """Run one local claim audit, producing the body of expression_audit.json and the
+    per-gene INCONSISTENT counts (column 4 of gene_pass_revise_evidence.csv)."""
     counts: Counter = Counter()
     per_claim: List[dict] = []
     n_inconsistent_by_gene: Counter = Counter()
@@ -1132,30 +1175,33 @@ def run_expression_audit(claims: List[dict], expr_index: Dict[str, dict]) -> Tup
 
 
 # --------------------------------------------------------------------------- #
-# Local R3/R4 enforcement (plan.txt step 2): 方向性断言的本地硬校验。
-# 纯代码不调 LLM：扫描 reviewed_mechanism_text 抽 (主语基因, 方向动词,
-# 宾语基因) 三元组，逐一检查主语 regulator flag（R4）与表达符号一致性
-# （R6 的文本版）；查不到支撑的强制改 revise 并追加 unsupported_direction。
-# 保守取向：hedge 措辞与被动语态只记录不判违规，宁可漏判不误杀。
+# Local R3/R4 enforcement (plan.txt step 2): local hard validation of directional claims.
+# Pure code, no LLM: scan reviewed_mechanism_text to extract (subject gene, directional verb,
+# object gene) triples, then check each subject's regulator flag (R4) and expression sign
+# consistency (the text version of R6); claims with no support are forced to revise and get
+# unsupported_direction appended.
+# Conservative stance: hedged wording and passive voice are recorded but not violations --
+# prefer misses over false kills.
 # --------------------------------------------------------------------------- #
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 DIRECTIONAL_POS_RE = re.compile(DIRECTIONAL_POS, re.IGNORECASE)
 DIRECTIONAL_NEG_RE = re.compile(DIRECTIONAL_NEG, re.IGNORECASE)
-# 动词前 40 字符内出现这些词视为已 hedge（"is predicted to directly
-# activate" / "may activate"），只记录不判违规。
+# Words appearing within 40 characters before a verb count as hedged ("is predicted to directly
+# activate" / "may activate"); recorded, not a violation.
 HEDGE_RE = re.compile(
     r"\b(is predicted to|predicted to|may|might|could|possibly|perhaps|putativ\w+|potential\w*)\b",
     re.IGNORECASE,
 )
-# 转录层面标记：命中则按 R4 严格分支（主语须有 dna_binding_tf）。
+# Transcription-level marker: on hit, the strict R4 branch applies (subject must have dna_binding_tf).
 TRANSCRIPTIONAL_MARK_RE = re.compile(
     r"transcri\w+|expression of|\bpromoters?\b|up-?regulat\w*|down-?regulat\w*",
     re.IGNORECASE,
 )
-# 动词前缀里紧邻助动词（"are directly induced"）视为被动语态，跳过：
-# "A and B are induced by X" 的主宾方向语义不明确，硬判会误杀。
+# An auxiliary verb directly adjacent in the verb prefix ("are directly induced") counts as
+# passive voice and is skipped: in "A and B are induced by X" the subject/object direction
+# semantics are ambiguous, and hard judgment would produce false kills.
 PASSIVE_AUX_RE = re.compile(r"\b(is|are|was|were|been|being)\b[\s\w,-]{0,25}$", re.IGNORECASE)
-# 主语/宾语 mention 之间允许的最大字符距离（超过视为非直接陈述）。
+# Maximum character distance allowed between subject/object mentions (beyond it, not a direct statement).
 TRIPLE_MAX_WINDOW = 120
 
 
@@ -1164,10 +1210,11 @@ def split_sentences(text: str) -> List[str]:
 
 
 def build_gene_alias_index(gene_names: Dict[str, str]) -> Dict[str, str]:
-    """Gene Names 短符号 -> gene_id，仅保留无歧义且足够特异的符号。
+    """Gene Names short symbols -> gene_id; keep only unambiguous, sufficiently specific symbols.
 
-    规则：长度 >=3 且（含数字或长度 >=5），且只对应一个基因——避免把
-    "ABA" 这类激素缩写当成基因 mention 造成假三元组。"""
+    Rule: length >= 3 and (contains a digit or length >= 5), and maps to exactly one gene --
+    avoids treating hormone abbreviations like "ABA" as gene mentions and creating false
+    triples."""
     owners: Dict[str, set] = {}
     for gid, raw in (gene_names or {}).items():
         for sym in re.split(r"[;,]", raw or ""):
@@ -1181,9 +1228,10 @@ def build_gene_alias_index(gene_names: Dict[str, str]) -> Dict[str, str]:
 
 
 def find_gene_mentions(sentence: str, allowed: set, aliases: Dict[str, str]) -> List[Tuple[int, int, str]]:
-    """句内全部基因 mention（(start, end, gene_id)，按偏移排序）。
+    """All gene mentions in a sentence ((start, end, gene_id), ordered by offset).
 
-    基因 ID 与批内别名都做词边界匹配；重叠区间只保留先出现（更长）的。"""
+    Both gene IDs and in-batch aliases are matched on word boundaries; of overlapping spans
+    only the earlier (longer) one is kept."""
     raw: List[Tuple[int, int, str]] = []
     for gid in allowed:
         for m in re.finditer(rf"\b{re.escape(gid)}\b", sentence):
@@ -1204,12 +1252,13 @@ def find_gene_mentions(sentence: str, allowed: set, aliases: Dict[str, str]) -> 
 
 
 def extract_directional_triples(text: str, allowed: set, aliases: Dict[str, str]) -> List[dict]:
-    """从文本抽 (主语基因, 方向性动词, 宾语基因) 三元组，并按 RELATION_VERB_RE
-    把动词分类到 relation（activate/repress/phosphorylate/ubiquitinate）。
+    """Extract (subject gene, directional verb, object gene) triples from text and classify the
+    verb into a relation via RELATION_VERB_RE (activate/repress/phosphorylate/ubiquitinate).
 
-    句内每个有序 mention 对 (A ... B)：A 结尾到 B 开头之间窗口内首个
-    relation 动词匹配即方向动词；窗口超 TRIPLE_MAX_WINDOW 视为非直接陈述
-    跳过。hedged/passive 只是标注，不在此判。"""
+    For each ordered mention pair (A ... B) in a sentence: the first relation-verb match within
+    the window between A's end and B's start is the directional verb; windows exceeding
+    TRIPLE_MAX_WINDOW count as non-direct statements and are skipped. hedged/passive are only
+    annotations, not judged here."""
     triples: List[dict] = []
     for sentence in split_sentences(text):
         mentions = find_gene_mentions(sentence, allowed, aliases)
@@ -1231,9 +1280,11 @@ def extract_directional_triples(text: str, allowed: set, aliases: Dict[str, str]
                         break
                 if m is None:
                     continue
-                # 动词两侧夹了其它基因 mention 时动词不属于本对——
-                # "A activates B ... cascade from C" 里 (A, C) 窗口含 B 的动词，
-                # 跨界误配会把正确文本判成超纲（保守跳过，宁漏不误杀）。
+                # When other gene mentions sit between the two verbs, the verb does not belong
+                # to this pair --
+                # in "A activates B ... cascade from C" the (A, C) window contains B's verb;
+                # cross-boundary mismatches would judge correct text as out-of-network
+                # (conservatively skipped; prefer misses over false kills).
                 if find_gene_mentions(inner, allowed, aliases):
                     continue
                 verb_pos = ea + m.start()
@@ -1253,13 +1304,14 @@ def extract_directional_triples(text: str, allowed: set, aliases: Dict[str, str]
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 2 步：证据图标准化。全部非 TF 信息压成可引用、可回查的条目：
-#   EV-G-<gene>-<FIELD>   节点注释证据（FUNC/GO/FAM/DOM/SUB/KEGG/PLT/EXPR/FLAGS）
-#   EV-PPI-<a>|<b>        PPI 无向边证据
-#   EV-THEME-<a>|<b>      共主题无向边证据
-#   CLUE-<n>              方向线索（第 3 步，链到上面的 EV ID）
-# 后续所有方向假设（Generator）、本地校验（enforce_edges）、边分级（第 6 步）、
-# 文本叙述（第 7 步）都只允许引用这些 ID。
+# plan-v2 step 2: evidence-graph normalization. All non-TF information is compressed into
+# citable, traceable entries:
+#   EV-G-<gene>-<FIELD>   node annotation evidence (FUNC/GO/FAM/DOM/SUB/KEGG/PLT/EXPR/FLAGS)
+#   EV-PPI-<a>|<b>        PPI undirected-edge evidence
+#   EV-THEME-<a>|<b>      shared-theme undirected-edge evidence
+#   CLUE-<n>              direction clue (step 3, chained to the EV IDs above)
+# All subsequent direction hypotheses (Generator), local validation (enforce_edges), edge
+# grading (step 6), and text narration (step 7) may only cite these IDs.
 # --------------------------------------------------------------------------- #
 EV_NODE_FIELDS = [
     ("Function", "FUNC"), ("Gene Ontology", "GO"), ("Family", "FAM"),
@@ -1283,15 +1335,16 @@ def lit_evidence_id(gene_id: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 文献扩展：Europe PMC / PubMed / OpenAlex / Crossref 四源合并检索，按基因 ID（回退符号+物种）
-# 检索论文，LLM 逐基因总结 -> EV-LIT-<gene> 证据条目。
+# Literature extension: four-source merged retrieval (Europe PMC / PubMed / OpenAlex /
+# Crossref), searching by gene ID (falling back to symbol + species),
+# with LLM summaries per gene -> EV-LIT-<gene> evidence entries.
 # --------------------------------------------------------------------------- #
 _NCBI_LOCK = threading.Lock()
 _NCBI_LAST_CALL = 0.0
 
 
 def _ncbi_throttle(api_key: str) -> None:
-    """串行化并拉开 NCBI 调用间隔：无 api_key 限 3 req/s（0.4s），有 key 10 req/s。"""
+    """Serialize NCBI calls and space them out: 3 req/s (0.4s) without api_key, 10 req/s with key."""
     global _NCBI_LAST_CALL
     interval = 0.11 if api_key else LIT_NCBI_MIN_INTERVAL
     with _NCBI_LOCK:
@@ -1305,8 +1358,9 @@ _LIT_HTTP = threading.local()
 
 
 def _lit_session() -> requests.Session:
-    """每线程一个 Session（requests.Session 不保证线程安全）：UA 常驻 + TCP
-    连接复用（selector 的 make_session 移植；无邮箱故不进礼貌池）。"""
+    """One Session per thread (requests.Session is not guaranteed thread-safe): persistent UA +
+    TCP connection reuse (ported from the selector's make_session; no email, so not in the
+    courtesy pool)."""
     session = getattr(_LIT_HTTP, "session", None)
     if session is None:
         session = requests.Session()
@@ -1316,7 +1370,8 @@ def _lit_session() -> requests.Session:
 
 
 def _clean_doi(value: str) -> str:
-    """DOI 规范化（selector 的 normalize_doi 移植）：小写并剥 https://doi.org/ 前缀。"""
+    """DOI normalization (ported from the selector's normalize_doi): lowercase and strip the
+    https://doi.org/ prefix."""
     doi = clean_text(value).lower()
     for prefix in ("https://doi.org/", "http://doi.org/", "doi.org/"):
         if doi.startswith(prefix):
@@ -1325,9 +1380,10 @@ def _clean_doi(value: str) -> str:
 
 
 def _lit_get(url: str, params: dict):
-    """selector 式重试 GET（00.literature_selector.py 的 get_with_retry 移植）：
-    4xx 参数错误立即上抛（重试无意义）；429 读 Retry-After 并按 10s*n 退避
-    （上限 120s）；其余异常 2^n 指数退避；总尝试有上限避免死等。"""
+    """Selector-style retrying GET (ported from 00.literature_selector.py's get_with_retry):
+    4xx parameter errors raise immediately (retrying is pointless); 429 reads Retry-After and
+    backs off by 10s*n (capped at 120s); other exceptions back off exponentially by 2^n; total
+    attempts are capped to avoid waiting forever."""
     last_error = None
     rate_limited = 0
     for attempt in range(LIT_GET_MAX_TRIES):
@@ -1339,7 +1395,7 @@ def _lit_get(url: str, params: dict):
             last_error = error
             status = getattr(error.response, "status_code", None)
             if status is not None and 400 <= status < 500 and status != 429:
-                raise  # 参数错误，重试无意义
+                raise  # parameter error; retrying is pointless
             if status == 429:
                 rate_limited += 1
                 try:
@@ -1358,7 +1414,8 @@ def _lit_get(url: str, params: dict):
 
 def _normalize_paper(pmid: str, title: str, abstract: str, year: str, journal: str,
                      doi: str = "") -> Optional[dict]:
-    """统一论文记录；标题与摘要全空则丢弃（返回 None）。doi 仅用于跨源去重。"""
+    """Normalize paper records; drop papers with both title and abstract empty (return None).
+    doi is used only for cross-source dedup."""
     title = clean_text(title)
     abstract = clean_text(abstract)
     if not title and not abstract:
@@ -1369,8 +1426,10 @@ def _normalize_paper(pmid: str, title: str, abstract: str, year: str, journal: s
 
 
 def _paper_dedup_key(paper: dict) -> str:
-    """跨源去重键：真 PMID（纯数字）优先 -> DOI -> 源内合成 ID -> 标题前缀。
-    OpenAlex/Crossref 对 PubMed 已收录论文也会给 DOI，靠此键与 EPMC 结果对齐。"""
+    """Cross-source dedup key: true PMID (pure digits) first -> DOI -> in-source synthetic ID ->
+    title prefix.
+    OpenAlex/Crossref also give DOIs for papers already in PubMed; this key aligns them with
+    EPMC results."""
     pmid = paper.get("pmid") or ""
     if pmid.isdigit():
         return f"pmid:{pmid}"
@@ -1382,9 +1441,10 @@ def _paper_dedup_key(paper: dict) -> str:
     return (paper.get("title") or "")[:80]
 
 
-# 预印本平台 DOI 前缀（bioRxiv/medRxiv、Research Square、Authorea、
-# Preprints.org、ChemRxiv、PsyArXiv）；Europe PMC 的 PPR 记录同为预印本。
-# 预印本与正式版 DOI 不同，须靠标题相似度配对（merge_preprint_versions）。
+# Preprint platform DOI prefixes (bioRxiv/medRxiv, Research Square, Authorea,
+# Preprints.org, ChemRxiv, PsyArXiv); Europe PMC PPR records are also preprints.
+# Preprints and published versions have different DOIs, so pairing relies on title similarity
+# (merge_preprint_versions).
 LIT_PREPRINT_DOI_PREFIXES = ("10.1101/", "10.21203/", "10.22541/", "10.20944/",
                              "10.26434/", "10.31234/")
 _LIT_TITLE_STOPWORDS = frozenset(
@@ -1394,8 +1454,8 @@ _LIT_TITLE_STOPWORDS = frozenset(
 
 
 def _is_preprint_paper(paper: dict) -> bool:
-    """预印本判定：Europe PMC PPR 记录，或已知预印本平台 DOI 前缀。
-    （PMC 记录是正式文献的全文库副本，不算预印本。）"""
+    """Preprint detection: Europe PMC PPR records, or known preprint-platform DOI prefixes.
+    (PMC records are full-text repository copies of published papers, not preprints.)"""
     if (paper.get("pmid") or "").upper().startswith("PPR:"):
         return True
     doi = (paper.get("doi") or "").lower()
@@ -1403,19 +1463,21 @@ def _is_preprint_paper(paper: dict) -> bool:
 
 
 def _title_token_set(title: str) -> frozenset:
-    """标题相似度用轻量规范化：小写 -> 剥非字母数字 -> 去停用词 -> 单数化
-    （剥尾部 s）。预印本与正式版标题措辞常有出入，靠词集包含度配对。"""
+    """Light normalization for title similarity: lowercase -> strip non-alphanumerics -> remove
+    stopwords -> singularize (strip trailing s). Preprint and published titles are often worded
+    differently; pairing relies on word-set containment."""
     tokens = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).split()
     return frozenset(t[:-1] if len(t) > 3 and t.endswith("s") else t
                      for t in tokens if len(t) > 2 and t not in _LIT_TITLE_STOPWORDS)
 
 
 def merge_preprint_versions(papers: List[dict]) -> Tuple[List[dict], int]:
-    """预印本 -> 正式版合并：池内预印本（PPR 记录 / 预印本平台 DOI）逐篇与
-    正式发表论文（纯数字 PMID）配对，标题词集包含度 >= 0.6 且正式版年份
-    不早于预印本年份时，保留正式版、丢弃预印本条目（同一工作的预印本/
-    正式双态，如 BnGSTU12 的 Authorea 预印本 vs 2025 期刊版）。池内无
-    对应正式版的预印本保留（仍是有效证据）。返回 (论文列表, 移除条数)。"""
+    """Preprint -> published merge: pair each pool preprint (PPR record / preprint-platform
+    DOI) with published papers (pure-digit PMIDs); when title word-set containment >= 0.6 and
+    the published year is not earlier than the preprint year, keep the published version and
+    drop the preprint entry (the preprint/published dual state of one work, e.g. BnGSTU12's
+    Authorea preprint vs its 2025 journal version). Preprints without a matching published
+    version stay in the pool (still valid evidence). Returns (papers, removed count)."""
     published = [p for p in papers if (p.get("pmid") or "").isdigit()]
     kept: List[dict] = []
     removed = 0
@@ -1428,14 +1490,14 @@ def merge_preprint_versions(papers: List[dict]) -> Tuple[List[dict], int]:
         for q in published:
             tokens_pub = _title_token_set(q.get("title") or "")
             if min(len(tokens_pre), len(tokens_pub)) < 4:
-                continue  # 标题太短，词集相似度不可靠
+                continue  # title too short for reliable word-set similarity
             overlap = len(tokens_pre & tokens_pub) / min(len(tokens_pre), len(tokens_pub))
             if overlap < 0.6:
                 continue
             year_pre = (p.get("year") or "").strip()[:4]
             year_pub = (q.get("year") or "").strip()[:4]
             if year_pre.isdigit() and year_pub.isdigit() and int(year_pub) < int(year_pre):
-                continue  # "正式版"年份更早，不是同一工作的发表版
+                continue  # "published" year is earlier -- not the published version of the same work
             twin = q
             break
         if twin is None:
@@ -1449,16 +1511,18 @@ def merge_preprint_versions(papers: List[dict]) -> Tuple[List[dict], int]:
 
 
 def _pool_merge_paper(pool: Dict[str, dict], paper: dict, mark_bare: bool = False) -> bool:
-    """按跨源去重键并入检索池（同 PMID/DOI 视为同一工作）：键已存在时互补
-    缺失字段、不新增条目（EPMC 的 PPR 记录与 OpenAlex 的 DOI 条目、EPMC 的
-    数字 PMID 与 OpenAlex 的 DOI 形式 ID 由此归并——数字 PMID 条目同时登记
-    doi: 别名键，别名的别名指向同一对象，物化列表时按对象身份去重）；
-    新键并入返回 True（调用方计数）。mark_bare 给新条目打 via_bare_symbol。"""
+    """Merge into the retrieval pool by cross-source dedup key (same PMID/DOI = same work):
+    when the key exists, complement missing fields without adding a new entry (EPMC's PPR
+    records and OpenAlex's DOI entries, EPMC's digit PMIDs and OpenAlex's DOI-style IDs are
+    consolidated this way -- the digit-P entry also registers a doi: alias key, aliases of
+    aliases point to the same object, and list materialization dedups by object identity);
+    merging a new key returns True (caller counts). mark_bare tags new entries with
+    via_bare_symbol."""
     key = _paper_dedup_key(paper)
     doi = (paper.get("doi") or "").lower()
     existing = pool.get(key)
     if existing is None and doi:
-        existing = pool.get(f"doi:{doi}")   # PMID 键与 DOI 键互为别名
+        existing = pool.get(f"doi:{doi}")   # PMID key and DOI key are aliases of each other
     if existing is not None:
         for field_name in ("title", "abstract", "year", "journal", "doi"):
             if not existing.get(field_name) and paper.get(field_name):
@@ -1469,20 +1533,21 @@ def _pool_merge_paper(pool: Dict[str, dict], paper: dict, mark_bare: bool = Fals
         paper["via_bare_symbol"] = True
     pool[key] = paper
     if doi and f"doi:{doi}" != key:
-        pool[f"doi:{doi}"] = paper          # DOI 别名键
+        pool[f"doi:{doi}"] = paper          # DOI alias key
     return True
 
 
 def _epmc_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]:
-    """Europe PMC REST 检索（resultType=core 直接带摘要）；异常上抛交由回退处理。
-    不设人工篇数：有多少取多少（pool_cap 仅是防病态大池的安全上限）。"""
+    """Europe PMC REST search (resultType=core returns abstracts directly); exceptions propagate
+    to the fallback. No artificial paper cap: take whatever exists (pool_cap is only a safety
+    cap against pathological pools)."""
     response = _lit_get(EUROPE_PMC_SEARCH_URL, params={
         "query": query, "format": "json", "resultType": "core",
         "pageSize": min(pool_cap, 100),
     })
     papers: List[dict] = []
     for r in response.json().get("resultList", {}).get("result", []):
-        # 有 PMID 用 PMID；否则用 source:id 作去重键（AGR/PMC 等非 MED 来源）。
+        # Use PMID when present; otherwise use source:id as the dedup key (non-MED sources like AGR/PMC).
         pmid = clean_text(r.get("pmid")) or f"{r.get('source')}:{r.get('id')}"
         paper = _normalize_paper(pmid, r.get("title"), r.get("abstractText"),
                                  r.get("pubYear"), r.get("journalTitle"),
@@ -1493,7 +1558,7 @@ def _epmc_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]:
 
 
 def _pubmed_query(term: str, pool_cap: int, api_key: str) -> List[dict]:
-    """NCBI E-utilities 两段式：esearch 拿 PMID 列表 -> efetch 拿 XML 摘要。"""
+    """NCBI E-utilities two-step: esearch for the PMID list -> efetch for XML abstracts."""
     esearch_params = {"db": "pubmed", "term": term, "retmax": pool_cap, "retmode": "json"}
     if api_key:
         esearch_params["api_key"] = api_key
@@ -1518,8 +1583,8 @@ def _pubmed_query(term: str, pool_cap: int, api_key: str) -> List[dict]:
             chunk = "".join(el.itertext()).strip()
             abstract_parts.append(f"{label}: {chunk}" if label else chunk)
         abstract = " ".join(abstract_parts)
-        # 年份（selector 移植）：ArticleDate 电子/印刷完整日期优先，回退
-        # Journal/PubDate Year，再回退 MedlineDate 中的 4 位年。
+        # Year (ported from the selector): ArticleDate electronic/print complete date first,
+        # then Journal/PubDate Year, then the 4-digit year within MedlineDate.
         year = ""
         for date_el in article.findall("./MedlineCitation/Article/ArticleDate"):
             y = clean_text(date_el.findtext("Year"))
@@ -1536,7 +1601,7 @@ def _pubmed_query(term: str, pool_cap: int, api_key: str) -> List[dict]:
         journal = clean_text(article.findtext("./MedlineCitation/Article/Journal/Title"))
         pmid_el = article.find("./MedlineCitation/PMID")
         pmid = (pmid_el.text or "").strip() if pmid_el is not None else ""
-        # DOI 三处查找（selector 移植）：ELocationID -> PubmedData -> MedlineCitation。
+        # DOI searched in three places (ported from the selector): ELocationID -> PubmedData -> MedlineCitation.
         doi = ""
         for aid in (article.findall("./MedlineCitation/Article/ELocationID[@IdType='doi']")
                     + article.findall("./PubmedData/ArticleIdList/ArticleId")
@@ -1551,7 +1616,8 @@ def _pubmed_query(term: str, pool_cap: int, api_key: str) -> List[dict]:
 
 
 def _abstract_from_inverted(inverted: Optional[dict]) -> str:
-    """OpenAlex 摘要存为倒排索引 {word: [位置,...]}（JSON 键为字符串），按位置还原。"""
+    """OpenAlex abstracts are stored as inverted indexes {word: [positions,...]} (JSON keys are
+    strings); reconstruct by position."""
     if not inverted:
         return ""
     positions = {}
@@ -1564,21 +1630,24 @@ def _abstract_from_inverted(inverted: Optional[dict]) -> str:
 
 
 def _openalex_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]:
-    """OpenAlex works 检索：search= 支持布尔/引号且覆盖全文（实测对基因符号查询
-    召回远高于 title_and_abstract.search 的 filter 形式——后者 AND 组合命中 0，
-    精度交给 LLM 筛选层）；filter=has-abstract 只留有摘要的。selector 移植：
-    400（布尔不被支持）时降级普通词检索、游标翻页 + 页间 0.25s 礼貌限速。
-    PubMed 已收录论文带 ids.pmid，经 _paper_dedup_key 与其余源天然去重。免 key。"""
+    """OpenAlex works search: search= supports booleans/quotes and covers full text (measured:
+    recall for gene-symbol queries far exceeds the title_and_abstract.search filter form --
+    the latter's AND combinations hit 0; precision is left to the LLM filter layer);
+    filter=has-abstract keeps only papers with abstracts. Ported from the selector:
+    on 400 (booleans unsupported) downgrade to plain-word search; cursor pagination + 0.25s
+    courteous rate limit between pages.
+    Papers already in PubMed carry ids.pmid and dedup naturally with other sources via
+    _paper_dedup_key. Key-free."""
 
     def parse_work(work: dict) -> Optional[dict]:
         ids = work.get("ids") or {}
         pmid = clean_text((ids.get("pmid") or "").rstrip("/").rsplit("/", 1)[-1])
         doi = _clean_doi(work.get("doi") or "")
         if not pmid:
-            # 非 PubMed 论文用 doi:/openalex: 合成显示 ID（筛选/总结层按此匹配判定）。
+            # Non-PubMed papers get synthetic doi:/openalex: display IDs (filter/summary layers match on these).
             pmid = (f"doi:{doi}" if doi
                     else f"openalex:{ids.get('openalex', '').rstrip('/').rsplit('/', 1)[-1]}")
-        title = clean_text(work.get("display_name"))  # 新 API 的规范标题字段
+        title = clean_text(work.get("display_name"))  # canonical title field of the new API
         if not title:
             raw_title = work.get("title")
             title = clean_text((raw_title.get("display_name") or raw_title.get("raw") or "")
@@ -1617,11 +1686,13 @@ def _openalex_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]
 
 
 def _crossref_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]:
-    """Crossref 检索：query.bibliographic 不支持布尔（AND/引号按普通分词做
-    相关度匹配，实测一条基因查询能模糊命中上万条只沾物种边的论文），故：
-    去掉布尔语法送检 + 本地强制查询里的全部引号短语都出现在标题/摘要中
-    （补上 Crossref 缺的布尔语义）；filter=has-abstract 只留有摘要的，摘要为
-    JATS XML 需剥标签并反转义。Crossref 无 PMID，靠 DOI 与其余源去重。免 key。"""
+    """Crossref search: query.bibliographic does not support booleans (AND/quotes are treated as
+    plain-token relevance matching; measured: one gene query fuzzily hits tens of thousands of
+    papers only marginally related to the species), so:
+    strip boolean syntax before sending + locally enforce that all quoted phrases in the query
+    appear in title/abstract (adding the boolean semantics Crossref lacks); filter=has-abstract
+    keeps only papers with abstracts; abstracts are JATS XML, needing tag stripping and
+    unescaping. Crossref has no PMID; dedup with other sources via DOI. Key-free."""
     phrases = [p.strip().lower() for p in re.findall(r'"([^"]+)"', query) if p.strip()]
     plain = " ".join(query.replace(" AND ", " ").replace('"', " ").split())
     response = _lit_get(CROSSREF_SEARCH_URL, params={
@@ -1636,7 +1707,7 @@ def _crossref_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]
         abstract = re.sub(r"\s+", " ", abstract).strip()
         titles = item.get("title") or []
         title = titles[0] if titles else ""
-        # 布尔语义本地化：任一引号短语缺失即丢弃（防相关度噪声进池）。
+        # Localize boolean semantics: drop the record if any quoted phrase is missing (prevents relevance noise entering the pool).
         if phrases:
             haystack = f"{title} {abstract}".lower()
             if not all(p in haystack for p in phrases):
@@ -1652,8 +1723,8 @@ def _crossref_query(query: str, pool_cap: int = LIT_POOL_HARD_CAP) -> List[dict]
 
 
 def _query_source(name: str, query: str, fetch) -> List[dict]:
-    """单数据源查询（传输层重试已下沉到 _lit_get 的 selector 式退避）；失败
-    记日志返回空，不影响其余源。"""
+    """Single-source query (transport retries are pushed down into _lit_get's selector-style
+    backoff); failures are logged and return empty without affecting other sources."""
     try:
         return fetch()
     except Exception as error:
@@ -1662,13 +1733,15 @@ def _query_source(name: str, query: str, fetch) -> List[dict]:
 
 
 def _query_all_sources(query: str, pool_cap: int, api_key: str) -> Tuple[List[dict], str]:
-    """单条查询（梯子的一个级别）四源检索：
-    1. 精准源决定级别胜负——Europe PMC 优先、异常或 0 命中回退 PubMed
-       （梯子语义与四源扩展前完全一致，模糊源不得提前赢下级别）；
-    2. 级别命中后，OpenAlex（布尔+全文召回，含预印本）与 Crossref（本地
-       强制引号短语布尔、补 PubMed 未收录期刊）仅对同一查询做增补，按
-       PMID/DOI 跨源去重填到 pool_cap；单源失败不影响其余源。
-    未命中返回 ([], "none")，梯子继续下一级。"""
+    """Four-source retrieval for one query (one ladder level):
+    1. Precise sources decide the level -- Europe PMC first, with fallback to PubMed on
+       exception or 0 hits (ladder semantics identical to before the four-source extension;
+       fuzzy sources must not win a level early);
+    2. After a level hits, OpenAlex (boolean + full-text recall, incl. preprints) and Crossref
+       (local quoted-phrase boolean enforcement, covering journals PubMed does not index)
+       only supplement the same query, dedup by PMID/DOI across sources up to pool_cap; a
+       single-source failure does not affect the others.
+    On no hit return ([], "none"); the ladder continues to the next level."""
     papers: List[dict] = []
     precise = ""
     for name, fetch in (("europepmc", lambda: _epmc_query(query, pool_cap)),
@@ -1694,13 +1767,13 @@ def _query_all_sources(query: str, pool_cap: int, api_key: str) -> Tuple[List[di
             key = _paper_dedup_key(paper)
             existing = seen.get(key)
             if existing is not None:
-                # selector 移植：重复记录互补缺失字段（如 EPMC 缺摘要由 OpenAlex 补上）。
+                # Ported from the selector: duplicate records complement missing fields (e.g. OpenAlex supplies EPMC's missing abstract).
                 for field_name in ("title", "abstract", "year", "journal", "doi"):
                     if not existing.get(field_name) and paper.get(field_name):
                         existing[field_name] = paper[field_name]
                 continue
             seen[key] = paper
-            paper["source"] = name  # 记录首见来源（stats 可见各源贡献）
+            paper["source"] = name  # record the first-seen source (stats show each source's contribution)
             papers.append(paper)
             added += 1
         if added:
@@ -1709,9 +1782,10 @@ def _query_all_sources(query: str, pool_cap: int, api_key: str) -> Tuple[List[di
 
 
 def _query_fuzzy_rescue(queries: List[str], pool_cap: int) -> Tuple[List[dict], str]:
-    """精准源在所有级别全空时的兜底：OpenAlex（search= 支持布尔，仍按梯子
-    级别顺序试）-> Crossref（本地布尔条件已强制）。只复用梯子查询串，
-    模糊源的命中不回馈精准梯子。"""
+    """Fallback when precise sources come up empty at every level: OpenAlex (search= supports
+    booleans, still tried in ladder order) -> Crossref (local boolean conditions already
+    enforced). Only reuses ladder query strings;
+    fuzzy-source hits do not feed back into the precise ladder."""
     for query in queries:
         papers = _query_source("openalex", query,
                                lambda q=query: _openalex_query(q, pool_cap))
@@ -1729,31 +1803,38 @@ def _query_fuzzy_rescue(queries: List[str], pool_cap: int) -> Tuple[List[dict], 
     return [], "none"
 
 
-# 检索构成留痕（gene_id -> 阶梯命中查询/池构成），run_literature_stage 落盘
-# _ladder_hits.json 供报告归因（池增量来自裸符号并入还是源漂移）。
+# Retrieval provenance (gene_id -> ladder-hit queries/pool composition); run_literature_stage
+# writes _ladder_hits.json for report attribution (whether pool growth came from bare-symbol
+# merging or source drift).
 _LADDER_LOCK = threading.Lock()
 _LADDER_HITS: Dict[str, dict] = {}
 
 
 def retrieve_gene_papers(gene_id: str, gene_symbol: str, organism: str,
                           api_key: str = "", pool_cap: int = LIT_POOL_HARD_CAP) -> Tuple[List[dict], str]:
-    """检索 = 阶梯命中池 ∪ 裸符号池（无条件并入）。阶梯（首个命中>=1 篇的
-    级别生效，胜负只由精准源 EPMC/PubMed 判定）：精确 gene ID -> 符号+物种。
-    无论阶梯命中与否，裸符号（BnaXxx 与剥前缀 Xxx，无物种约束）四源查询
-    并入同池去重（via_bare_symbol 留痕）——跨物种同符号直系同源文献由此
-    进入，交由筛选层 homolog_match 把关。池合并按跨源去重键归并（同 PMID/
-    DOI 同一工作只留一条），再做预印本->正式版合并（保留正式版）。合并池
-    截到 LIT_CACHE_HARD_CAP
-    （与缓存写盘上限一致，筛选与缓存所见相同）。全部 0 命中走模糊源兜底
-    （OpenAlex -> Crossref，均带本地布尔保障）。永不抛异常：全部失败返回
+    """Retrieval = ladder-hit pool ∪ bare-symbol pool (merged unconditionally). The ladder (the
+    first level with >= 1 hit wins; only precise sources EPMC/PubMed decide): exact gene ID ->
+    symbol + species.
+    Regardless of ladder hits, bare-symbol (BnaXxx and stripped-prefix Xxx, no species
+    constraint) four-source queries merge into the same pool with dedup (via_bare_symbol
+    traces it) -- same-symbol ortholog papers from other species enter this way and are gated
+    by the filter layer's homolog_match. Pool merging consolidates by cross-source dedup key
+    (same PMID/DOI = one work kept once), then applies preprint->published merging (keeping
+    published versions). The merged pool is truncated to LIT_CACHE_HARD_CAP
+    (matching the cache write cap, so filtering and the cache see the same pool). With all 0
+    hits, fall back to fuzzy sources
+    (OpenAlex -> Crossref, both with local boolean safeguards). Never raises: on total failure
+    returns empty.
     ([], "none")。
 
-    检索只按基因本身（ID/符号），不带表型约束：先把该基因的全部文献捞回来，
-    与实验表型（如缺氧）的相关性判断完全交给下游 LLM 筛选层（filter_gene_papers
-    的 phenotype_discussed/phenotype_match 判定）——表型词 AND 进查询会过早
-    清空池子（zero_hit 的主因），召回与精度分层。"""
+    Retrieval is by the gene itself only (ID/symbol), with no phenotype constraint: retrieve
+    all of the gene's papers first and hand relevance-to-the-experimental-phenotype (e.g.
+    hypoxia) entirely to the downstream LLM filter layer (filter_gene_papers's
+    phenotype_discussed/phenotype_match judgments) -- ANDing phenotype words into the query
+    empties the pool prematurely (the main cause of zero_hit); recall and precision are
+    layered."""
     symbols = [gene_symbol] if gene_symbol else []
-    # Bna 前缀剥离（与本文件 extract_gene_ids 的 ZS11 约定一致）。
+    # Bna prefix stripping (consistent with this file's extract_gene_ids ZS11 convention).
     if gene_symbol.startswith("Bna") and len(gene_symbol) > 3:
         symbols.append(gene_symbol[3:])
     queries = [f'"{gene_id}"']
@@ -1772,7 +1853,7 @@ def retrieve_gene_papers(gene_id: str, gene_symbol: str, organism: str,
                 _pool_merge_paper(pool, p)
 
     def _pool_papers() -> List[dict]:
-        # 池内键含 doi: 别名（与主键指向同一对象），物化列表按对象身份去重。
+        # Pool keys include doi: aliases (pointing to the same object as the primary key); list materialization dedups by object identity.
         seen, out = set(), []
         for p in pool.values():
             if id(p) not in seen:
@@ -1785,8 +1866,10 @@ def retrieve_gene_papers(gene_id: str, gene_symbol: str, organism: str,
         sorted({p.get("source", "?") for p in ladder_papers})) \
         if ladder_papers else "none"
     n_ladder = len(ladder_papers)
-    # 裸符号无条件并入（无物种约束；跨物种同源文献由此进入，筛选层把关）；
-    # 并池按跨源去重键归并（PPR 记录/DOI 条目/数字 PMID 同一工作不双计）。
+    # Bare symbols merged unconditionally (no species constraint; cross-species homolog papers
+    # enter this way, gated by the filter layer);
+    # pool merging consolidates by cross-source dedup key (PPR records/DOI entries/digit PMIDs
+    # of the same work are not double-counted).
     n_bare = 0
     for bare in symbols:
         papers, _ = _query_all_sources(f'"{bare}"', pool_cap, api_key)
@@ -1796,7 +1879,8 @@ def retrieve_gene_papers(gene_id: str, gene_symbol: str, organism: str,
     if not pool:
         return _query_fuzzy_rescue(queries, pool_cap)
     papers_all = _pool_papers()
-    # 预印本 -> 正式版合并（同一工作的双态只留正式版；无正式版预印本保留）。
+    # Preprint -> published merge (keep only the published version of a work's dual state;
+    # preprints without a published version stay).
     papers_all, n_preprint_merged = merge_preprint_versions(papers_all)
     merged = papers_all[:LIT_CACHE_HARD_CAP]
     with _LADDER_LOCK:
@@ -1808,7 +1892,7 @@ def retrieve_gene_papers(gene_id: str, gene_symbol: str, organism: str,
 
 
 def _organism_from_background(background: dict) -> str:
-    """从 background YAML 原文里解析 `organism:` 行（parse_background 保留 raw 原文）。"""
+    """Parse the `organism:` line from the raw background YAML (parse_background keeps the raw text)."""
     for line in (background.get("raw") or "").splitlines():
         stripped = line.strip()
         if stripped.lower().startswith("organism:"):
@@ -1818,7 +1902,7 @@ def _organism_from_background(background: dict) -> str:
 
 def build_lit_summarizer_payload(gene_id: str, annotation: dict, papers: List[dict],
                                  background: dict) -> dict:
-    """总结器 payload：基因 + 注释摘录 + 截断后的论文列表。"""
+    """Summarizer payload: gene + annotation excerpt + truncated paper list."""
     return {
         "gene_id": gene_id,
         "organism": _organism_from_background(background),
@@ -1833,7 +1917,7 @@ def build_lit_summarizer_payload(gene_id: str, annotation: dict, papers: List[di
 
 
 def validate_lit_summary(result: Any, gene_id: str, supplied_pmids: set) -> dict:
-    """call_json_llm 的重试校验器：summary 非空、gene_id 一致、pmids 不越供给集合。"""
+    """Retry validator for call_json_llm: summary non-empty, gene_id matches, pmids within the supplied set."""
     if not isinstance(result, dict):
         raise ValueError("literature summary response is not a JSON object")
     summary = clean_text(result.get("summary"))
@@ -1863,7 +1947,7 @@ def validate_lit_summary(result: Any, gene_id: str, supplied_pmids: set) -> dict
 def summarize_gene_literature(gene_id: str, annotation: dict, papers: List[dict],
                               background: dict, api_url: str, api_key: str,
                               model: str) -> dict:
-    """单基因一次 LLM 总结（复用 call_json_llm 的重试与 JSON 容错）。"""
+    """One LLM summary for one gene (reusing call_json_llm's retries and JSON tolerance)."""
     payload = build_lit_summarizer_payload(gene_id, annotation, papers, background)
     return call_json_llm(
         LITERATURE_SYSTEM, payload, api_url, api_key, model, f"Literature {gene_id}",
@@ -1874,9 +1958,11 @@ def summarize_gene_literature(gene_id: str, annotation: dict, papers: List[dict]
 
 def build_lit_filter_payload(gene_id: str, annotation: dict, papers: List[dict],
                              background: dict, gene_symbol: str = "") -> dict:
-    """筛选 payload：基因符号 + Function / GO / KEGG 注释 + 表型关键词 + 候选论文。
-    gene_symbol 是 LLM 判定同符号直系同源（homolog_match）的依据——裸符号并入
-    后跨物种文献进入池子，无符号则 LLM 无从判断同源。"""
+    """Filter payload: gene symbol + Function / GO / KEGG annotations + phenotype keywords +
+    candidate papers.
+    gene_symbol is the basis for the LLM's same-symbol ortholog judgment (homolog_match) --
+    after bare symbols merge, cross-species papers enter the pool; without a symbol the LLM
+    has no way to judge homology."""
     return {
         "gene_id": gene_id,
         "gene_symbol": gene_symbol,
@@ -1893,12 +1979,15 @@ def build_lit_filter_payload(gene_id: str, annotation: dict, papers: List[dict],
 
 
 def _lit_filter_selected(v: dict) -> bool:
-    """选择规则的确定性实现（不信任 LLM 自己的 selected，本地重算）：
-    基因维度 = 直接匹配（annotation_match）或 同源匹配（homolog_match）；
-    综述（is_review）、无关农艺性状（phenotype_other）与表型不同类论文
-    （phenotype_relation=none：纯机制/激素发育/非生物胁迫/不同病原类型病害）
-    一票否决——入选论文必须有同类表型证据（direct 或 indirect，如真菌病害
-    目标 -> 其它真菌病害）；有表型信息 -> 表型 + 基因维度 + GO/KEGG 全匹配。"""
+    """Deterministic implementation of the selection rule (do not trust the LLM's own
+    `selected`; recompute locally):
+    gene dimension = direct match (annotation_match) or homolog match (homolog_match);
+    reviews (is_review), unrelated agronomic traits (phenotype_other), and papers of a
+    different phenotype class (phenotype_relation=none: pure mechanism / hormone-development /
+    abiotic stress / different pathogen type) are vetoed outright -- selected papers must have
+    same-class phenotype evidence (direct or indirect, e.g. target is a fungal disease ->
+    other fungal diseases); with phenotype info -> phenotype + gene dimension + GO/KEGG all
+    matched."""
     gene_dimension = v["annotation_match"] or v["homolog_match"]
     return bool(gene_dimension and v["gokegg_match"]
                 and not v["is_review"] and not v["phenotype_other"]
@@ -1907,8 +1996,9 @@ def _lit_filter_selected(v: dict) -> bool:
 
 
 def validate_lit_filter(result: Any, supplied_pmids: List[str]) -> dict:
-    """筛选响应校验器：每个供给的 pmid 都要有判定，七个布尔字段 + 表型关系
-    分类（direct/indirect/none）齐全（缺失即重试）；selected 由本地规则重算覆盖。"""
+    """Filter response validator: every supplied pmid must have a verdict, with all seven
+    boolean fields + the phenotype-relation classification (direct/indirect/none) present
+    (missing means retry); selected is overwritten by the locally recomputed rule."""
     if not isinstance(result, dict) or not isinstance(result.get("verdicts"), list):
         raise ValueError("literature filter response has no 'verdicts' list")
     by_pmids: Dict[str, dict] = {}
@@ -1935,20 +2025,21 @@ def validate_lit_filter(result: Any, supplied_pmids: List[str]) -> dict:
     missing = [x for x in supplied_pmids if x not in by_pmids]
     if missing:
         raise ValueError(f"literature filter skipped paper(s): {missing[:3]}")
-    # 按供给顺序返回（与论文列表对齐）。
+    # Returned in the supplied order (aligned with the paper list).
     return {"verdicts": [by_pmids[x] for x in supplied_pmids]}
 
 
 def filter_gene_papers(gene_id: str, annotation: dict, papers: List[dict],
                        background: dict, api_url: str, api_key: str,
                        model: str, gene_symbol: str = "") -> Tuple[List[dict], List[dict]]:
-    """LLM 逐篇筛选（分批）：返回 (选中论文, 全部判定)。选中规则本地重算，
-    LLM 只提供七个布尔判定（annotation/homolog/gokegg/phenotype_discussed/
-    phenotype_match/phenotype_other/is_review）+ 表型关系分类 phenotype_relation
-    （direct=直接研究目标表型如菌核病 / indirect=同类表型如其它真菌病害 /
-    none=纯机制或不同类表型, 一律不入选），分类标签随判定与选中论文带回
-    下游。任一批彻底失败时
-    抛错（调用方降级为不筛选，不让整个基因丢文献）。"""
+    """LLM per-paper filtering (batched): returns (selected papers, all verdicts). Selection is
+    recomputed locally; the LLM only provides seven boolean judgments (annotation/homolog/
+    gokegg/phenotype_discussed/phenotype_match/phenotype_other/is_review) + the
+    phenotype-relation classification (direct = directly studies the target phenotype such as
+    sclerotinia rot / indirect = same-class phenotype such as other fungal diseases / none =
+    pure mechanism or a different phenotype class, never selected); classification labels go
+    back downstream with the verdicts and selected papers. If any batch fails outright,
+    raises (the caller degrades to no filtering so the gene does not lose its literature)."""
     verdicts: List[dict] = []
     chunks = [papers[i:i + LIT_FILTER_CHUNK]
               for i in range(0, len(papers), LIT_FILTER_CHUNK)]
@@ -1975,18 +2066,23 @@ def filter_gene_papers(gene_id: str, annotation: dict, papers: List[dict],
 def literature_worker(gene_id: str, annotations: Dict[str, dict], background: dict,
                       config: dict, lit_dir: Path, api_url: str, api_key: str,
                       model: str, symbol: str = "") -> dict:
-    """线程池单元：缓存优先检索 -> LLM 筛选 -> LLM 总结 -> 落盘缓存。永不抛异常。
+    """Thread-pool unit: cache-first retrieval -> LLM filtering -> LLM summarization -> write
+    cache. Never raises.
 
-    流程（schema=LIT_CACHE_SCHEMA 缓存，四源检索）：
-    1. 检索不限篇数（安全上限 LIT_POOL_HARD_CAP；阶梯命中池 ∪ 裸符号无物种池；
-       池合并按跨源去重键归并 + 预印本->正式版合并，同一工作不重复入选）；
-    2. LLM 逐篇判定（annotation/homolog/gokegg/phenotype 五布尔 + is_review
-       + phenotype_other 七布尔 + phenotype_relation 三分类），本地按「基因维度
-       = 注释或同源匹配；综述/无关性状/表型不同类（relation=none：纯机制/
-       激素发育/非生物胁迫/不同病原类型）一票否决；有表型信息 -> +GO/KEGG
-       +表型全匹配；无表型信息 -> +GO/KEGG 匹配」重算 selected；
-    3. 只有选中的论文进入总结（summarize）与后续机制生成。
-    缓存陈旧规则：symbol 变更且 0 命中重查；filter/summary 模型或论文指纹变更重做。"""
+    Flow (schema = LIT_CACHE_SCHEMA cache, four-source retrieval):
+    1. Retrieval is unbounded in paper count (safety cap LIT_POOL_HARD_CAP; ladder-hit pool ∪
+       bare-symbol no-species pool; pool merging consolidates by cross-source dedup key +
+       preprint->published merge, the same work never enters twice);
+    2. LLM per-paper judgment (annotation/homolog/gokegg/phenotype five booleans + is_review
+       + phenotype_other seven booleans + phenotype_relation three-way classification), with
+       selected recomputed locally by "gene dimension = annotation or homolog match; reviews /
+       unrelated traits / different phenotype class (relation=none: pure mechanism / hormone-
+       development / abiotic stress / different pathogen type) vetoed; with phenotype info ->
+       + GO/KEGG + phenotype all matched; without phenotype info -> + GO/KEGG matched";
+    3. Only selected papers proceed to summarization (summarize) and later mechanism
+       generation.
+    Cache-staleness rules: re-query when the symbol changed and hits are 0; redo when the
+    filter/summary model or paper fingerprint changed."""
     cache_path = lit_dir / f"{gene_id}.json"
     try:
         cached = load_json(cache_path) if cache_path.exists() else None
@@ -2000,11 +2096,12 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
                 gene_id, symbol, _organism_from_background(background),
                 config.get("ncbi_api_key") or "")
         fingerprint = hashlib.md5("|".join(p["pmid"] for p in papers).encode("utf-8")).hexdigest()
-        # 各数据源贡献的论文数（四源合并检索的贡献可见性）。
+        # Paper counts contributed by each source (visibility into the four-source merged retrieval's contributions).
         source_counts = dict(Counter(p.get("source") or "unknown" for p in papers))
         if not papers:
-            # 0 命中也写缓存（zero_hit 标记 + 本次用的 symbol），避免每个 run
-            # 对永久无文献基因重查；symbol 变了（如补上 display_id）才会重查。
+            # Cache 0-hit results too (zero_hit marker + the symbol used this run), so every run
+            # does not re-query permanently literature-less genes; a changed symbol (e.g. after
+            # display_id is filled in) does trigger a re-query.
             write_json(cache_path, {"gene_id": gene_id, "schema": LIT_CACHE_SCHEMA,
                                     "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                     "source": source, "zero_hit": True, "papers": [],
@@ -2012,7 +2109,7 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
                                     "summary": None})
             return {"gene_id": gene_id, "status": "no_literature", "reason": "zero_hit",
                     "source": source, "n_papers": 0, "n_kept": 0, "pmids": [], "summary": None}
-        # ---- LLM 筛选：只让符合规则的论文进入总结与机制生成 ----
+        # ---- LLM filtering: only rule-compliant papers proceed to summarization and mechanism generation ----
         filter_fresh = (cache_fresh and cached.get("filter_model") == model
                         and isinstance(cached.get("filter_verdicts"), list))
         if filter_fresh:
@@ -2023,7 +2120,7 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
                     gene_id, annotation, papers, background, api_url, api_key, model,
                     gene_symbol=symbol)
             except Exception as error:
-                # 筛选失败（LLM 端点问题）：不留不确定的文献，下次 run 重筛。
+                # Filtering failed (LLM endpoint issue): keep no uncertain literature; re-filter next run.
                 log(f"Literature {gene_id}: filtering failed ({type(error).__name__}: {error})")
                 write_json(cache_path, {"gene_id": gene_id, "schema": LIT_CACHE_SCHEMA,
                                         "retrieved_at": (cached or {}).get("retrieved_at") or time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -2037,7 +2134,7 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
         kept = [p for p in papers if p["pmid"] in kept_ids]
         kept_fingerprint = hashlib.md5("|".join(p["pmid"] for p in kept).encode("utf-8")).hexdigest()
         if not kept:
-            # 全被筛掉：判定入缓存（下次 run 免重筛），该基因无文献证据。
+            # All filtered out: verdicts go into the cache (next run skips re-filtering); the gene has no literature evidence.
             write_json(cache_path, {"gene_id": gene_id, "schema": LIT_CACHE_SCHEMA,
                                     "retrieved_at": (cached or {}).get("retrieved_at") or time.strftime("%Y-%m-%dT%H:%M:%S"),
                                     "source": source, "papers": papers[:LIT_CACHE_HARD_CAP],
@@ -2047,7 +2144,7 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
             return {"gene_id": gene_id, "status": "no_literature", "reason": "filtered_out",
                     "source": source, "n_papers": len(papers), "n_kept": 0,
                     "source_counts": source_counts, "pmids": [], "summary": None}
-        # ---- 总结（仅对选中论文）----
+        # ---- Summarization (selected papers only) ----
         summary_fresh = (filter_fresh and cached.get("summary_model") == model
                          and cached.get("summary")
                          and cached.get("summary_papers_fingerprint") == kept_fingerprint)
@@ -2059,7 +2156,8 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
                     gene_id, annotation, kept, background, api_url, api_key, model)
                 summary_model = model
             except Exception as error:
-                # 总结失败：论文与判定留缓存，下次 run 只补总结不重检索重筛。
+                # Summarization failed: papers and verdicts stay in the cache; next run only fills
+                # in summaries, without re-retrieving or re-filtering.
                 log(f"Literature {gene_id}: summarization failed ({type(error).__name__}: {error})")
                 write_json(cache_path, {"gene_id": gene_id, "schema": LIT_CACHE_SCHEMA,
                                         "retrieved_at": (cached or {}).get("retrieved_at") or time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -2071,8 +2169,10 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
                         "source": source, "n_papers": len(papers), "n_kept": len(kept),
                         "source_counts": source_counts, "pmids": [p["pmid"] for p in kept],
                         "summary": None}
-        # 交叉校验：总结者读完摘要后一个 PMID 都不认（summary.pmids 为空）
-        # -> 文献不进入机制生成（筛选层放行但总结层判定无一是关于该基因的）。
+        # Cross-check: the summarizer recognized no PMID at all after reading the abstracts
+        # (summary.pmids empty)
+        # -> the literature does not enter mechanism generation (the filter layer admitted them
+        # but the summary layer judged none of them about this gene).
         if not summary or not summary.get("pmids"):
             write_json(cache_path, {"gene_id": gene_id, "schema": LIT_CACHE_SCHEMA,
                                     "retrieved_at": (cached or {}).get("retrieved_at") or time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -2107,17 +2207,18 @@ def literature_worker(gene_id: str, annotations: Dict[str, dict], background: di
 
 
 # --------------------------------------------------------------------------- #
-# gene id -> gene symbol 解析链（307 表 ∪ crop 表 = 317 物种）
+# gene id -> gene symbol resolution chain (307 table ∪ crop table = 317 species)
 #
-# 来源三级（逐级回退, 测试见 old-agents/Mechanism_Agent.bak-20261110 下
+# Three-tier sources (fallback level by level; tests in old-agents/Mechanism_Agent.bak-20261110)
 # test_species_symbol_resolver.py / test_symbol_accuracy_and_coverage.py）:
-#   L1 本地 gene-info/<taxid>.csv（307 物种, UniProt 导出: Gene ID -> Gene Names
-#      首 token; ~89% 行退化为 locus tag, 严格校验后剔除）;
-#   L2 本地油菜 ZS11 特例表（Bna<ZS> id -> 'Bna'+At Name 最后一个非占位 token,
-#      与 display_id 生成规则一致, top20 csv 20/20 回归）;
-#   L3 在线三级链（GET-only, 本服务器 POST 端点全灭）: mygene（NCBI 中心,
-#      附 entrezgene uid 回环验证）-> uniprot 双查询（TrEMBL 覆盖最广）->
-#      kegg（find/genes id 精确行）。符号一律过 _symbol_valid 严格校验。
+#   L1 local gene-info/<taxid>.csv (307 species, UniProt export: Gene ID -> Gene Names first
+#      token; ~89% of rows degrade to locus tags and are removed by strict validation);
+#   L2 local oilseed-rape ZS11 special-case table (Bna<ZS> id -> 'Bna' + the last non-placeholder
+#      token of At Name, consistent with the display_id generation rule; top20 csv 20/20 regression);
+#   L3 online three-tier chain (GET-only; the server's POST endpoints are all dead): mygene
+#      (NCBI-centric, with entrezgene uid loop-back verification) -> uniprot double query
+#      (TrEMBL has the broadest coverage) -> kegg (find/genes exact id rows). Symbols always
+#      pass _symbol_valid strict validation.
 # --------------------------------------------------------------------------- #
 _REPO_ROOT = PROJECT_ROOT.parent                                  # aego-agent/
 SYMBOL_GENE_INFO_DIR = _REPO_ROOT / "307-data" / "307-species" / "gene-info"
@@ -2127,10 +2228,11 @@ SYMBOL_ZS11_FILE = _REPO_ROOT / "out" / "bnapus" / "zs11_gene_info_addSymbol_Did
 MYGENE_QUERY_URL = "https://mygene.info/v3/query"
 KEGG_FIND_GENES_URL = "https://rest.kegg.jp/find/genes"
 SYMBOL_UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"
-# '-' 系占位符（zs11 At Name 列与 gene-info Gene Names 都会出现）
+# '-' style placeholders (appear in both the zs11 At Name column and gene-info Gene Names)
 _SYMBOL_PLACEHOLDERS = {"", "-", "--", "-,-", "n/a", "na", "none", "unknown"}
-# locus id 回显正则（各参考基因组 gene id 形态; 回显的检索价值≈直接用 gene id
-# 检索, 全拒收——实测 27 命中里 11 个是回显, 15/15 真符号经往返验证全 CONFIRMED）
+# locus id echo regex (gene id forms of various reference genomes; an echo's retrieval value ≈
+# searching the gene id directly, so all are rejected -- measured: 11 of 27 hits were echoes;
+# 15/15 true symbols verified round-trip all CONFIRMED)
 _SYMBOL_ECHO_PATTERNS = [
     r"^AT[1-5CM]G\d{5}$",                       # Arabidopsis AGI
     r"^LOC\d+$", r"^LOC_[A-Za-z]{2}\d{2}g\d{4,5}$",   # NCBI / MSU rice
@@ -2143,9 +2245,9 @@ _SYMBOL_ECHO_PATTERNS = [
     r"^GH_[A-Z]\d+G\d+$", r"^Gohir\S+$",         # cotton
     r"^Bna[A-Z]\d+G\d+\w*$",                     # B. napus Darmor / ZS11
     r"^CISIN_\S+$", r"^Csin\d+G\d+\w*$",         # citrus
-    r"^KY\d+_\d+$", r"^KPL\d+_\d+$",             # potato / 307 表 NCBI 装配前缀
+    r"^KY\d+_\d+$", r"^KPL\d+_\d+$",             # potato / 307-table NCBI assembly prefixes
     r"^MELO\S+$", r"^Manes\S+$", r"^CsaV?\d+G\d+\w*$", r"^Bradi\d+g\d+$",
-    r"^[A-Z]{2,4}\d+G\d+(\.\d+)?[a-z]?$",        # NCBI 装配 <前缀><染色体>G<编号> 通用
+    r"^[A-Z]{2,4}\d+G\d+(\.\d+)?[a-z]?",        # NCBI assembly <prefix><chromosome>G<number> generic
 ]
 
 _SYMBOL_LOCK = threading.Lock()
@@ -2155,9 +2257,10 @@ _SYMBOL_LAST_CALL = 0.0
 
 
 def _symbol_valid(token: str, gene_id: str = "") -> str:
-    """符号严格校验: 非占位、无空格（KEGG 多词描述文本）、不等于 gene id、
-    非 locus id 回显、形态合理（2-15 字符含字母; 全小写长 token 是蛋白名误报,
-    短小写真符号如 rbcS 不受影响）。无效返回空串。"""
+    """Strict symbol validation: not a placeholder, no spaces (KEGG multi-word description
+    text), not equal to the gene id, not a locus-id echo, plausible shape (2-15 characters with
+    letters; long all-lowercase tokens are protein-name false positives, while short lowercase
+    real symbols like rbcS are unaffected). Returns an empty string when invalid."""
     token = (token or "").strip()
     if (token.lower() in _SYMBOL_PLACEHOLDERS or " " in token or token == gene_id
             or any(re.match(p, token, re.I) for p in _SYMBOL_ECHO_PATTERNS)):
@@ -2173,8 +2276,9 @@ def _symbol_valid(token: str, gene_id: str = "") -> str:
 
 
 def _symbol_first_token(names: str) -> str:
-    """UniProt Gene Names 首 token: ';'/',' 取第一段, 段内空白再取首词
-    （格式为 "symbol ORF名", 如 "rps1 EZV62_030001"——空格后是 locus 回显）。"""
+    """UniProt Gene Names first token: split on ';'/',' and take the first segment, then the
+    first word within whitespace (the format is "symbol ORF name", e.g. "rps1 EZV62_030001" --
+    after the space is a locus echo)."""
     for segment in names.replace(",", ";").split(";"):
         for word in segment.split():
             return word
@@ -2182,8 +2286,9 @@ def _symbol_first_token(names: str) -> str:
 
 
 def _symbol_taxid(organism: str) -> str:
-    """物种拉丁名 -> taxid（307 表 species_latin / crop 表 Organism 取 '(' 前段,
-    忽略大小写与 subsp. 之后的差异; 懒加载进程内缓存）。"""
+    """Species latin name -> taxid (the 307 table's species_latin / the crop table's Organism,
+    taking the part before '('; case-insensitive, ignoring differences after subsp.; lazily
+    loaded in-process cache)."""
     organism = clean_text(organism)
     if not organism:
         return ""
@@ -2207,8 +2312,9 @@ def _symbol_taxid(organism: str) -> str:
                     taxid = clean_text(row.get("taxid"))
                     if latin and taxid.isdigit() and latin not in index:
                         index[latin] = taxid
-        # 归一化键: 去 subsp./var. 尾巴, 双词（属+种）即可匹配; crop 表优先
-        # （如 "Oryza sativa" 二义时取 crop 的 japonica 39947 而非 307 表 indica）。
+        # Normalized key: strip subsp./var. tails; two words (genus + species) suffice to match;
+        # the crop table takes priority (e.g. when "Oryza sativa" is ambiguous, take the crop
+        # table's japonica 39947 rather than the 307 table's indica).
         norm: Dict[str, str] = {}
 
         def _norm_key(key: str) -> str:
@@ -2227,7 +2333,7 @@ def _symbol_taxid(organism: str) -> str:
 
 
 def _symbol_from_gene_info(taxid: str, gene_id: str) -> str:
-    """L1: gene-info/<taxid>.csv（UniProt 导出）Gene ID -> Gene Names 首 token。"""
+    """L1: gene-info/<taxid>.csv (UniProt export) Gene ID -> Gene Names first token."""
     if not taxid:
         return ""
     with _SYMBOL_LOCK:
@@ -2240,14 +2346,15 @@ def _symbol_from_gene_info(taxid: str, gene_id: str) -> str:
                         gid = clean_text(row.get("Gene ID"))
                         token = _symbol_valid(_symbol_first_token(row.get("Gene Names") or ""), gid)
                         if gid and token:
-                            index[gid] = token       # 只留真符号（~89% 行退化为 locus tag）
+                            index[gid] = token       # keep only true symbols (~89% of rows degrade to locus tags)
             _SYMBOL_STATE["gi"][taxid] = index
         return _SYMBOL_STATE["gi"][taxid].get(gene_id, "")
 
 
 def _symbol_from_zs11(gene_id: str) -> str:
-    """L2: 油菜 ZS11 特例表。At Name 列是别名列表, display_id 的实际规则 =
-    取最后一个非占位 token 再加 Bna 前缀（top20 csv 20/20 回归验证）。"""
+    """L2: oilseed-rape ZS11 special-case table. The At Name column is an alias list; the actual
+    display_id rule = take the last non-placeholder token and prepend Bna (verified by the
+    top20 csv 20/20 regression)."""
     with _SYMBOL_LOCK:
         if _SYMBOL_STATE["zs11"] is None:
             index: Dict[str, str] = {}
@@ -2266,7 +2373,8 @@ def _symbol_from_zs11(gene_id: str) -> str:
 
 
 def _symbol_online_get(url: str, params: Dict[str, str], text: bool = False):
-    """在线解析统一 GET（限速 + 1 次退避重试; 本服务器 POST 端点全灭, 只用 GET）。"""
+    """Unified GET for online resolution (rate-limited + 1 backoff retry; the server's POST
+    endpoints are all dead, GET only)."""
     global _SYMBOL_LAST_CALL
     with _SYMBOL_LOCK:
         wait = 0.3 - (time.monotonic() - _SYMBOL_LAST_CALL)
@@ -2303,15 +2411,18 @@ def _symbol_online_cache_put(key: str, symbol: str) -> None:
 
 
 def _symbol_online_chain(gene_id: str, taxid: str) -> str:
-    """L3 在线三级链: mygene（附 uid 回环验证）-> uniprot 双查询 -> kegg。
-    全部失败/被严格校验拒收返回空串。结果写磁盘缓存（重跑免再查）。"""
+    """L3 online three-tier chain: mygene (with uid loop-back verification) -> uniprot double
+    query -> kegg.
+    Returns an empty string when everything fails or strict validation rejects. Results go to a
+    disk cache (reruns skip re-querying)."""
     cache_key = f"{taxid}:{gene_id}"
     cached = _symbol_online_cache_get(cache_key)
     if cached is not None:
         return cached
     symbol = ""
-    # 1) mygene: NCBI 中心聚合; symbol 过严格校验后, 用 entrezgene uid 反查回环
-    #    （id->symbol->id 闭环, 实测 15/15 CONFIRMED 的主路径）。
+    # 1) mygene: NCBI-centric aggregation; after the symbol passes strict validation, verify a
+    #    loop-back via entrezgene uid (the id->symbol->id closed loop, the main path measured at
+    #    15/15 CONFIRMED).
     try:
         body = _symbol_online_get(MYGENE_QUERY_URL, {
             "q": gene_id, "species": taxid, "fields": "symbol,entrezgene", "size": 5})
@@ -2325,12 +2436,13 @@ def _symbol_online_chain(gene_id: str, taxid: str) -> str:
                     "fields": "symbol,entrezgene", "size": 10})
                 if not any(str(h.get("entrezgene") or "") == uid
                            for h in (verify.get("hits") or [])):
-                    candidate = ""              # 回环失败: 不采信
+                    candidate = ""              # loop-back failed: do not trust
             symbol = candidate
     except Exception:
         pass
-    # 2) uniprot 双查询回退: gene: 域只索引规范符号, locus tag 形态需引号短语
-    #    全文查询（实测大豆/番茄）; 遍历结果行取首个过校验的符号。
+    # 2) uniprot double-query fallback: the gene: field only indexes canonical symbols; locus
+    #    tag shapes need quoted-phrase full-text queries (measured on soybean/tomato); iterate
+    #    result rows and take the first symbol passing validation.
     if not symbol:
         try:
             for query in (f"gene:{gene_id} AND organism_id:{taxid}",
@@ -2358,8 +2470,9 @@ def _symbol_online_chain(gene_id: str, taxid: str) -> str:
                     break
         except Exception:
             pass
-    # 3) kegg: find/genes 行 id 部分精确匹配, name 域首 token（多词描述文本被
-    #    严格校验拒收; 实测水稻 RAP/大豆/土豆走此路, SHMT 经自回环验证）。
+    # 3) kegg: find/genes exact match on the row's id part, first token of the name field
+    #    (multi-word description text is rejected by strict validation; measured: rice RAP /
+    #    soybean / potato go this route; SHMT verified via self loop-back).
     if not symbol:
         try:
             text = _symbol_online_get(f"{KEGG_FIND_GENES_URL}/{gene_id}", {}, text=True)
@@ -2376,8 +2489,8 @@ def _symbol_online_chain(gene_id: str, taxid: str) -> str:
 
 
 def resolve_gene_symbol(gene_id: str, organism: str = "", online: bool = True) -> str:
-    """gene id -> symbol 总入口: L1 本地 gene-info -> L2 油菜 zs11 特例 ->
-    L3 在线三级链（online=False 或无 taxid 时止于本地）。永不抛异常。"""
+    """gene id -> symbol main entry: L1 local gene-info -> L2 oilseed-rape zs11 special case ->
+    L3 online three-tier chain (stops at local when online=False or no taxid). Never raises."""
     gene_id = clean_text(gene_id)
     if not gene_id:
         return ""
@@ -2400,10 +2513,11 @@ def resolve_gene_symbol(gene_id: str, organism: str = "", online: bool = True) -
 def _lit_gene_symbol(gene_id: str, annotations: Dict[str, dict],
                      symbol_overrides: Optional[Dict[str, str]],
                      organism: str = "", online: bool = True) -> str:
-    """检索回退用的基因符号：Gene Names 首 token 优先（过严格校验, locus 回显
-    视为无符号继续回退），缺则用排名表 display_id（如 BnaWRKY40.C06 取前缀
-    BnaWRKY40——ZS11 这类 ID 的注释常无 Gene Names，display_id 是唯一符号来源），
-    最后走 317 物种解析链（本地 gene-info/zs11 -> 在线 mygene/uniprot/kegg）。"""
+    """Gene symbol for retrieval fallback: Gene Names first token first (passes strict
+    validation; locus echoes count as no symbol and continue falling back); if missing, use the
+    ranking table's display_id (e.g. BnaWRKY40.C06 takes the prefix BnaWRKY40 -- ZS11-style IDs'
+    annotations often lack Gene Names, and display_id is the only symbol source); finally fall
+    to the 317-species resolution chain (local gene-info/zs11 -> online mygene/uniprot/kegg)."""
     raw = clean_text(annotations.get(gene_id, {}).get("Gene Names"))
     if raw:
         token = _symbol_valid(raw.split(";")[0].split(",")[0].strip(), gene_id)
@@ -2419,12 +2533,14 @@ def run_literature_stage(universe: List[str], annotations: Dict[str, dict],
                          background: dict, config: dict, lit_dir: Path,
                          api_url: str, api_key: str, model: str,
                          symbol_overrides: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, dict], dict]:
-    """逐基因并发（检索 + 总结），写 00_literature/ 缓存与合并摘要文件。
-    顶层兜底：灾难性失败记日志返回空，管线照跑（降级模式）。"""
+    """Per-gene concurrency (retrieval + summarization), writing the 00_literature/ cache and
+    merged summary files.
+    Top-level fallback: on catastrophic failure log and return empty; the pipeline continues
+    (degraded mode)."""
     try:
         lit_dir.mkdir(parents=True, exist_ok=True)
         workers = max(1, int(config.get("lit_workers", 4)))
-        # 在线符号解析缓存落在本 lit_dir（重跑免再查; 预载已有缓存）。
+        # The online symbol-resolution cache lives in this lit_dir (reruns skip re-querying; existing cache preloaded).
         symbol_cache = lit_dir / "species_symbol_resolver_cache.json"
         if symbol_cache.exists():
             try:
@@ -2482,9 +2598,11 @@ def run_literature_stage(universe: List[str], annotations: Dict[str, dict],
 
 
 def add_literature_evidence(evidence_graph: dict, lit_records: Dict[str, dict]) -> int:
-    """把每基因文献总结写入 evidence_index（EV-LIT-<gene>，kind=literature）并
-    append 到对应 node 的 evidence_ids——_ev_ids 汇集引用白名单时自动纳入。
-    build_evidence_graph 本体不改（后置步骤）。返回添加条数。"""
+    """Write each gene's literature summary into evidence_index (EV-LIT-<gene>, kind=literature)
+    and append it to the corresponding node's evidence_ids -- _ev_ids automatically includes it
+    when collecting the citation whitelist.
+    build_evidence_graph itself is unchanged (a post-step). Returns the number of added
+    entries."""
     node_by_gene = {n["gene_id"]: n for n in evidence_graph["nodes"]}
     n_added = 0
     for gid, record in sorted(lit_records.items()):
@@ -2496,7 +2614,7 @@ def add_literature_evidence(evidence_graph: dict, lit_records: Dict[str, dict]) 
             "id": ev_id, "kind": "literature", "gene": gid,
             "text": truncate(summary_text, LIT_EV_TEXT_CHARS),
             "pmids": record.get("pmids") or [],
-            "n_papers": record.get("n_kept", 0),  # 筛选后保留的论文数
+            "n_papers": record.get("n_kept", 0),  # paper count kept after filtering
         }
         if ev_id not in node_by_gene[gid]["evidence_ids"]:
             node_by_gene[gid]["evidence_ids"].append(ev_id)
@@ -2516,9 +2634,10 @@ def build_evidence_graph(
     scores: Dict[str, float],
     categories: Dict[str, str],
 ) -> dict:
-    """节点 = 基因 + 属性与注释证据条目；边 = PPI ∪ 共主题（无向）。
-    返回 {nodes, edges, evidence_index, flags_by_gene, stats}；
-    evidence_index 是引用校验的唯一合法集合。"""
+    """Nodes = genes + property/annotation evidence entries; edges = PPI ∪ shared themes
+    (undirected).
+    Returns {nodes, edges, evidence_index, flags_by_gene, stats}; evidence_index is the sole
+    legal set for citation validation."""
     evidence_index: Dict[str, dict] = {}
     flags_by_gene: Dict[str, List[str]] = {}
     nodes: List[dict] = []
@@ -2596,7 +2715,8 @@ def build_evidence_graph(
 
 
 def _clue_excerpt(annotation: dict, pattern: re.Pattern) -> Tuple[str, str]:
-    """在对侧注释里找 pattern 命中的字段，返回 (字段名, 上下文摘录)。"""
+    """Find the field hit by pattern in the counterpart annotations, returning (field name,
+    context excerpt)."""
     for field in ("Gene Ontology", "Function", "Domains", "KEGG pathway"):
         text = clean_text(annotation.get(field))
         if not text:
@@ -2613,18 +2733,23 @@ def _clue_excerpt(annotation: dict, pattern: re.Pattern) -> Tuple[str, str]:
 
 def mine_directional_clues(graph: dict, annotations: Dict[str, dict],
                            expr_index: Dict[str, dict]) -> Tuple[List[dict], dict]:
-    """plan-v2 第 3 步：对证据图每条无向边，从两侧注释挖方向线索。
+    """plan-v2 step 3: for each undirected edge in the evidence graph, mine direction clues from
+    both sides' annotations.
 
-    四类注释线索（independent=True，可支撑方向边）：
-      phosphorylate  一侧 kinase/phosphatase flag + 对侧磷酸化相关注释
-      ubiquitinate   一侧 ubiquitin_ligase + 对侧泛素化/降解注释
-      signal         一侧 hormone_signaling + 对侧激素响应注释（提示 activate）
-      regex_tf       一侧 dna_binding_tf + 对侧转录调控注释（弱线索）；
-                     relation 由表达符号定（同号 activate/异号 repress），
-                     符号不可用时 relation_hint=None（只当方向线索不给动词）
-    表达符号组合线索（independent=False，仅一致性证据）：双方 usable 时
-    记录同号/异号提示——单独不构成方向来源（enforce 规则 d 只认 independent）。
-    """
+    Four annotation clue classes (independent=True, can support directional edges):
+      phosphorylate  one side kinase/phosphatase flag + counterpart phosphorylation-related
+                     annotation
+      ubiquitinate   one side ubiquitin_ligase + counterpart ubiquitination/degradation
+                     annotation
+      signal         one side hormone_signaling + counterpart hormone-response annotation
+                     (hints activate)
+      regex_tf       one side dna_binding_tf + counterpart transcription-regulation annotation
+                     (weak clue); relation is set by expression sign (same sign activate,
+                     opposite sign repress); when signs are unavailable relation_hint=None
+                     (direction clue only, no verb)
+    Expression sign combination clues (independent=False, consistency evidence only): when both
+    sides are usable, record same-sign/opposite-sign hints -- alone they do not constitute a
+    direction source (enforce rule d only accepts independent)."""
     ev_index = graph["evidence_index"]
     flags_by_gene = graph["flags_by_gene"]
     clues: List[dict] = []
@@ -2674,7 +2799,7 @@ def mine_directional_clues(graph: dict, annotations: Dict[str, dict],
                          f"{src} flags={sorted(flags_by_gene.get(src, []))}; {dst} {field}: {excerpt}",
                          [ev_node_id(src, "FLAGS"), ev_node_id(dst, _EV_FIELD_TAG.get(field, "GO"))])
                 pair_hit = True
-        # 表达符号组合（一致性证据，不独立支撑方向）。
+        # Expression sign combination (consistency evidence; does not independently support direction).
         ea, eb = expr_index.get(a), expr_index.get(b)
         if ea and eb and ea.get("usable_for_direction") and eb.get("usable_for_direction"):
             same = ea.get("direction") == eb.get("direction")
@@ -2685,7 +2810,7 @@ def mine_directional_clues(graph: dict, annotations: Dict[str, dict],
             pair_hit = True
         if pair_hit:
             covered_pairs.add(normalize_relation_key(a, b))
-    # 线索本身也进证据索引（引用校验集合包含 CLUE ID）。
+    # Clues themselves also enter the evidence index (the citation-validation set includes CLUE IDs).
     for c in clues:
         ev_index[c["clue_id"]] = {"id": c["clue_id"], "kind": "clue", "pair": c["pair"],
                                   "text": c["evidence_text"]}
@@ -2700,17 +2825,22 @@ def mine_directional_clues(graph: dict, annotations: Dict[str, dict],
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 4/5 步：边假设的规范化 + 本地硬校验（enforce_edges 五规则）。
-# 五规则全部可回溯到证据图条目，是「有证据支持」的唯一硬保证：
-#   a) foreign_gene         source/target 不在批内基因集 -> 整条丢弃
-#   b) phantom_evidence     evidence 引用 ID 不在证据图 -> 剔除幻觉引用；
-#                           剔完为空 -> 降 undirected
-#   c) sign_inconsistent    activate/repress 与 logFC 符号矛盾 -> 降 undirected
-#   d) no_directional_clue  基因对没有 independent 线索却给方向 -> 降 undirected
-#   e) R4_source_flag_missing relation 对源头 flag 的要求不满足 -> 降 undirected
+# plan-v2 steps 4/5: edge-hypothesis normalization + local hard validation (the enforce_edges
+# five rules).
+# All five rules trace back to evidence-graph entries and are the only hard guarantee of
+# "evidence-backed":
+#   a) foreign_gene         source/target not in the batch gene set -> drop the edge entirely
+#   b) phantom_evidence     cited evidence ID not in the evidence graph -> strip phantom
+#                           citations; if empty afterwards -> downgrade to undirected
+#   c) sign_inconsistent    activate/repress contradicts the logFC signs -> downgrade to
+#                           undirected
+#   d) no_directional_clue  pair has no independent clue yet asserts direction -> downgrade to
+#                           undirected
+#   e) R4_source_flag_missing relation's source-flag requirement unmet -> downgrade to undirected
 # --------------------------------------------------------------------------- #
 def normalize_edge_entry(entry: Any, allowed: set) -> Optional[dict]:
-    """把 LLM 返回的一条边规范化成内部结构；不合法返回 None（调用方丢弃）。"""
+    """Normalize one LLM-returned edge into the internal structure; return None when invalid
+    (caller drops it)."""
     if not isinstance(entry, dict):
         return None
     source = clean_text(entry.get("source"))
@@ -2735,10 +2865,10 @@ def normalize_edge_entry(entry: Any, allowed: set) -> Optional[dict]:
 
 
 def edge_direction_sign_consistent(edge: dict, expr_index: Dict[str, dict]) -> Optional[bool]:
-    """规则 c：activate 要求双方同号、repress 要求异号。
+    """Rule c: activate requires same signs on both sides, repress requires opposite signs.
 
-    返回 True/False（可判定），None = 不可判定（符号不可用，或 PTM 类
-    relation 不受 mRNA 约束——R6 原则）。"""
+    Returns True/False (judgable), None = not judgable (signs unavailable, or PTM-class
+    relations are not constrained by mRNA -- the R6 principle)."""
     if edge["relation"] not in ("activate", "repress"):
         return None
     se = expr_index.get(edge["source"])
@@ -2752,30 +2882,32 @@ def edge_direction_sign_consistent(edge: dict, expr_index: Dict[str, dict]) -> O
 def enforce_edges(edges: List[dict], valid_evidence_ids: set,
                   clue_pairs_independent: set, expr_index: Dict[str, dict],
                   flags_by_gene: Dict[str, List[str]]) -> Tuple[List[dict], List[dict]]:
-    """对一批（审核后的）边做本地硬校验，就地降级并记录违规。
+    """Apply local hard validation to a batch of (reviewed) edges, downgrading in place and
+    recording violations.
 
-    返回 (edges, violations)；violations 逐条 {rule, edge, detail}。
-    clue_pairs_independent = 有 independent 线索的规范化基因对集合。"""
+    Returns (edges, violations); violations are per-item {rule, edge, detail}.
+    clue_pairs_independent = the set of normalized gene pairs with independent clues."""
     violations: List[dict] = []
     kept: List[dict] = []
     for edge in edges:
         problems: List[str] = []
-        # b) 幻觉引用剔除
+        # b) strip phantom citations
         phantom = [x for x in edge["evidence"] if x not in valid_evidence_ids]
         if phantom:
             edge["evidence"] = [x for x in edge["evidence"] if x in valid_evidence_ids]
             problems.append("phantom_evidence")
         if edge["relation"] in DIRECTIONAL_RELATIONS:
-            # d) 无 independent 线索不给方向
+            # d) no direction without an independent clue
             if normalize_relation_key(edge["source"], edge["target"]) not in clue_pairs_independent:
                 problems.append("no_directional_clue")
-            # e) 源头 flag 要求（R4 内化版）
+            # e) source-flag requirement (the internalized R4)
             required = RELATION_SOURCE_FLAGS.get(edge["relation"], ())
             if required and not (set(flags_by_gene.get(edge["source"], [])) & set(required)):
                 problems.append("R4_source_flag_missing")
-            # c) 符号一致性 + 表达可用性（低表达基因不参与方向判断）：
-            #    双方都有表达记录时，任一不可用（低表达/符号冲突）即降级；
-            #    任一方无记录（无信息）维持不判。
+            # c) sign consistency + expression availability (low-expression genes do not
+            #    participate in direction judgment): when both sides have expression records,
+            #    either being unusable (low expression / sign conflict) downgrades; when either
+            #    has no record (no information), stay unjudged.
             se = expr_index.get(edge["source"])
             te = expr_index.get(edge["target"])
             if se and te:
@@ -2808,10 +2940,13 @@ def enforce_edges(edges: List[dict], valid_evidence_ids: set,
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 6 步：网络组装 + 内部证据分级 S0-S3（只数内部证据源，可审计）。
-#   S3 = 独立线索 + PPI/共主题关联 + 表达符号一致（activate/repress 类）
-#   S2 = 任两源；S1 = 单源（实际只剩「仅线索」，表达单独不构成方向）；
-#   S0 = undirected（仅关联）。
+# plan-v2 step 6: network assembly + internal evidence grading S0-S3 (counts internal
+# evidence sources only, auditable).
+#   S3 = independent clue + PPI/shared-theme association + expression sign consistent
+#        (activate/repress class)
+#   S2 = any two sources; S1 = single source (in practice only "clue alone"; expression alone
+#        does not constitute direction);
+#   S0 = undirected (association only).
 # --------------------------------------------------------------------------- #
 def edge_evidence_sources(edge: dict, clue_pairs_independent: set,
                           association_pairs: set, expr_index: Dict[str, dict]) -> List[str]:
@@ -2821,9 +2956,10 @@ def edge_evidence_sources(edge: dict, clue_pairs_independent: set,
     if normalize_relation_key(edge["source"], edge["target"]) in association_pairs:
         sources.append("association")
     if edge_direction_sign_consistent(edge, expr_index):
-        # 表达量分级（baseMean 四分位桶）可用时，expression 源须至少一方 high
-        # （高表达增强 S 分级；仅 mid 的方向一致边少一个源）；无该维度时退回
-        # 方向一致即给源。
+        # When expression-level grading (baseMean quartile buckets) is available, the expression
+        # source requires at least one side high (high expression strengthens the S grade; a
+        # direction-consistent edge with only mid has one fewer source); without this dimension,
+        # fall back to giving the source on sign consistency.
         se = expr_index.get(edge["source"], {})
         te = expr_index.get(edge["target"], {})
         levels = {se.get("expression_level"), te.get("expression_level")}
@@ -2836,11 +2972,13 @@ def assemble_network(batch_edge_lists: List[Tuple[str, List[dict]]], clue_pairs_
                      association_pairs: set, expr_index: Dict[str, dict],
                      rank_info: Optional[Dict[str, dict]] = None,
                      universe: Optional[List[str]] = None) -> Tuple[List[dict], List[dict], dict]:
-    """合并各批审核后的边：同对同关系去重取强；同对出现多个不同有向关系视为
-    冲突——按（证据源数、审核 pass、引用数）裁决保留一条，其余记入 conflicts。
-    每条幸存边打 S0-S3 分级。返回 (final_edges, conflicts, stats)。
+    """Merge reviewed edges across batches: same pair + same relation dedups keeping the
+    stronger; multiple different directed relations on the same pair count as a conflict --
+    adjudicated by (evidence source count, review pass, citation count) to keep one, with the
+    rest recorded in conflicts.
+    Each surviving edge gets an S0-S3 grade. Returns (final_edges, conflicts, stats).
     
-    排序感知模式：确保排名第一的基因处于网络中心（连接最多）。"""
+    Rank-aware mode: ensure the rank-1 gene sits at the network center (most connections)."""
     by_pair: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
     for batch_id, edges in batch_edge_lists:
         for edge in edges:
@@ -2850,7 +2988,7 @@ def assemble_network(batch_edge_lists: List[Tuple[str, List[dict]]], clue_pairs_
     final_edges: List[dict] = []
     conflicts: List[dict] = []
     for pair, entries in sorted(by_pair.items()):
-        # 合并批来源与去重（同对同 relation 同方向）。
+        # Merge batch provenance and dedup (same pair, same relation, same direction).
         merged: Dict[Tuple, dict] = {}
         for rec in entries:
             key = (rec.get("source"), rec.get("target"), rec["relation"])
@@ -2908,7 +3046,7 @@ def assemble_network(batch_edge_lists: List[Tuple[str, List[dict]]], clue_pairs_
                 "batches": rec.get("batches", []),
             })
     
-    # 排序感知后处理：确保排名第一的基因处于网络中心
+    # Rank-aware post-processing: ensure the rank-1 gene sits at the network center
     if rank_info:
         final_edges = _ensure_top_rank_centrality(final_edges, rank_info, universe=universe)
     
@@ -2927,19 +3065,20 @@ def assemble_network(batch_edge_lists: List[Tuple[str, List[dict]]], clue_pairs_
 def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, dict],
                                 universe: Optional[List[str]] = None,
                                 top_k: int = 3) -> List[dict]:
-    """排序感知中心性兜底：确保 RRA 排名前 top_k 的基因是网络中连接最多的
-    hub，且度数按名次严格递减（rank-1 最高）。
+    """Rank-aware centrality fallback: ensure the top top_k genes by RRA rank are the network's
+    most-connected hubs, with degree strictly decreasing by rank (rank-1 highest).
 
-    生成端已通过 payload 的 rra_rank 字段 + rank-aware 证据截断（F1/F2）优先
-    以高排名基因为中心；本函数只做最终兜底。相对旧版的修复：
-    - 覆盖 top_k（默认 3）个基因，不再只补 rank-1；
-    - 补边候选 = 整个 universe（旧版只限 top-10 的另外 9 个基因，当原始 hub
-      度数很高时需要的边数 > 9，永远补不满，兜底必然失效）；
-    - 目标度数按名次递减：M+top_k ... M+1（M = 补边前网络最大度数），
-      保证 anchors 度数全部超过任何其他基因。
+    The generation side already prioritizes high-rank genes as centers via the payload's
+    rra_rank field + rank-aware evidence truncation (F1/F2); this function is only the final
+    fallback. Fixes relative to the old version:
+    - covers top_k (default 3) genes instead of only rank-1;
+    - edge-candidate pool = the entire universe (the old version limited candidates to the
+      other 9 genes of the top-10; when the original hub's degree was very high, the needed
+      edge count exceeded 9 and could never be filled, so the fallback necessarily failed);
+    - target degree decreases by rank: M+top_k ... M+1 (M = max network degree before edge
+      insertion), guaranteeing anchors' degrees all exceed any other gene.
 
-    补的边标记 evidence_types=["rank_boost"]、evidence=["RANK_BOOST"]。
-    """
+    Inserted edges are tagged evidence_types=["rank_boost"], evidence=["RANK_BOOST"]."""
     degree: Counter = Counter()
     genes_in_net: set = set()
     for e in final_edges:
@@ -2950,7 +3089,7 @@ def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, di
     pool = list(universe) if universe else sorted(genes_in_net)
     if not pool:
         return final_edges
-    # 池内基因按 RRA 名次升序（无名次者垫底，基因 id 决胜）
+    # Pool genes sorted ascending by RRA rank (unranked genes last, gene id as tie-breaker)
     pool.sort(key=lambda g: (rank_info.get(g, {}).get("rank", 999), g))
     anchors = pool[:max(1, top_k)]
     max_degree = max(degree.values()) if degree else 0
@@ -2958,21 +3097,26 @@ def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, di
     existing_pairs = {normalize_relation_key(e["source"], e["target"]) for e in final_edges}
     added_total = 0
     anchor_set = set(anchors)
-    # 补边前非 anchor 基因的最大度数（快照）：目标度数的基准。不随补边
-    # 过程重算——rank-2 补边抬高某个非 anchor 后，不该把 rank-3 的目标也顶上去
+    # Max degree of non-anchor genes before insertion (snapshot): the baseline for target
+    # degrees. Not recomputed during insertion -- after rank-2's edges raise a non-anchor, the
+    # rank-3 target should not be pushed up as well
     non_anchor_max0 = max((degree.get(g, 0) for g in pool if g not in anchor_set),
                           default=0)
     prev_actual: Optional[int] = None
     for i, gene in enumerate(anchors):
-        # 目标度数三重约束：
-        #   底线 = 超过补边前所有非 anchor + 名次更靠后 anchor 的当前度数（修倒挂）；
-        #   公式 = non_anchor_max0 + 递减余量（rank-1 最高）；
-        #   上限 = 严格低于前一个 anchor 的实际度数（保证 anchor 间严格递减）。
-        # 生成端已让 top 基因自然成为 hub 时（公式目标低于现状）不补边。
+        # Target degree has three constraints:
+        #   floor = exceed the pre-insertion degrees of all non-anchors + later-ranked anchors
+        #           (fixes inversions);
+        #   formula = non_anchor_max0 + decreasing margin (rank-1 highest);
+        #   cap = strictly lower than the previous anchor's actual degree (guarantees strict
+        #         decrease between anchors).
+        # When generation already made the top gene a natural hub (formula target below current
+        # state), insert no edges.
         later_max = max((degree.get(g, 0) for g in anchors[i + 1:]), default=0)
         floor_deg = max(non_anchor_max0, later_max) + 1
-        # 余量 (k-1)+(k-i)：k-1 预留非 anchor 被 anchor 补边抬高的余量
-        # （每个非 anchor 最多收到 k-1 条补边），k-i 保证 anchor 间递减
+        # Margin (k-1)+(k-i): k-1 reserves headroom for non-anchors being raised by anchors'
+        # inserted edges (each non-anchor can receive at most k-1 inserted edges); k-i guarantees
+        # decreasing order between anchors
         target_deg = max(non_anchor_max0 + (len(anchors) - 1) + (len(anchors) - i),
                          floor_deg)
         if prev_actual is not None:
@@ -2981,8 +3125,9 @@ def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, di
         if need <= 0:
             prev_actual = max(degree.get(gene, 0), target_deg)
             continue
-        # 候选：池内未相连的基因，按名次升序；跳过度数已达 max_degree 的
-        # 基因（通常是原 hub）——补边不该把非 anchor 基因也抬成 hub
+        # Candidates: unconnected genes in the pool, sorted ascending by rank; skip genes whose
+        # degree has already reached max_degree (usually the original hub) -- inserted edges must
+        # not raise non-anchor genes into hubs too
         hub_cut = max(max_degree, 1)
         candidates = [g for g in pool
                       if g != gene and normalize_relation_key(gene, g) not in existing_pairs
@@ -3007,9 +3152,9 @@ def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, di
             })
             existing_pairs.add(normalize_relation_key(gene, target))
             degree[gene] += 1
-            degree[target] += 1   # target 侧度数同步累加，后续 anchor 的 need 才准
+            degree[target] += 1   # increment the target-side degree in sync, so later anchors' need stays accurate
             added_total += 1
-        prev_actual = degree.get(gene, 0)   # 记实际度数（候选不足时可能没到目标）
+        prev_actual = degree.get(gene, 0)   # record the actual degree (may fall short of target when candidates run out)
     if added_total:
         log(f"Rank-aware centrality: added {added_total} edges so the top-{len(anchors)} genes "
             f"({', '.join(anchors)}) are the network hubs")
@@ -3017,8 +3162,9 @@ def _ensure_top_rank_centrality(final_edges: List[dict], rank_info: Dict[str, di
 
 
 def network_modules(final_edges: List[dict], universe: List[str]) -> List[dict]:
-    """最终网络的连通模块（无向邻接：一条边即连接），按规模降序。
-    每模块 {module_id, genes, edge_indices}（edge_indices 指向 final_edges）。"""
+    """Connected modules of the final network (undirected adjacency: one edge connects), sorted
+    descending by size.
+    Each module {module_id, genes, edge_indices} (edge_indices index into final_edges)."""
     adj: Dict[str, set] = defaultdict(set)
     for e in final_edges:
         adj[e["source"]].add(e["target"])
@@ -3048,7 +3194,8 @@ def network_modules(final_edges: List[dict], universe: List[str]) -> List[dict]:
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 7 步：Narrator 的 payload / 校验——文本三元组必须 ⊆ 模块有向边。
+# plan-v2 step 7: Narrator payload / validation -- text triples must be a subset of the
+# module's directed edges.
 # --------------------------------------------------------------------------- #
 def build_narrator_payload(module: dict, final_edges: List[dict], batch_annotations: Dict[str, dict],
                            background: dict, expr_index: Dict[str, dict],
@@ -3063,7 +3210,8 @@ def build_narrator_payload(module: dict, final_edges: List[dict], batch_annotati
                 "gene_id": gid,
                 "function": truncate(batch_annotations.get(gid, {}).get("Function"), GEN_FIELD_CHARS),
                 "expression_direction": (expr_index.get(gid, {}) or {}).get("direction"),
-                # 文献摘要（可选）：报道式背景佐证，主动方向陈述仍只能对应网络边。
+                # Literature summaries (optional): journalistic background support; active
+                # directional statements still must correspond to network edges.
                 "literature_summary": truncate((((lit_summaries or {}).get(gid) or {}).get("summary") or {}).get("summary"), 800) or None,
                 "literature_pmids": ((lit_summaries or {}).get(gid) or {}).get("pmids"),
             }
@@ -3077,7 +3225,7 @@ def build_narrator_payload(module: dict, final_edges: List[dict], batch_annotati
                             else "evidence_backed")}
             for e in edges
         ],
-        # 两层说明：机制推断只能依据 evidence_backed 边
+        # Two-tier explanation: mechanism inference may only rely on evidence_backed edges
         "edge_class_note": ('Edges marked "rank_guidance" were added programmatically to '
                             'keep the top-ranked genes central and have NO evidence support; '
                             'edges marked "evidence_backed" rest on PPI/theme/clue evidence.'),
@@ -3086,8 +3234,9 @@ def build_narrator_payload(module: dict, final_edges: List[dict], batch_annotati
 
 def check_text_against_edges(text: str, allowed: set, aliases: Dict[str, str],
                              edges: List[dict]) -> List[dict]:
-    """抽文本三元组并对照边表：每条非被动三元组必须命中一条同方向同 relation
-    类的边。返回违规列表（空 = 文本完全在网络内）。"""
+    """Extract text triples and check them against the edge table: every non-passive triple must
+    hit an edge of the same direction and relation class. Returns the violation list (empty =
+    the text is entirely within the network)."""
     by_orient: Dict[Tuple[str, str, str], dict] = {
         (e["source"], e["target"], e["relation"]): e for e in edges}
     violations: List[dict] = []
@@ -3107,7 +3256,8 @@ def check_text_against_edges(text: str, allowed: set, aliases: Dict[str, str],
 
 
 def build_module_summary(module: dict, final_edges: List[dict], annotations: Dict[str, dict]) -> dict:
-    """plan-v2 第 7 步：模块的确定性摘要（Pass 2 全局综合的输入，不靠 LLM）。"""
+    """plan-v2 step 7: deterministic per-module summaries (input to Pass 2 global synthesis; no
+    LLM involved)."""
     edges = [final_edges[i] for i in module["edge_indices"]]
     degree: Counter = Counter()
     for e in edges:
@@ -3127,7 +3277,7 @@ def build_module_summary(module: dict, final_edges: List[dict], annotations: Dic
 
 
 def load_expr_index_from_config(config: dict) -> Dict[str, dict]:
-    """从 config 里的 --deg-table 参数构建 expr_index（单一聚合入口）。"""
+    """Build expr_index from the config's --deg-table arguments (single aggregation entry point)."""
     deg_tables = list(config.get("deg_tables") or [])
     if not deg_tables:
         return {}
@@ -3144,8 +3294,9 @@ def load_expr_index_from_config(config: dict) -> Dict[str, dict]:
     )
 
 
-# plan-v2：TF 数据库全部移除，detect_regulator_flags 回退纯正则——六类 flag
-# 全保留，但角色从「准入门槛」变为「方向线索」（线索挖掘与 R4 内化版用）。
+# plan-v2: all TF databases removed; detect_regulator_flags reverts to pure regex -- all six
+# flag classes are kept, but their role changes from "admission gate" to "direction clue" (used
+# by clue mining and the internalized R4).
 def detect_regulator_flags(annotation: dict) -> List[str]:
     """Deterministic keyword/GO detection of regulatory activities.
 
@@ -3185,9 +3336,10 @@ def gene_annotation_payload(annotation: dict, limit: int) -> dict:
 
 
 def extract_gene_family(annotation: dict) -> Optional[str]:
-    """基因家族归属（--top-families 模式用）：Family 列优先，缺失时用
-    Domains 首条兜底——WRKY/AP2 等 TF 大家族主要记录在 Domains 列
-    （Family 列仅覆盖 ~9%），两者组合覆盖 ~80%。都没有返回 None。"""
+    """Gene family membership (for --top-families mode): Family column first; when missing, fall
+    back to the first Domains entry -- large TF families like WRKY/AP2 are mainly recorded in
+    the Domains column (the Family column covers only ~9%), and the two combined cover ~80%.
+    Returns None when neither exists."""
     fam = clean_text(annotation.get("Family"))
     if fam:
         return fam
@@ -3209,8 +3361,8 @@ def gene_function_payload(annotation: dict, limit: int) -> dict:
     }
 
 
-# 默认分析范围: 5_Gene_Rank stage2_final_ranking.csv (RRA 名次) 的 top-N 基因;
-# CSV 缺失时回退 gene_rank.json 的 final_score 排序。
+# Default analysis scope: top-N genes of 5_Gene_Rank stage2_final_ranking.csv (RRA ranks);
+# when the CSV is missing, fall back to gene_rank.json's final_score ordering.
 DEFAULT_TOP_N = 20
 
 
@@ -3232,8 +3384,9 @@ def build_gene_universe(
     > ``top_n`` (top-N over ALL ranked genes) > fallback
     (top-``DEFAULT_TOP_N``, the mechanism default).
 
-    ``ranked_order``: stage2_final_ranking.csv 的 RRA 名次序。提供时 top-N 取
-    名次前 N 的基因、universe 按 RRA 名次排序; 缺席时回退 final_score 降序。
+    ``ranked_order``: the RRA rank order from stage2_final_ranking.csv. When provided, top-N
+    takes the first N genes by rank and the universe is sorted by RRA rank; when absent, fall
+    back to final_score descending.
 
     Returns ``(universe, scores, categories, degraded, truncated, explicit_scope)``
     where ``explicit_scope`` is True whenever the user pinned the gene set; in that
@@ -3263,7 +3416,7 @@ def build_gene_universe(
         universe = [g for g in dict.fromkeys(input_genes) if g in annotated]
         explicit_scope = True
     elif top_families and top_families > 0:
-        # 前 N 家族模式：家族排名 = 家族内基因 final_score 总和。
+        # Top-N families mode: family rank = sum of family members' final_score.
         by_fam: Dict[str, List[str]] = defaultdict(list)
         for gid, ann in annotations.items():
             fam = extract_gene_family(ann)
@@ -3277,16 +3430,16 @@ def build_gene_universe(
         universe = [g for g in _ranked_ids() if g in chosen]
         explicit_scope = True
     elif top_n and top_n > 0:
-        # Top-N: RRA 名次序 (stage2_final_ranking.csv) 优先, 回退 final_score 降序。
+        # Top-N: RRA rank order (stage2_final_ranking.csv) first, fall back to final_score descending.
         universe = [g for g in _ranked_ids() if g in annotated][:top_n]
         explicit_scope = True
     else:
-        # 默认: stage2_final_ranking (RRA) 的 top-N 基因
+        # Default: top-N genes of stage2_final_ranking (RRA)
         universe = [g for g in _ranked_ids() if g in annotated][:DEFAULT_TOP_N]
         degraded = True
 
     if ranked_order:
-        # RRA 名次序优先; 清单外基因按 final_score 兜底排序
+        # RRA rank order first; genes outside the list fall back to final_score ordering
         universe.sort(key=lambda g: (order_index.get(g, len(order_index)),
                                      -scores.get(g, 0.0), g))
     else:
@@ -3373,7 +3526,7 @@ def build_batches(
     window. No effects-only batches are produced in this mode.
     """
     batches: List[Tuple[List[str], bool]] = []  # (gene_list, effects_only)
-    # 排序感知：RRA 名次序（ranked_order）优先，缺席回退 final_score 降序
+    # Rank-aware: RRA rank order (ranked_order) first; fall back to final_score descending when absent
     _order_index = {g: i for i, g in enumerate(ranked_order or [])}
 
     def _order_key(g: str):
@@ -3454,10 +3607,12 @@ def cap_pair_evidence(pairs: List[dict], cap: int,
     ordered = sorted(pairs, key=lambda p: (rank(p), p.get("gene_a", ""), p.get("gene_b", "")))
     kept_set = {(p.get("gene_a"), p.get("gene_b")) for p in ordered[:cap]}
 
-    # 配额保证：批内 RRA top-5 基因各至少占 MIN_TOP_VISIBLE 个名额。纯分数截断
-    # 在 PPI 分数互不相同时会把 top 基因整批挤出证据窗口（bnapus 实测 rank-1
-    # 有 0.984 的 PPI 对却被 0.991 截断线全挡），LLM 完全看不到它们——换入该
-    # 基因最强的候选对，换出不含任何 top-5 基因的最弱对，其余证据强度不动。
+    # Quota guarantee: each of the batch's RRA top-5 genes gets at least MIN_TOP_VISIBLE slots.
+    # Pure score truncation, when PPI scores are all distinct, can push the top genes entirely
+    # out of the evidence window (measured on bnapus: rank-1 had a 0.984 PPI pair but the 0.991
+    # cutoff blocked it all) so the LLM never sees them -- swap in that
+    # gene's strongest candidate pair and swap out the weakest pair containing no top-5 gene,
+    # leaving other evidence strengths untouched.
     MIN_TOP_VISIBLE = 2
     if rk:
         top_genes = sorted(rk, key=lambda g: rk[g])[:5]
@@ -3484,7 +3639,7 @@ def cap_pair_evidence(pairs: List[dict], cap: int,
                 kept_set.discard((drop.get("gene_a"), drop.get("gene_b")))
                 kept.append(add)
                 kept_set.add((add.get("gene_a"), add.get("gene_b")))
-        # 保持与原返回一致的 (sorted-by-pair) 稳定顺序
+        # Keep the stable (sorted-by-pair) order consistent with the original return
         return kept
 
     # Preserve the original (sorted-by-pair) order for stable prompts.
@@ -3492,14 +3647,16 @@ def cap_pair_evidence(pairs: List[dict], cap: int,
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 4 步：Generator payload v2。贫信息原则保留（Function + 主题 +
-# 表达定性 + 证据图切片：无向关联 + 线索），注释细节仍只给 Reviewer。
+# plan-v2 step 4: Generator payload v2. The poor-information principle is kept (Function +
+# themes + qualitative expression + evidence-graph slices: undirected associations + clues);
+# annotation detail still goes only to the Reviewer.
 # --------------------------------------------------------------------------- #
 def clue_payload_rows(clues: List[dict], cap: int,
                       rra_ranks: Optional[Dict[str, int]] = None) -> List[dict]:
-    """线索进 payload：independent 排前（方向边的唯一合法来源），cap 截断；
-    并列时按两基因 RRA 名次之和升序（rank-aware），保证高排名基因对的
-    方向线索优先可见（原来按 pair 字母序，同样偏向字母序小的基因）。"""
+    """Clues into the payload: independent ones first (the only legal source of directional
+    edges), capped; ties are sorted ascending by the sum of the two genes' RRA ranks
+    (rank-aware), so high-rank pairs' direction clues become visible first (previously sorted
+    by pair alphabetically, which equally favored alphabetically smaller genes)."""
     rk = rra_ranks or {}
 
     def rank_sum(c: dict) -> float:
@@ -3528,11 +3685,12 @@ def build_generator_payload(batch: dict, background: dict, produce_relations: bo
                 "theme_definition": theme.get("definition", ""),
             })
         e = (batch.get("_expr") or {}).get(gid)
-        # v2：表达定性信息固定给 Generator（选 activate/repress 必须看符号），
-        # 仍不给原始数字（贫信息设计）。level = baseMean 四分位桶。
+        # v2: qualitative expression info is always given to the Generator (choosing
+        # activate/repress requires the signs),
+        # still no raw numbers (poor-information design). level = baseMean quartile bucket.
         entry = {
             "gene_id": gid,
-            "rra_rank": (rra_ranks or {}).get(gid),   # RRA 名次（1 = 最高优先）
+            "rra_rank": (rra_ranks or {}).get(gid),   # RRA rank (1 = highest priority)
             "function_annotation": batch["_annotations"][gid],
             "mapped_themes": mapped,
             "expression_change": {
@@ -3543,7 +3701,8 @@ def build_generator_payload(batch: dict, background: dict, produce_relations: bo
                 "usable_for_direction": bool(e and e.get("usable_for_direction")),
             },
         }
-        # 文献摘要（可选）：LLM 总结的该基因相关文献，EV-LIT-<gene> 可引用。
+        # Literature summary (optional): the LLM-summarized literature about this gene;
+        # EV-LIT-<gene> is citable.
         lit = (batch.get("_lit") or {}).get(gid)
         if lit and lit.get("summary"):
             entry["literature_summary"] = {
@@ -3552,7 +3711,8 @@ def build_generator_payload(batch: dict, background: dict, produce_relations: bo
                 "pmids": list(lit.get("pmids") or [])[:10],
             }
         gene_entries.append(entry)
-    # 证据图切片：无向关联（PPI 优先 cap）+ 方向线索（independent 优先 cap）。
+    # Evidence-graph slices: undirected associations (PPI-first cap) + direction clues
+    # (independent-first cap).
     evidence_pairs = cap_pair_evidence(
         [
             {"gene_a": x["gene_a"], "gene_b": x["gene_b"],
@@ -3601,8 +3761,8 @@ def build_reviewer_facts(batch: dict, generator: dict) -> dict:
             "rank_category": batch["_categories"].get(gid, ""),
         }
         if expr_available:
-            # plan.txt §2.4: 给 Reviewer 完整明细（含每次重复的原始值），
-            # 符合现有「Reviewer 富证据」的设计。
+            # plan.txt §2.4: give the Reviewer the full detail (including raw values of every
+            # replicate), matching the existing "Reviewer gets rich evidence" design.
             e = batch.get("_expr", {}).get(gid)
             fact["expression"] = {
                 "status": e["expr_status"],
@@ -3623,8 +3783,9 @@ def build_reviewer_facts(batch: dict, generator: dict) -> dict:
 
 def build_reviewer_payload(batch: dict, background: dict, generator: dict, facts: dict,
                            pair_evidence_max: int = DEFAULT_PAIR_EVIDENCE_MAX) -> dict:
-    # 线索是管线计算的硬约束（划定了方向的合法集合），两侧都给——证据不相
-    # 交原则只约束「假设来源」，与 v1 对 tier 表的处理一致。
+    # Clues are pipeline-computed hard constraints (they delimit the legal set of directions);
+    # both sides get them -- the evidence-disjoint principle only constrains "hypothesis
+    # sources", consistent with v1's handling of the tier table.
     return {
         "batch_id": batch["batch_id"],
         "experiment_background": background,
@@ -3647,15 +3808,17 @@ def extract_gene_ids(text: str) -> set:
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 4 步 validator：无证据引用的边 / 无线索的方向边在重试层直接
-# 判非法（call_json_llm 会像其它失败一样重试）。
+# plan-v2 step 4 validator: edges without evidence citations / directional edges without clues
+# are rejected outright at the retry layer (call_json_llm retries them like other failures).
 # --------------------------------------------------------------------------- #
 def validate_generator_edges(result: Any, batch: dict) -> dict:
-    """Generator 必须返回结构化边；逐条校验 schema/引用/方向合法性。
+    """The Generator must return structured edges; validate schema/citations/direction legality
+    per edge.
 
-    非法边不重试整批，逐条剔除并记录 rejected_edges（enforce 层还有第二道
-    保险）；但「该批有 independent 线索却一条合规边都没有」视为模型跳过
-    任务，抛错重试。"""
+    Invalid edges do not retry the whole batch; they are dropped per edge and recorded in
+    rejected_edges (the enforce layer is a second safety net); but "the batch had independent
+    clues yet not a single compliant edge" is treated as the model skipping the task and raises
+    for a retry."""
     if not isinstance(result, dict):
         raise ValueError("Generator response is not a JSON object")
     raw_edges = result.get("edges")
@@ -3699,12 +3862,14 @@ def validate_generator_edges(result: Any, batch: dict) -> dict:
 
 
 def validate_reviewer_edges(result: Any, batch: dict, generator: dict) -> dict:
-    """Reviewer 必须返回逐边审核；只许降级不许升级/加边。
+    """The Reviewer must return per-edge audits; downgrades only, no upgrades or new edges.
 
-    - 每条边的基因对必须是 Generator 草稿里出现过的对（不许新增）；
-    - Generator 为 undirected 的对不许被改成方向边（不许升级）；
-    - verdict 规范成 pass|revise。
-    空 edges（当草稿非空时）视为跳过审核，抛错重试。"""
+    - Every edge's gene pair must have appeared in the Generator draft (no new pairs);
+    - A pair the Generator marked undirected must not be turned into a directional edge (no
+      upgrades);
+    - verdict is normalized to pass|revise.
+    Empty edges (when the draft is non-empty) count as skipping the audit and raise for a
+    retry."""
     if not isinstance(result, dict):
         raise ValueError("Reviewer response is not a JSON object")
     allowed = set(batch["gene_ids"])
@@ -3724,10 +3889,10 @@ def validate_reviewer_edges(result: Any, batch: dict, generator: dict) -> dict:
             continue
         pair = normalize_relation_key(edge["source"], edge["target"])
         if pair not in draft_pairs:
-            continue  # 审核新增的基因对：直接丢弃（不许加边）
+            continue  # a pair newly added by the review: drop it outright (no adding edges)
         if edge["relation"] in DIRECTIONAL_RELATIONS and pair not in draft_directional_pairs:
             edge = dict(edge)
-            edge["relation"] = "undirected"  # 不许升级
+            edge["relation"] = "undirected"  # no upgrades
             edge["verdict"] = "revise"
             edge["issues"] = list(dict.fromkeys(list(edge.get("issues") or []) + ["upgraded_direction_rejected"]))
         verdict = clean_text(entry.get("verdict")).lower() or "revise"
@@ -3747,8 +3912,9 @@ def validate_reviewer_edges(result: Any, batch: dict, generator: dict) -> dict:
 
 
 def validate_narrator_schema(result: Any) -> dict:
-    """Narrator 的 schema 校验（只查空文本；超纲检查在 narrate 闭包里做
-    反馈循环——温度 0 下纯重试会死循环，须把违规反馈进 payload）。"""
+    """Schema validation for the Narrator (checks empty text only; out-of-network checking
+    happens in the narrate closure's feedback loop -- at temperature 0 pure retries loop
+    forever, so violations must be fed back into the payload)."""
     if not isinstance(result, dict):
         raise ValueError("Narrator response is not a JSON object")
     text = (clean_text(result.get("module_passage"))
@@ -3760,13 +3926,14 @@ def validate_narrator_schema(result: Any) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# plan-v2 第 6 步收尾：把最终网络边转成 claims 视角的伪断言（复用 v1 的
-# expression_audit / evidence CSV / relations.tsv / overview 机制）。
+# plan-v2 step 6 wrap-up: convert final network edges into claims-perspective pseudo-assertions
+# (reusing v1's expression_audit / evidence CSV / relations.tsv / overview machinery).
 # --------------------------------------------------------------------------- #
 def edge_pseudo_claim(edge: dict) -> dict:
-    """网络边 -> 伪断言。claim_summary 用 RELATION_SUMMARY_VERB 的动词，
-    使 audit_claim_expression 的正则能继续工作（phosphorylate/ubiquitinate
-    不在激活/抑制正则里 -> 自动按 non_directional 跳过，符合 R6 原则）。"""
+    """Network edges -> pseudo-assertions. claim_summary uses RELATION_SUMMARY_VERB verbs so
+    audit_claim_expression's regexes keep working (phosphorylate/ubiquitinate are not in the
+    activation/repression regexes -> automatically skipped as non_directional, per the R6
+    principle)."""
     verb = RELATION_SUMMARY_VERB.get(edge["relation"], edge["relation"])
     tier = edge.get("tier")
     return {
@@ -3780,7 +3947,8 @@ def edge_pseudo_claim(edge: dict) -> dict:
 
 
 def merge_network_outputs(final_edges: List[dict], universe: List[str]) -> dict:
-    """claims = 最终网络的伪断言；gene_status = 边的 pass/revise 逐基因汇总。"""
+    """claims = pseudo-assertions of the final network; gene_status = per-gene aggregation of
+    edges' pass/revise."""
     claims = [edge_pseudo_claim(e) for e in final_edges]
     gene_status: Dict[str, dict] = {
         gid: {"pass": 0, "revise": 0, "claims": [], "notes": []} for gid in universe}
@@ -3803,7 +3971,7 @@ def merge_network_outputs(final_edges: List[dict], universe: List[str]) -> dict:
 
 
 def validate_global_synth(response: dict) -> dict:
-    """Pass 2 输出的最小 schema 校验（空叙事触发重试）。"""
+    """Minimal schema validation for Pass 2 output (empty narrative triggers a retry)."""
     if not clean_text(response.get("global_narrative")):
         raise ValueError("empty global_narrative")
     return response
@@ -3812,7 +3980,7 @@ def validate_global_synth(response: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # Reporting (text-oriented: the mechanism passage + pass/revise audit).
 # --------------------------------------------------------------------------- #
-VERDICT_CN = {"pass": "通过", "revise": "修订", "not_mentioned": "未提及"}
+VERDICT_CN = {"pass": "pass", "revise": "revise", "not_mentioned": "not mentioned"}
 
 
 def _gene_label(gene_id: str, gene_names: Dict[str, str]) -> str:
@@ -3847,9 +4015,11 @@ def derive_relation_edges(claims: List[dict]) -> List[dict]:
     return edges
 
 
-# CSV 列顺序: pass/revise 汇总在前, 基因证据在后; rank=按 final_score 降序的名次。
-# expr_status/direction/log2fc_conservative/n_inconsistent_claims 为表达方向扩展四列；
-# basemean/expression_level 为 v2 表达量扩展两列（baseMean 四分位桶）。
+# CSV column order: pass/revise summary columns first, gene evidence after; rank = position by
+# final_score descending.
+# expr_status/direction/log2fc_conservative/n_inconsistent_claims are the four expression-
+# direction extension columns; basemean/expression_level are the two v2 expression-extension
+# columns (baseMean quartile buckets).
 GENE_EVIDENCE_COLUMNS = [
     "rank", "gene_id", "final_score", "category", "overall_verdict",
     "n_claims", "n_pass", "n_revise",
@@ -3984,25 +4154,25 @@ def render_mechanism_overview_md(merged: dict, gene_names: Dict[str, str], backg
     the 03_final CSV), with rank + final_score columns."""
     gene_status = merged["gene_status"]
     gene_scores = gene_scores or {}
-    lines: List[str] = ["# 基因机制推断总览", ""]
-    lines.append(f"- 实验背景：{background.get('raw', '').splitlines()[0] if background.get('raw') else ''}")
-    lines.append(f"- 表型关键词：{', '.join(background.get('phenotype_terms') or []) or '(未抽取到)'}")
-    lines.append(f"- 分析范围：{manifest.get('analysis_scope', '')}（{manifest.get('n_universe_genes', 0)} 基因 / {merged.get('n_batches', 0)} 批）")
-    lines.append(f"- 模型：生成 {manifest.get('generator_model')} / 审核 {manifest.get('reviewer_model') or '未启用'}")
-    lines.append(f"- 审核结果：通过 {merged.get('n_pass', 0)} 条，修订 {merged.get('n_revise', 0)} 条")
-    # 文献扩展：检索/总结覆盖情况（--no-literature 时不展示）。
+    lines: List[str] = ["# Gene Mechanism Inference Overview", ""]
+    lines.append(f"- Experimental background: {background.get('raw', '').splitlines()[0] if background.get('raw') else ''}")
+    lines.append(f"- Phenotype keywords: {', '.join(background.get('phenotype_terms') or []) or '(none extracted)'}")
+    lines.append(f"- Analysis scope: {manifest.get('analysis_scope', '')} ({manifest.get('n_universe_genes', 0)} genes / {merged.get('n_batches', 0)} batches)")
+    lines.append(f"- Models: generator {manifest.get('generator_model')} / reviewer {manifest.get('reviewer_model') or 'disabled'}")
+    lines.append(f"- Review outcome: {merged.get('n_pass', 0)} passed, {merged.get('n_revise', 0)} revised")
+    # Literature extension: retrieval/summary coverage (hidden with --no-literature).
     lit = manifest.get("literature") or {}
     if lit.get("enabled"):
         src_counts = lit.get("source_counts") or {}
-        src_text = " / ".join(f"{name} {n}" for name, n in sorted(src_counts.items())) or "四源均 0"
-        lines.append(f"- 文献证据：{lit.get('n_genes_with_lit', 0)}/{lit.get('n_genes_universe', 0)} "
-                     f"基因有文献摘要（四源检索共 {lit.get('n_papers_retrieved_total', 0)} 篇：{src_text}；"
-                     f"LLM 按注释/GO/KEGG 相关性 + 表型条件规则筛后保留 {lit.get('n_papers_kept_total', 0)} 篇；"
-                     f"文献仅支撑无向关联与叙述背景，方向边仍需内部独立线索）")
+        src_text = " / ".join(f"{name} {n}" for name, n in sorted(src_counts.items())) or "0 from all four sources"
+        lines.append(f"- Literature evidence: {lit.get('n_genes_with_lit', 0)}/{lit.get('n_genes_universe', 0)} "
+                     f"genes have literature summaries ({lit.get('n_papers_retrieved_total', 0)} papers retrieved across four sources: {src_text}; "
+                     f"{lit.get('n_papers_kept_total', 0)} kept after LLM filtering by annotation/GO/KEGG relevance + phenotype conditional rules; "
+                     f"literature only supports undirected associations and narrative background; directional edges still require internal independent clues)")
     lines.append("")
-    lines.append("## 一、基因的 pass / revise 汇总（按 final_score 排序）")
+    lines.append("## 1. Gene pass / revise summary (sorted by final_score)")
     lines.append("")
-    lines.append("| 排名 | 基因 | final_score | 涉及断言 | 通过 | 修订 | 总判定 |")
+    lines.append("| Rank | Gene | final_score | Claims involved | Pass | Revise | Verdict |")
     lines.append("|------|------|-------------|---------|------|------|--------|")
     ordered = sorted(gene_status.keys(), key=lambda g: (-(gene_scores.get(g, 0.0)), g))
     for rank, gid in enumerate(ordered, start=1):
@@ -4011,156 +4181,155 @@ def render_mechanism_overview_md(merged: dict, gene_names: Dict[str, str], backg
         score = gene_scores.get(gid, 0.0)
         lines.append(f"| {rank} | `{_gene_label(gid, gene_names)}` | {score:.4f} | {total} | {st.get('pass', 0)} | {st.get('revise', 0)} | {VERDICT_CN.get(st.get('overall'), st.get('overall'))} |")
     lines.append("")
-    lines.append("## 二、审核后的机制文本（基因之间的调控关系）")
+    lines.append("## 2. Reviewed mechanism text (regulatory relationships among genes)")
     lines.append("")
-    lines.append((merged.get("final_text") or "(空)").strip())
+    lines.append((merged.get("final_text") or "(empty)").strip())
     lines.append("")
-    lines.append("## 三、逐条 pass / revise 明细")
+    lines.append("## 3. Per-claim pass / revise details")
     lines.append("")
     if not merged.get("claims"):
-        lines.append("(审核未输出条目)")
+        lines.append("(review produced no entries)")
     for i, c in enumerate(merged.get("claims", []), 1):
-        genes = ", ".join(f"`{g}`" for g in c.get("genes_involved", [])) or "(未指定基因)"
-        lines.append(f"{i}. **[{VERDICT_CN.get(c['verdict'], c['verdict'])}]** {genes}")
-        lines.append(f"   - 断言：{c.get('claim_summary', '')}")
+        genes = ", ".join(f"`{g}`" for g in c.get("genes_involved", [])) or "(no genes specified)"
+        lines.append(f"   - Claim: {c.get('claim_summary', '')}")
         if c["verdict"] == "revise" and c.get("revision"):
-            lines.append(f"   - 修订：{c['revision']}")
+            lines.append(f"   - Revision: {c['revision']}")
         if c.get("evidence"):
-            lines.append(f"   - 证据：{'; '.join(c['evidence'])}")
+            lines.append(f"   - Evidence: {'; '.join(c['evidence'])}")
         if c.get("issues"):
-            lines.append(f"   - 触发规则：{'; '.join(c['issues'])}")
+            lines.append(f"   - Triggered rules: {'; '.join(c['issues'])}")
     lines.append("")
-    lines.append("## 四、读图说明")
+    lines.append("## 4. Reading guide")
     lines.append("")
-    lines.append("- 最终网络中蛋白互作(PPI)均为**计算预测**、不含方向；无 regulator flag 支撑的源头不作激活/抑制/修饰断言。")
-    lines.append("- 本数据集 Planteome 表型注释为空，表型/抗病关联均为假设性表述。")
+    lines.append("- All protein-protein interactions (PPI) in the final network are **computational predictions** with no direction; sources without regulator-flag support make no activation/repression/modification claims.")
+    lines.append("- This dataset has empty Planteome phenotype annotations; all phenotype/disease-resistance associations are hypothetical statements.")
     lines.append("")
-    # plan-v2 第 6/7 步：网络统计 + 文本超纲率（三元组 ⊆ 边的硬校验结果）。
+    # plan-v2 steps 6/7: network statistics + text out-of-network rate (the hard-validation result of triples ⊆ edges).
     quality = manifest.get("quality") or {}
     if quality:
         lines += [
-            "## 五、质量诊断",
+            "## 5. Quality diagnostics",
             "",
-            f"- 网络边总数：**{quality.get('n_edges', 0)}**（有向 {quality.get('n_directional', 0)}）",
-            f"- 证据分级分布：**{quality.get('tier_distribution', {})}**",
-            f"- 冲突边（同对多方向，已裁决）：**{quality.get('n_conflicts', 0)}**",
-            f"- 文本方向性三元组：**{quality.get('n_text_triples', 0)}**，超纲（不在网络内）：**{quality.get('n_beyond_network', 0)}**",
+            f"- Total network edges: **{quality.get('n_edges', 0)}** (directed {quality.get('n_directional', 0)})",
+            f"- Evidence-tier distribution: **{quality.get('tier_distribution', {})}**",
+            f"- Conflicting edges (same pair, multiple directions, adjudicated): **{quality.get('n_conflicts', 0)}**",
+            f"- Directional text triples: **{quality.get('n_text_triples', 0)}**, out-of-network (not in the network): **{quality.get('n_beyond_network', 0)}**",
             "",
         ]
     return "\n".join(lines)
 
 
 def render_review_issues_md(merged: dict) -> str:
-    """Chinese summary of the pass/revise audit (the '审核发现的问题')."""
-    lines = ["# 审核问题汇总（pass / revise）", ""]
-    lines.append("## 统计")
+    """Summary of the pass/revise audit (the 'issues found in review')."""
+    lines = ["# Review Issues Summary (pass / revise)", ""]
+    lines.append("## Statistics")
     lines.append("")
-    lines.append(f"- 断言通过(pass)：{merged.get('n_pass', 0)}")
-    lines.append(f"- 断言修订(revise)：{merged.get('n_revise', 0)}")
+    lines.append(f"- Claims passed (pass): {merged.get('n_pass', 0)}")
+    lines.append(f"- Claims revised (revise): {merged.get('n_revise', 0)}")
     revise_claims = [c for c in merged.get("claims", []) if c.get("verdict") == "revise"]
     lines.append("")
-    lines.append("## 被修订的断言（revise）")
+    lines.append("## Revised claims (revise)")
     lines.append("")
     if not revise_claims:
-        lines.append("(无)")
+        lines.append("(none)")
     for i, c in enumerate(revise_claims, 1):
-        genes = ", ".join(f"`{g}`" for g in c.get("genes_involved", [])) or "(未指定)"
+        genes = ", ".join(f"`{g}`" for g in c.get("genes_involved", [])) or "(unspecified)"
         lines.append(f"{i}. {genes} — {c.get('claim_summary', '')}")
         if c.get("revision"):
-            lines.append(f"   - 修订：{c['revision']}")
+            lines.append(f"   - Revision: {c['revision']}")
         if c.get("issues"):
-            lines.append(f"   - 触发规则：{'; '.join(c['issues'])}")
+            lines.append(f"   - Triggered rules: {'; '.join(c['issues'])}")
     lines.append("")
-    lines.append("## 各基因涉及的修订说明")
+    lines.append("## Per-gene revision notes")
     lines.append("")
     any_note = False
     for gid in sorted(merged.get("gene_status", {}).keys()):
         notes = merged["gene_status"][gid].get("notes", [])
         if notes:
             any_note = True
-            lines.append(f"- **`{gid}`**：" + "; ".join(notes))
+            lines.append(f"- **`{gid}`**: " + "; ".join(notes))
     if not any_note:
-        lines.append("(无)")
+        lines.append("(none)")
     lines.append("")
     return "\n".join(lines)
 
 
 def render_readme_md(manifest: dict) -> str:
     lines = [
-        "# mechanism_agent_gene v2（网络优先）结果目录",
+        "# mechanism_agent_gene v2 (network-first) result directory",
         "",
-        f"分析范围：**{manifest.get('analysis_scope', '')}**（{manifest.get('n_universe_genes', 0)} 基因 / "
-        f"{manifest.get('n_batches', 0)} 批），模型：生成 {manifest.get('generator_model')} / 审核 {manifest.get('reviewer_model') or '未启用'}。",
+        f"Analysis scope: **{manifest.get('analysis_scope', '')}** ({manifest.get('n_universe_genes', 0)} genes / "
+        f"{manifest.get('n_batches', 0)} batches); models: generator {manifest.get('generator_model')} / reviewer {manifest.get('reviewer_model') or 'disabled'}.",
         "",
-        "流程：**证据图 → 方向线索 → ① Generator 提出结构化有向边假设（逐边引用证据 ID）"
-        "→ ② Reviewer 证据不相交审边 + 本地五规则硬校验 → ③ 组装有向网络（S0-S3 分级）"
-        "→ Narrator 围绕网络写机制文本（三元组 ⊆ 边）**。零外部 TF 数据库。",
+        "Pipeline: **evidence graph → direction clues → ① Generator proposes structured directed-edge hypotheses (each edge cites evidence IDs) "
+        "→ ② Reviewer audits edges with evidence disjointness + local five-rule hard validation → ③ assemble the directed network (S0-S3 graded) "
+        "→ the Narrator writes mechanism text around the network (triples ⊆ edges)**. Zero external TF databases.",
         "",
-        "本目录按 **「证据 → 生成 → 审核 → 最终结果 → 全局」** 组织（目录/文件名均为英文）：",
+        "This directory is organized as **evidence → generation → review → final results → global** (directory/file names are all in English):",
         "",
         "```",
-        "00_evidence/          证据图：节点/无向边/方向线索，全部证据条目带可引用 ID",
-        "01_generator/         第①步：Generator 的结构化边假设 + 草稿段落",
-        "02_review/            第②步：Reviewer 审边 + 本地硬校验违规记录",
-        "03_final/             第③步：最终有向网络 + 围绕网络的机制文本 + pass/revise",
-        "04_global/            Pass 2：模块摘要 + 跨模块全局叙事（--global-synthesis）",
+        "00_evidence/          Evidence graph: nodes/undirected edges/direction clues, all evidence entries carry citable IDs",
+        "01_generator/         Step ①: the Generator's structured edge hypotheses + draft passage",
+        "02_review/            Step ②: Reviewer edge audits + local hard-validation violation records",
+        "03_final/             Step ③: final directed network + mechanism text around the network + pass/revise",
+        "04_global/            Pass 2: module summaries + cross-module global narrative (--global-synthesis)",
         "```",
         "",
-        "## 推荐阅读顺序",
+        "## Recommended reading order",
         "",
-        "1. **`overview.md`**（本目录根）—— 网络统计 + 最终机制文本 + 基因 pass/revise 表 + 逐边明细。",
-        "2. **`03_final/directed_network.tsv`** —— 第一产物：有向、逐边挂证据的网络边表。",
-        "3. 想看怎么来的：`00_evidence/`（证据与线索）→ `01_generator/`（边假设）→ `02_review/`（审了什么）。",
+        "1. **`overview.md`** (this directory's root) -- network statistics + final mechanism text + gene pass/revise table + per-edge details.",
+        "2. **`03_final/directed_network.tsv`** -- the primary product: a directed, per-edge evidence-cited network edge table.",
+        "3. To see how it was produced: `00_evidence/` (evidence and clues) → `01_generator/` (edge hypotheses) → `02_review/` (what was audited).",
         "",
-        "## 目录明细",
+        "## Directory details",
         "",
-        "| 路径 | 阶段 | 内容 |",
+        "| Path | Stage | Content |",
         "|------|------|------|",
-        "| `overview.md` | — | 网络统计 + 最终机制文本 + 基因 pass/revise 汇总 + 逐边明细（最直观） |",
-        "| `00_evidence/evidence_graph.json` | 证据 | 节点/无向边/方向线索（EV-*/CLUE-* 条目，可回查原文） |",
-        "| `01_generator/batch_*.json` | ①生成 | Generator 输出：`edges`（结构化边假设）+ `draft_passage` |",
-        "| `02_review/batch_*_reviewer.json` | ②审核 | Reviewer 输出：逐边 pass/revise + 修订 |",
-        "| `02_review/edge_enforcement.json` | ②审核 | 本地五规则硬校验违规明细（幻觉引用/符号矛盾/越级方向等） |",
-        "| `02_review/review_issues.md` | ②审核 | 被修订(revise)的边清单 + 各基因修订说明（中文） |",
-        "| `03_final/directed_network.tsv` | ③最终 | **第一产物**：source/target/relation/tier/evidence/logfc 一致性 |",
-        "| `03_final/network_summary.json` | ③最终 | 网络统计：分级分布/关系分布/模块/hub/冲突 |",
-        "| `03_final/mechanism_text.md|.txt` | ③最终 | 围绕网络的机制文本（Narrator；.md 含草稿对照） |",
-        "| `03_final/gene_pass_revise.json` | ③最终 | 每个基因的 pass/revise 统计（按边汇总） |",
-        "| `03_final/gene_pass_revise_evidence.csv` | ③最终 | 每基因 pass/revise + 全部证据(打分/注释/主题/regulator_flags) |",
-        "| `03_final/relations.tsv` | ③最终 | claims 视角的无向对照边表（可导入 Cytoscape） |",
-        "| `batches/batch_*.json` | 追溯 | 分批定义 + 本地证据（不入 LLM 的部分） |",
-        "| `errors/` | — | LLM 调用失败记录（正常为空） |",
-        "| `run_manifest.json` | — | 本次运行的完整元数据 |",
+        "| `overview.md` | — | Network statistics + final mechanism text + gene pass/revise summary + per-edge details (most intuitive) |",
+        "| `00_evidence/evidence_graph.json` | Evidence | Nodes/undirected edges/direction clues (EV-*/CLUE-* entries, traceable to source) |",
+        "| `01_generator/batch_*.json` | ① Generate | Generator output: `edges` (structured edge hypotheses) + `draft_passage` |",
+        "| `02_review/batch_*_reviewer.json` | ② Review | Reviewer output: per-edge pass/revise + revisions |",
+        "| `02_review/edge_enforcement.json` | ② Review | Local five-rule hard-validation violation details (phantom citations / sign conflicts / unauthorized directions etc.) |",
+        "| `02_review/review_issues.md` | ② Review | List of revised (revise) edges + per-gene revision notes |",
+        "| `03_final/directed_network.tsv` | ③ Final | **Primary product**: source/target/relation/tier/evidence/logfc consistency |",
+        "| `03_final/network_summary.json` | ③ Final | Network statistics: tier distribution / relation distribution / modules / hubs / conflicts |",
+        "| `03_final/mechanism_text.md|.txt` | ③ Final | Mechanism text around the network (Narrator; .md includes a draft comparison) |",
+        "| `03_final/gene_pass_revise.json` | ③ Final | Each gene's pass/revise statistics (aggregated per edge) |",
+        "| `03_final/gene_pass_revise_evidence.csv` | ③ Final | Per-gene pass/revise + all evidence (scores/annotations/themes/regulator_flags) |",
+        "| `03_final/relations.tsv` | ③ Final | Claims-perspective undirected comparison edge table (importable into Cytoscape) |",
+        "| `batches/batch_*.json` | Traceability | Batch definitions + local evidence (the parts not sent to the LLM) |",
+        "| `errors/` | — | LLM call failure records (normally empty) |",
+        "| `run_manifest.json` | — | Full metadata of this run |",
     ]
-    # 文献扩展：启用时补 00_literature/ 的目录说明与明细行（--no-literature 时不展示）。
+    # Literature extension: when enabled, append the 00_literature/ directory explanation and detail rows (hidden with --no-literature).
     lit_enabled = bool(manifest.get("literature", {}).get("enabled"))
     if lit_enabled:
-        fence = lines.index("00_evidence/          证据图：节点/无向边/方向线索，全部证据条目带可引用 ID")
+        fence = lines.index("00_evidence/          Evidence graph: nodes/undirected edges/direction clues, all evidence entries carry citable IDs")
         lines.insert(fence + 1,
-                     "00_literature/        文献检索 + LLM 摘要（EV-LIT-<gene> 可引用证据；--no-literature 关闭）")
-        row = lines.index("| `00_evidence/evidence_graph.json` | 证据 | 节点/无向边/方向线索（EV-*/CLUE-* 条目，可回查原文） |")
+                     "00_literature/        Literature retrieval + LLM summaries (EV-LIT-<gene> citable evidence; disabled by --no-literature)")
+        row = lines.index("| `00_evidence/evidence_graph.json` | Evidence | Nodes/undirected edges/direction clues (EV-*/CLUE-* entries, traceable to source) |")
         lines.insert(row + 1,
-                     "| `00_literature/<gene>.json`, `00_literature/literature_summary.json` | 文献 | 每基因 Europe PMC/PubMed/OpenAlex/Crossref 四源检索（不限篇数）+ LLM 相关性筛选（注释/GO/KEGG + 表型条件）+ 英文摘要（EV-LIT-<gene> 可引用 ID） |")
+                     "| `00_literature/<gene>.json`, `00_literature/literature_summary.json` | Literature | Per-gene Europe PMC/PubMed/OpenAlex/Crossref four-source retrieval (no paper cap) + LLM relevance filtering (annotation/GO/KEGG + phenotype conditions) + English summaries (EV-LIT-<gene> citable IDs) |")
     if manifest.get("expression"):
-        lines.append("| `03_final/expression_audit.json` | ③最终 | 本地(不调LLM)边方向一致性审计：consistent/INCONSISTENT 计数 |")
-        lines.append("| `gene_pass_revise_evidence.csv` 的 expr_* 列 | ③最终 | 每基因 expr_status / direction / log2fc_conservative / n_inconsistent_claims |")
+        lines.append("| `03_final/expression_audit.json` | ③ Final | Local (no-LLM) edge direction-consistency audit: consistent/INCONSISTENT counts |")
+        lines.append("| the expr_* columns of `gene_pass_revise_evidence.csv` | ③ Final | Per-gene expr_status / direction / log2fc_conservative / n_inconsistent_claims |")
     if manifest.get("global_synthesis", {}).get("enabled"):
-        lines.append("| `04_global/global_narrative.md` | Pass 2 | 跨模块全局叙事（由模块摘要综合） |")
-        lines.append("| `04_global/module_summaries.json` | Pass 2 | 各模块确定性摘要（成员/边数/分级/hub） |")
+        lines.append("| `04_global/global_narrative.md` | Pass 2 | Cross-module global narrative (synthesized from module summaries) |")
+        lines.append("| `04_global/module_summaries.json` | Pass 2 | Deterministic summary per module (members/edge count/grading/hubs) |")
     lines += [
         "",
-        "## 关键约定",
+        "## Key conventions",
         "",
-        "- 方向边的唯一来源是注释线索 + 表达符号一致性；PPI/共主题只提供无向关联。",
-        "- 文本中的方向性断言必须对应网络里的一条边（validator 硬校验，超纲即重试）。",
-        "- S 级只数内部证据源（线索/关联/表达一致），S0=undirected、S1=仅线索、S2=双源、S3=三源。",
-        "- 本数据集 Planteome 表型注释为空，表型/抗病关联均为假设性表述。",
+        "- The only source of directional edges is annotation clues + expression sign consistency; PPI/shared themes only provide undirected associations.",
+        "- Directional assertions in the text must correspond to a network edge (hard-validated by the validator; violations trigger a retry).",
+        "- The S tier counts internal evidence sources only (clues/associations/expression consistency); S0=undirected, S1=clue only, S2=two sources, S3=three sources.",
+        "- This dataset has empty Planteome phenotype annotations; all phenotype/disease-resistance associations are hypothetical statements.",
         "",
     ]
     if lit_enabled:
-        anchor = lines.index("- 方向边的唯一来源是注释线索 + 表达符号一致性；PPI/共主题只提供无向关联。")
+        anchor = lines.index("- The only source of directional edges is annotation clues + expression sign consistency; PPI/shared themes only provide undirected associations.")
         lines.insert(anchor + 1,
-                     "- 文献摘要（EV-LIT-*）只支撑无向关联与背景叙述；方向边的判定不使用文献证据。")
+                     "- Literature summaries (EV-LIT-*) only support undirected associations and background narration; directional-edge judgment does not use literature evidence.")
     return "\n".join(lines)
 
 
@@ -4168,7 +4337,7 @@ def render_readme_md(manifest: dict) -> str:
 # Main orchestrator.
 # --------------------------------------------------------------------------- #
 def prepare_batches(output_base: Path, background: dict, config: dict) -> List[dict]:
-    # 输入路径: 新布局 (<Agent>/<步骤>/) 优先, 旧目录名 (evidence_agent/ 等) 回退
+    # Input paths: new layout (<Agent>/<stage>/) first, old directory names (evidence_agent/ etc.) as fallback
     evidence_dir = resolve_input(output_base, "evidence")
     rank_path = resolve_input(output_base, "rank", "gene_rank.json")
     themes_path = resolve_input(output_base, "themes", "Thememiner.json")
@@ -4185,9 +4354,10 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
     annotations = annotation_index(evidence_dir / "genes_with_planteome_annotations.json")
     mappings = mapping_index(evidence_dir / "final_mapping.json")
     themes = theme_index(themes_path)
-    # 主题范围：默认每基因只保留 theme_confidence 最高的一个主题（payload 瘦身，
-    # 每 10 基因平均 6~7 个全量主题曾把 reviewer payload 推到 ~40KB 触发 GLM 空响应）；
-    # 显式 reduce_top_theme=False 时才保留全部主题。
+    # Theme scope: by default keep only each gene's highest-confidence theme (payload slimming;
+    # averaging 6-7 full themes per 10 genes once pushed the reviewer payload to ~40KB and
+    # triggered GLM empty responses);
+    # all themes are kept only when reduce_top_theme=False is set explicitly.
     if config.get("reduce_top_theme", True):
         mappings = reduce_mappings_to_top_conf(
             mappings, load_theme_confidence(evidence_dir / "theme_gene_pairs.json"))
@@ -4196,19 +4366,20 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
         log("Theme scope: ALL themes per gene (no reduction)")
     rank_entries = parse_rank_entries(rank_path)
 
-    # 排名来源: 5_Gene_Rank 的 stage2_final_ranking.csv (RRA 名次) 优先,
-    # 缺失时回退 gene_rank.json 的 final_score 排序。
+    # Ranking source: 5_Gene_Rank's stage2_final_ranking.csv (RRA ranks) first;
+    # fall back to gene_rank.json's final_score ordering when missing.
     rank_csv = resolve_input(output_base, "rank_csv", "stage2_final_ranking.csv")
     ranked_order = parse_rank_csv(rank_csv) if rank_csv.is_file() else None
     log(f"Ranking source: {rank_csv} [{len(ranked_order)} genes, RRA rank order]"
         if ranked_order else
         f"Ranking source: {rank_path} (final_score; stage2_final_ranking.csv not found)")
 
-    # 加载排序信息（用于排序感知的网络中心性调整）
-    # 数值列容错解析: 空串/缺列/非数值一律取默认值。
-    # (旧写法 row.get(key, default) 只防缺列不防空串, 本数据集 rank_expression 全空
-    #  曾让每行 float("") 抛 ValueError 被 except 整行丢弃, rank_info 载入 0 个基因,
-    #  中心性调整静默失效)
+    # Load ranking info (for rank-aware network centrality adjustment)
+    # Tolerant numeric parsing: empty strings/missing columns/non-numeric all take the default.
+    # (The old row.get(key, default) only guarded against missing columns, not empty strings;
+    # this dataset's all-empty rank_expression
+    # once made every row's float("") raise ValueError, the except dropped whole rows,
+    # rank_info loaded 0 genes, and the centrality adjustment silently failed)
     def _num(row: dict, key: str, default):
         s = str(row.get(key, "")).strip()
         if not s:
@@ -4231,7 +4402,7 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
                         "rank_expression": _num(row, "rank_expression", 999),
                         "evidence_raw": _num(row, "evidence_raw", 0),
                         "network_degree": int(_num(row, "network_degree", 0)),
-                        # display_id（如 BnaWRKY40.C06）：文献检索的符号回退来源。
+                        # display_id (e.g. BnaWRKY40.C06): the symbol fallback source for literature retrieval.
                         "display_id": clean_text(row.get("display_id")),
                     }
         log(f"Loaded ranking info for {len(rank_info)} genes (for centrality adjustment)")
@@ -4264,7 +4435,7 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
         + (f" (truncated to --max-genes {config['max_genes']})" if truncated else "")
         + (" [cohort batching: all genes share context]" if explicit_scope else ""))
 
-    # --top-families 模式的家族统计（manifest 用；家族聚合按 universe 成员）。
+    # Family statistics for --top-families mode (for the manifest; family aggregation over universe members).
     if config.get("top_families"):
         fam_of = {g: extract_gene_family(annotations.get(g, {})) for g in universe}
         fam_stats: Dict[str, Dict[str, float]] = defaultdict(lambda: {"n_genes": 0, "sum_score": 0.0})
@@ -4286,8 +4457,8 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
         universe, ppi_pairs_all, mappings, float(config["ppi_edge_min"]), float(config.get("shared_theme_conf_min", 0.75))
     )
 
-    # 表达方向扩展（plan.txt §2.3）：在载入 annotations/mappings/themes/
-    # rank_entries/ppi_edges 之后挂载表达索引。
+    # Expression-direction extension (plan.txt §2.3): mount the expression index after loading
+    # annotations/mappings/themes/rank_entries/ppi_edges.
     expr_index: Dict[str, dict] = load_expr_index_from_config(config)
     deg_tables = list(config.get("deg_tables") or [])
     if deg_tables:
@@ -4299,7 +4470,8 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
             log(f"Warning: {len(universe) - n_hit} universe genes have no DEG record "
                 f"(ID namespace mismatch?) -> expr_status=missing")
 
-    # plan-v2 第 2/3 步：证据图（全部非 TF 信息标准化成可引用条目）+ 方向线索。
+    # plan-v2 steps 2/3: evidence graph (all non-TF information normalized into citable
+    # entries) + direction clues.
     evidence_graph = build_evidence_graph(
         universe, annotations, ppi_pairs, shared, expr_index, scores, categories,
     )
@@ -4307,13 +4479,15 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
     log(f"Evidence graph: {evidence_graph['stats']}")
     log(f"Directional clues: {clue_stats}")
 
-    # 文献扩展：逐基因四源（Europe PMC/PubMed/OpenAlex/Crossref）检索 + LLM 总结 -> EV-LIT-<gene> 证据。
-    # dry_run 跳过（维持「0 LLM calls」承诺）；--no-literature 时完全走原有路径。
+    # Literature extension: per-gene four-source (Europe PMC/PubMed/OpenAlex/Crossref)
+    # retrieval + LLM summaries -> EV-LIT-<gene> evidence.
+    # dry_run skips it (keeping the "0 LLM calls" promise); with --no-literature the original
+    # path is used entirely.
     lit_records: Dict[str, dict] = {}
     if config.get("literature_enabled") and not config.get("dry_run"):
         lit_dir = output_base / (config.get("mechanism_dir") or "Mechanism_Agent") / "00_literature"
         lit_model = config.get("literature_model") or config.get("model") or DEFAULT_MODEL
-        # 符号回退来源：排名表 display_id（注释无 Gene Names 的数据集靠它）。
+        # Symbol fallback source: the ranking table's display_id (datasets whose annotations lack Gene Names rely on it).
         display_ids = {gid: info["display_id"] for gid, info in rank_info.items()
                        if info.get("display_id")}
         lit_records, lit_stats = run_literature_stage(
@@ -4326,7 +4500,7 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
         log(f"Literature evidence: {n_lit} EV-LIT entries -> evidence graph")
     config["_lit_summaries"] = lit_records
 
-    # plan-v2：分批回退 component/cohort 两模式（regulon 分批随 TF 数据删除）。
+    # plan-v2: batching falls back to component/cohort modes (regulon batching was removed with the TF data).
     batches = build_batches(
         universe, adj, scores, int(config["batch_size"]), int(config["batch_overlap"]),
         force_cohort=explicit_scope, ranked_order=ranked_order,
@@ -4342,22 +4516,22 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
     association_pairs = {normalize_relation_key(e["gene_a"], e["gene_b"]) for e in evidence_graph["edges"]}
 
     for batch in batches:
-        # Poor-information Generator: function text only（贫信息原则保留，
-        # 注释细节仍只给 Reviewer）。
+        # Poor-information Generator: function text only (the poor-information principle is kept;
+        # annotation detail still goes only to the Reviewer).
         batch["_annotations"] = {gid: gene_function_payload(annotations.get(gid, {}), GEN_FIELD_CHARS) for gid in batch["gene_ids"]}
         batch["_annotations_full"] = {gid: annotations.get(gid, {}) for gid in batch["gene_ids"]}
         batch["_categories"] = {gid: categories.get(gid, "") for gid in batch["gene_ids"]}
         batch["_scores"] = {gid: scores.get(gid, 0.0) for gid in batch["gene_ids"]}
-        # RRA 名次（rank-aware 证据截断 / payload rra_rank 字段用）
+        # RRA rank (used by rank-aware evidence truncation / the payload's rra_rank field)
         batch["_rra_rank"] = {gid: int(rank_info.get(gid, {}).get("rank", 999) or 999)
                               for gid in batch["gene_ids"]}
         batch["produce_relations"] = (not batch["effects_only"]) and produce_relations_global
-        # 本批基因的表达记录（本地证据；Reviewer facts 和 batches/*.json 用）。
+        # This batch's expression records (local evidence; used by Reviewer facts and batches/*.json).
         batch["_expr"] = {gid: expr_index[gid] for gid in batch["gene_ids"] if gid in expr_index}
         batch["_expr_available"] = bool(expr_index)
-        # 文献摘要切片：Generator/Narrator 可见；Reviewer 证据不相交（不给）。
+        # Literature-summary slices: visible to Generator/Narrator; the Reviewer stays evidence-disjoint (not given).
         batch["_lit"] = {gid: lit_records[gid] for gid in batch["gene_ids"] if gid in lit_records}
-        # 证据图切片：批内无向关联 + 批内线索 + 合法引用 ID 集合。
+        # Evidence-graph slices: in-batch undirected associations + in-batch clues + the legal citation ID set.
         batch_gene_set = set(batch["gene_ids"])
         batch["_ev_edges"] = [e for e in evidence_graph["edges"]
                               if e["gene_a"] in batch_gene_set and e["gene_b"] in batch_gene_set]
@@ -4378,9 +4552,9 @@ def prepare_batches(output_base: Path, background: dict, config: dict) -> List[d
     config["_themes"] = themes
     config["_mappings"] = mappings
     config["_gene_names"] = {gid: clean_text(annotations.get(gid, {}).get("Gene Names")) for gid in universe}
-    # 无歧义短符号 -> gene_id，供叙述校验抽三元组。
+    # Unambiguous short symbols -> gene_id, for triple extraction in narration validation.
     config["_gene_aliases"] = build_gene_alias_index(config["_gene_names"])
-    # 供 03_final 的 gene_pass_revise_evidence.csv 用：每基因的打分/分类/注释/排名条目。
+    # For 03_final's gene_pass_revise_evidence.csv: per-gene score/classification/annotation/ranking entries.
     config["_scores"] = scores
     config["_categories"] = categories
     config["_annotations_full"] = {gid: annotations.get(gid, {}) for gid in universe}
@@ -4414,7 +4588,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     mechanism_dir = output_base / (config.get("mechanism_dir") or "Mechanism_Agent")
     # Clear stale outputs so the directory always reflects one coherent run
     # (avoids the old/new-structure confusion of half-overwritten results).
-    # 文献缓存 00_literature/ 例外：先挪到旁路目录，清完再挪回（重跑免重检索）。
+    # Literature cache 00_literature/ exception: move it aside first, clean, then move back (reruns skip re-retrieval).
     lit_cache_keep: Optional[Path] = None
     if config.get("clear_output", True) and mechanism_dir.exists():
         if config.get("literature_enabled") and (mechanism_dir / "00_literature").exists():
@@ -4446,7 +4620,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     reviewer_api_key = config.get("reviewer_api_key") or config.get("api_key") or DEFAULT_API_KEY
     reviewer_model = config.get("reviewer_model") or config.get("model") or DEFAULT_MODEL
     no_review = bool(config.get("no_review", False))
-    # 默认值不再内置源码：配置缺失时给出指向 main/.env 的明确报错。
+    # Defaults are no longer built into source: missing config produces a clear error pointing to main/.env.
     if not generator_api_url or not generator_api_key or not generator_model:
         raise ValueError(
             "Generator LLM config incomplete: set GLM_BASE_URL / GLM_API_KEY / "
@@ -4474,7 +4648,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         f"PPI edges available={config['_n_ppi_edges_total']}; "
         f"phenotype_source={config['_phenotype_source']}")
 
-    # plan-v2 第 2/3 步：证据图与线索落盘（00_evidence/，可离线回查）。
+    # plan-v2 steps 2/3: write the evidence graph and clues to disk (00_evidence/, offline traceable).
     write_json(mechanism_dir / "00_evidence" / "evidence_graph.json", {
         "schema_version": SCHEMA_VERSION,
         "stats": evidence_graph["stats"],
@@ -4501,8 +4675,8 @@ def run_mechanism_gene_centric(config: dict) -> dict:
             "n_evidence_pairs": len(batch["_ev_edges"]),
             "n_directional_clues": len(batch["_ev_clues"]),
         }
-        # plan.txt §2.3: 表达聚合写进本地 batch 记录（不入 LLM payload），
-        # 便于离线核对 load_expression 的聚合是否正确。
+        # plan.txt §2.3: write the expression aggregation into the local batch record (not into the
+        # LLM payload), for offline verification of load_expression's aggregation.
         if batch.get("_expr_available"):
             batch_record["expression"] = {
                 gid: batch["_expr"][gid] for gid in batch["gene_ids"] if gid in batch["_expr"]
@@ -4512,7 +4686,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
             ]
         write_json(batches_dir / f"batch_{batch['batch_id']}.json", batch_record)
 
-    # --dry-run——批记录写完后打印计划即退出（0 LLM）。
+    # --dry-run: after batch records are written, print the plan and exit (0 LLM).
     if config.get("dry_run"):
         log(f"Dry run: {len(batches)} batches planned (0 LLM calls); records in {batches_dir}")
         for b in batches:
@@ -4528,7 +4702,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     gene_aliases: Dict[str, str] = config.get("_gene_aliases") or {}
 
     def run_enforce(bid: str, edges: List[dict], batch: dict) -> Tuple[List[dict], List[dict]]:
-        """plan-v2 第 5 步：本地五规则硬校验（无 LLM，就地降级并记录）。"""
+        """plan-v2 step 5: local five-rule hard validation (no LLM; downgrade in place and record)."""
         return enforce_edges(
             edges, set(batch.get("_ev_ids") or ()),
             set(batch.get("_ev_clue_pairs_independent") or ()),
@@ -4584,8 +4758,8 @@ def run_mechanism_gene_centric(config: dict) -> dict:
                 payload = build_reviewer_payload(batch, background, generator, facts, pair_evidence_max)
                 output = call_json_llm(reviewer_system(bool(expr_index_run)), payload, reviewer_api_url, reviewer_api_key, reviewer_model, f"Reviewer {bid}", thinking_enabled=config.get("thinking_enabled", False), validator=lambda r: validate_reviewer_edges(r, batch, generator))
                 reviewer = output  # already validated inside the retry loop
-                # plan-v2 第 5 步：本地五规则硬校验——写盘前对审核边逐条检查，
-                # 违规强制降级 undirected 并标 issue。
+                # plan-v2 step 5: local five-rule hard validation -- check each reviewed edge before
+                # writing to disk; violations force a downgrade to undirected with an issue tag.
                 edges, violations = run_enforce(bid, reviewer["edges"], batch)
                 reviewer["edges"] = edges
                 enforcement_records.append({"batch_id": bid, "violations": violations})
@@ -4610,7 +4784,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
                 log(f"Reviewer {result.get('batch_id') or result.get('batch', {}).get('batch_id')}: {result['status']}")
                 reviewed.append(result)
         reviewed.extend(item for item in generated if item["status"] == "failed")
-        # Reviewer 失败的批：退回 Generator 边（过 enforce）并标 review_failed。
+        # Batches whose review failed: fall back to the Generator edges (passed through enforce) and mark review_failed.
         for item in list(reviewed):
             if item.get("status") == "success" or item.get("reviewer") is not None:
                 continue
@@ -4622,7 +4796,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
             enforcement_records.append({"batch_id": batch["batch_id"], "violations": violations})
             item["reviewer"] = {"edges": edges, "review_notes": "review_failed; generator edges kept"}
 
-    # plan-v2 第 5 步：边级硬校验报告。
+    # plan-v2 step 5: edge-level hard-validation report.
     all_violations = [v for r in enforcement_records for v in r.get("violations", [])]
     edge_enforcement_report = {
         "schema_version": SCHEMA_VERSION,
@@ -4636,10 +4810,12 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         f"({edge_enforcement_report['by_rule']})")
 
     # --------------------------------------------------------------------------- #
-    # plan-v2 第 6 步：跨批组装网络（去重/冲突裁决/S0-S3 分级）+ 模块划分。
+    # plan-v2 step 6: assemble the network across batches (dedup / conflict adjudication /
+    # S0-S3 grading) + module partitioning.
     # --------------------------------------------------------------------------- #
-    # 组装输入：审核成功的批 + 审核失败但已回退 Generator 边的批
-    # （回退路径只补 item["reviewer"]，不改 status，这里按有无 edges 收）。
+    # Assembly inputs: batches with successful review + batches whose review failed but that
+    # already fell back to Generator edges (the fallback path only fills item["reviewer"]
+    # without changing status; collect by presence of edges here).
     batch_edge_lists = [
         (item["batch"]["batch_id"], (item.get("reviewer") or {}).get("edges") or [])
         for item in reviewed if item.get("reviewer")
@@ -4675,15 +4851,16 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     })
 
     # --------------------------------------------------------------------------- #
-    # plan-v2 第 7 步：Narrator 按模块叙述最终网络（validator 硬校验三元组 ⊆ 边）。
+    # plan-v2 step 7: the Narrator narrates the final network per module (the validator hard-checks triples ⊆ edges).
     # --------------------------------------------------------------------------- #
     annotations_full: Dict[str, dict] = config.get("_annotations_full", {})
     narratable = [m for m in modules if m["edge_indices"]]
 
     def narrate(module: dict) -> dict:
-        """Narrator 反馈循环：超纲三元组作为 corrections_required 注入 payload
-        再修（最多 3 轮）。温度 0 下纯重试会产出同样的超纲文本，反馈是收敛的
-        唯一途径；3 轮仍失败则该模块无叙述（网络本身不受影响）。"""
+        """Narrator feedback loop: out-of-network triples are injected into the payload as
+        corrections_required and revised (up to 3 rounds). At temperature 0, pure retries produce
+        the same out-of-network text; feedback is the only way to converge. After 3 failed rounds,
+        the module gets no narration (the network itself is unaffected)."""
         mid = module["module_id"]
         edges = [final_edges[i] for i in module["edge_indices"]]
         allowed = set(module["genes"])
@@ -4737,7 +4914,8 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     draft_text = "\n\n".join((item.get("generator") or {}).get("draft_passage") or ""
                              for item in reviewed if item.get("status") == "success").strip()
 
-    # 超纲度量：最终文本三元组 vs 网络有向边（validator 已保证 0，此处复核）。
+    # Out-of-network metric: final text triples vs network directed edges (the validator already
+    # guarantees 0; re-verified here).
     text_triples = extract_directional_triples(final_text, set(universe), gene_aliases)
     beyond_network = check_text_against_edges(final_text, set(universe), gene_aliases, final_edges)
 
@@ -4748,7 +4926,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         "n_batches": len(batches),
     }
 
-    # plan-v2 第 7 步：模块确定性摘要（无条件写盘）+ 可选 Pass 2 全局综合。
+    # plan-v2 step 7: deterministic module summaries (written unconditionally) + optional Pass 2 global synthesis.
     module_summaries = [build_module_summary(m, final_edges, annotations_full) for m in modules]
     global_synthesis_report: Optional[dict] = None
     if module_summaries:
@@ -4776,9 +4954,9 @@ def run_mechanism_gene_centric(config: dict) -> dict:
                     "n_summaries": len(module_summaries), "narrative": narrative,
                 })
                 (global_dir / "global_narrative.md").write_text(
-                    "# 跨模块全局叙事（Pass 2）\n\n## 实验背景\n\n"
+                    "# Cross-Module Global Narrative (Pass 2)\n\n## Experimental background\n\n"
                     + (background.get("raw") or "").strip()[:2000]
-                    + "\n\n## 全局叙事\n\n" + narrative.strip() + "\n",
+                    + "\n\n## Global narrative\n\n" + narrative.strip() + "\n",
                     encoding="utf-8")
                 global_synthesis_report = {"enabled": True, "model": synth_model,
                                            "n_summaries": len(module_summaries)}
@@ -4789,7 +4967,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
                            {"phase": "global_synthesis", "error": f"{type(error).__name__}: {error}"})
                 log(f"Global synthesis failed (main outputs unaffected): {error}")
 
-    # Primary outputs: 第一产物是网络（directed_network.tsv 已写），文本是网络的叙述化。
+    # Primary outputs: the network is the primary product (directed_network.tsv already written); the text is its narration.
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     edges = derive_relation_edges(merged["claims"])
     final_report = {
@@ -4820,15 +4998,15 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     (final_dir / "mechanism_text.txt").write_text((merged.get("final_text") or "").strip() + "\n", encoding="utf-8")
     # Side-by-side: generator's draft passages vs the final network narration.
     passage_md = [
-        "# 机制文本（围绕网络生成）",
+        "# Mechanism text (generated around the network)",
         "",
-        "## 一、Generator 草稿段落（边假设的原始叙述，未审核）",
+        "## 1. Generator draft passage (original narration of the edge hypotheses, unreviewed)",
         "",
-        merged["generator_text"].strip() or "(无)",
+        merged["generator_text"].strip() or "(none)",
         "",
-        "## 二、Narrator 围绕最终网络的机制文本（最终结果）",
+        "## 2. Narrator mechanism text around the final network (final result)",
         "",
-        (merged["final_text"] or "(无模块可叙述)").strip(),
+        (merged["final_text"] or "(no module to narrate)").strip(),
         "",
     ]
     (final_dir / "mechanism_text.md").write_text("\n".join(passage_md), encoding="utf-8")
@@ -4841,9 +5019,9 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         "claims": merged["claims"],
     })
     # Per-gene pass/revise summary + all evidence columns, ordered by final_score.
-    # plan.txt §2.6: 本地（不调 LLM）边方向一致性审计——独立于 LLM 行为的
-    # 测量仪器；结果写 03_final/expression_audit.json，并把每基因 INCONSISTENT
-    # 计数并入证据 CSV。
+    # plan.txt §2.6: local (no-LLM) edge direction-consistency audit -- an independent measuring
+    # instrument of LLM behavior; results go to 03_final/expression_audit.json, and each gene's
+    # INCONSISTENT count is merged into the evidence CSV.
     expr_index = config.get("_expr_index") or {}
     expression_audit_report: Optional[dict] = None
     n_inconsistent_by_gene: Dict[str, int] = {}
@@ -4864,7 +5042,8 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         expr_index=expr_index, n_inconsistent=n_inconsistent_by_gene,
     )
     write_gene_evidence_csv(final_dir / "gene_pass_revise_evidence.csv", evidence_rows)
-    # claims 视角的无向对照边表（可导入 Cytoscape；有向真身在 directed_network.tsv）。
+    # Claims-perspective undirected comparison edge table (importable into Cytoscape; the
+    # directed truth lives in directed_network.tsv).
     with (final_dir / "relations.tsv").open("w", encoding="utf-8", newline="\n") as handle:
         handle.write("gene_a\tgene_b\tverdict\tclaim_summary\n")
         for e in edges:
@@ -4882,7 +5061,7 @@ def run_mechanism_gene_centric(config: dict) -> dict:
     }
     log(f"Quality diagnostic: text has {quality['n_text_triples']} directional triple(s), "
         f"{quality['n_beyond_network']} beyond the network (target 0)")
-    # Review issues summary (the '审核发现的问题').
+    # Review issues summary (the 'issues found in review').
     (rev_dir / "review_issues.md").write_text(render_review_issues_md(merged), encoding="utf-8")
 
     manifest = {
@@ -4913,13 +5092,13 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         "generator_model": generator_model,
         "reviewer_model": reviewer_model if not no_review else None,
     }
-    # plan-v2: 证据图 / 线索 / 网络 / 边级硬校验 / 质量诊断统计。
+    # plan-v2: evidence graph / clues / network / edge-level hard validation / quality diagnostics statistics.
     manifest["evidence_graph"] = evidence_graph["stats"]
-    # --top-families 模式的家族构成。
+    # Family composition for --top-families mode.
     if config.get("_top_families_stats"):
         manifest["top_families"] = config["_top_families_stats"]
     manifest["directional_clues"] = config.get("_clue_stats") or {}
-    # 文献扩展：检索/总结覆盖统计（--no-literature 时仅记录 enabled=false）。
+    # Literature extension: retrieval/summary coverage statistics (with --no-literature only enabled=false is recorded).
     manifest["literature"] = {
         "enabled": bool(config.get("literature_enabled")),
         "model": (config.get("literature_model") or generator_model)
@@ -4935,14 +5114,14 @@ def run_mechanism_gene_centric(config: dict) -> dict:
         "n_violations": edge_enforcement_report["n_violations"],
         "by_rule": edge_enforcement_report["by_rule"],
     }
-    # plan-v2 第 7 步：Pass 2 全局综合状态。
+    # plan-v2 step 7: Pass 2 global synthesis status.
     manifest["global_synthesis"] = global_synthesis_report or {
         "enabled": bool(config.get("global_synthesis")),
         "n_summaries": len(module_summaries),
     }
-    # plan-v2 第 6/7 步：质量诊断计数（网络规模/分级/冲突 + 文本超纲率）。
+    # plan-v2 steps 6/7: quality diagnostic counts (network size/grading/conflicts + text out-of-network rate).
     manifest["quality"] = quality
-    # plan.txt §2.3: run_manifest 里记录表达覆盖率（评估第一步效果的第一指标）。
+    # plan.txt §2.3: record expression coverage in run_manifest (the first metric for evaluating step 1's effect).
     if expr_index:
         manifest["expression"] = {
             "n_deg_tables": len(config.get("deg_tables") or []),
@@ -4992,14 +5171,14 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--input_genes", help="Single-column CSV of gene IDs defining the analysis scope; header row (e.g. gene/gene_id) auto-detected and skipped")
     parser.add_argument("--top-n", type=int, default=None, help="Take the top-N genes by RRA rank from GenePrioritizer_Agent/5_Gene_Rank/scheme_3/stage2_final_ranking.csv (fallback: final_score from gene_rank.json); default: 20")
     parser.add_argument("--top-families", type=int, default=None,
-                        help="取「前 N 个基因家族」的全部基因作为分析范围：家族 = Family 列优先、"
-                             "Domains 首条兜底；家族排名 = 家族内基因 final_score 总和（gene_rank）。"
-                             "cohort 分批，不受 --max-genes 截断")
+                        help="Take all genes of the 'top N gene families' as the analysis scope: family = Family column first, "
+                             "first Domains entry as fallback; family rank = sum of family members' final_score (gene_rank). "
+                             "cohort batching, not truncated by --max-genes")
     parser.add_argument("--batch-size", type=int, default=15, help="Genes per LLM batch (default: 15)")
     parser.add_argument("--batch-overlap", type=int, default=3, help="Sliding-window overlap for large components (default: 3)")
     parser.add_argument("--ppi-edge-min", type=float, default=0.5, help="PPI score threshold for the pair graph (default: 0.5)")
     parser.add_argument("--max-genes", type=int, default=300,
-                        help="Universe 基因数上限（按 final_score 截断；默认 300）")
+                        help="Max number of universe genes (truncated by final_score; default 300)")
     parser.add_argument("--relation-mode", choices=["both", "pairs_only", "effects_only"], default="both")
     parser.add_argument("--shared-theme-conf-min", type=float, default=0.75, help="Mapping confidence for a shared theme to count as a pair edge (default: 0.75)")
     parser.add_argument("--pair-evidence-max", type=int, default=DEFAULT_PAIR_EVIDENCE_MAX, help=f"Max gene-pair evidence entries per LLM payload (PPI pairs kept first; default: {DEFAULT_PAIR_EVIDENCE_MAX})")
@@ -5022,42 +5201,42 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--reviewer-workers", type=int, default=8)
     parser.add_argument("--no-review", action="store_true", help="Generate without independent review")
     parser.add_argument("--thinking", action="store_true", help="Enable model thinking/reasoning (default: disabled for deterministic JSON)")
-    # Expression-direction extension (plan.txt §2.1). 列名做成参数：DESeq2 出
-    # log2FoldChange/padj，edgeR 出 logFC/FDR，limma 又不一样；本数据集的
-    # merged_DE_results_final_DEG.csv 只有 gene + combined_logFC（无 padj 列，
-    # padj 列缺失时自动跳过显著性过滤）。
+    # Expression-direction extension (plan.txt §2.1). Column names are parameters: DESeq2 emits
+    # log2FoldChange/padj, edgeR emits logFC/FDR, limma differs again; this dataset's
+    # merged_DE_results_final_DEG.csv only has gene + combined_logFC (no padj column;
+    # significance filtering is skipped automatically when the padj column is missing).
     parser.add_argument("--deg-table", action="append", default=None,
-                        help="DEG 表路径，可重复传入（每次重复一份）。不传则不启用表达方向扩展")
+                        help="DEG table path, repeatable (one per repeat). Without it the expression-direction extension is disabled")
     parser.add_argument("--deg-label", action="append", default=None,
-                        help="每份 DEG 表的标签，顺序与 --deg-table 对应，默认 rep1/rep2/...")
+                        help="Label for each DEG table, in --deg-table order, default rep1/rep2/...")
     parser.add_argument("--gene-id-col", default="gene_id")
     parser.add_argument("--logfc-col", default="log2FoldChange")
     parser.add_argument("--padj-col", default="padj")
     parser.add_argument("--padj-max", type=float, default=0.05)
     parser.add_argument("--logfc-min", type=float, default=1.0,
-                        help="低于此值的基因 expr_status 降级为 weak，不参与方向判断")
+                        help="Below this value a gene's expr_status degrades to weak and it does not participate in direction judgment")
     parser.add_argument("--basemean-col", default="baseMean",
-                        help="表达量列名（DESeq2 baseMean；按 DEG 表全集四分位分桶 "
-                             "high/mid/low，low 不参与方向判断）。列不存在时该维度自动关闭")
+                        help="Expression level column name (DESeq2 baseMean; bucketed high/mid/low by quartiles "
+                             "over the full DEG table set; low does not participate in direction judgment). Auto-disabled when the column is missing")
     parser.add_argument("--dry-run", action="store_true",
-                        help="准备完分批后打印批计划并退出（0 LLM，验证分批逻辑）")
-    # plan-v2 第 7 步：Pass 2 全局综合。
+                        help="Print the batch plan and exit after batches are prepared (0 LLM; validates batching)")
+    # plan-v2 step 7: Pass 2 global synthesis.
     parser.add_argument("--global-synthesis", action="store_true",
-                        help="Pass 2：把各模块的确定性摘要喂给一次 Generator 生成跨模块"
-                             "全局叙事（需 >=2 个模块；输出 04_global/）")
+                        help="Pass 2: feed each module's deterministic summary to one Generator call for a cross-module "
+                             "global narrative (requires >= 2 modules; outputs 04_global/)")
     parser.add_argument("--synthesis-model", default=None,
-                        help="Pass 2 全局综合用的模型（默认同 --model）")
-    # 文献扩展：逐基因 Europe PMC / PubMed / OpenAlex / Crossref 四源检索 + LLM 总结 -> EV-LIT-<gene> 证据
-    # （Generator/Narrator 可见；方向边仍需内部独立线索）。
+                        help="Model for Pass 2 global synthesis (default same as --model)")
+    # Literature extension: per-gene Europe PMC / PubMed / OpenAlex / Crossref four-source retrieval + LLM summaries -> EV-LIT-<gene> evidence
+    # (visible to Generator/Narrator; directional edges still require internal independent clues).
     parser.add_argument("--no-literature", action="store_false", dest="literature_enabled",
-                        help="关闭文献检索/总结扩展（默认开启；关闭后行为与扩展前一致）")
+                        help="Disable the literature retrieval/summary extension (enabled by default; disabling matches pre-extension behavior)")
     parser.set_defaults(literature_enabled=True)
     parser.add_argument("--lit-workers", type=int, default=4,
-                        help="文献检索 + 总结的并发线程数（默认 4）")
+                        help="Concurrent threads for literature retrieval + summarization (default 4)")
     parser.add_argument("--literature-model", default=None,
-                        help="文献总结用的模型（默认同 --model）")
+                        help="Model for literature summarization (default same as --model)")
     parser.add_argument("--ncbi-api-key", default=None,
-                        help="可选 NCBI api_key（E-utilities 限速 3/s -> 10/s）")
+                        help="Optional NCBI api_key (E-utilities rate limit 3/s -> 10/s)")
     return parser.parse_args()
 
 

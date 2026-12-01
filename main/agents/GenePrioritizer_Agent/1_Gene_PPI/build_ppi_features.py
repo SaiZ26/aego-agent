@@ -169,10 +169,11 @@ def read_theme_edges(edge_path: Path) -> list[dict[str, Any]]:
 
 def build_features(output_dir: Path, mapping_file: str | None = None,
                    theme_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
-    """核心计算：读已完成 Theme 的边表 → 每基因 ppi_support 特征。
+    """Core computation: read the edge tables of completed Themes -> per-gene ppi_support features.
 
-    从原 main() 抽出为可直接调用的函数（参数对象显式传入，不经过 argparse），
-    供 geneagent 工具层编排；main() 保留为 CLI 薄壳。返回完整 result 字典。
+    Extracted from the original main() into a directly callable function (parameters passed
+    explicitly, not through argparse), for orchestration by the geneagent tool layer; main()
+    remains a thin CLI shell. Returns the full result dict.
     """
     output_dir = Path(output_dir).resolve()
     evidence_dir = output_dir / "evidence_agent"

@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-provenance.py —— 方案 A：LLM 决策的可审计标注层
+provenance.py — Plan A: auditable annotation layer for LLM decisions
 
-职责：
-  1. 判定每个 node/edge 的信息来源类别（llm / hybrid / statistical / derived）
-  2. 对每条 gene_theme 边做富集统计交叉验证，给出支撑等级
-  3. 计算每个基因 final_score 中来自 LLM 判定的比例（llm_dependency）
+Responsibilities:
+  1. classify the information source of every node/edge (llm / hybrid / statistical / derived)
+  2. cross-validate each gene_theme edge against enrichment statistics, yielding a support level
+  3. compute the fraction of each gene's final_score traceable to LLM judgments (llm_dependency)
 
-本模块不 import graph_builder / data_loading，可独立单测。
+This module does not import graph_builder / data_loading; unit-testable standalone.
 """
 from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Sequence
 
-# ---------------- 1. provenance 类别 ----------------
+# ---------------- 1. provenance categories ----------------
 
 PROV_LLM = "llm"
 PROV_HYBRID = "hybrid"
@@ -30,64 +30,67 @@ PROV_LABEL = {
     PROV_DERIVED: "Derived / config",
 }
 
-# 节点 category index -> provenance（对应 graph_builder 的 7 类）
-# 展示层已把 Phenotype relevance(stat) 与 Theme evidence(hybrid) 合并为单个
-# Score 节点：其 theme_evidence 分量由 LLM confidence 驱动，故合并节点取 hybrid。
-# GO 与 KEGG 两个聚合节点也已合并为单个 gokegg 节点（term 集合来自 LLM 聚类，
-# 统计量来自富集 -> hybrid）。
+# node category index -> provenance (matches graph_builder's 7 categories)
+# The display layer merged Phenotype relevance(stat) and Theme evidence(hybrid) into a
+# single Score node: its theme_evidence component is driven by LLM confidence, so the
+# merged node takes hybrid. The GO and KEGG aggregate nodes are also merged into a single
+# gokegg node (term sets come from LLM clustering, statistics from enrichment -> hybrid).
 NODE_PROV_BY_CATEGORY = {
-    0: PROV_DERIVED,   # Gene：ranking 的载体，本身不含判断
+    0: PROV_DERIVED,   # Gene: carrier of the ranking, contains no judgment itself
     1: PROV_HYBRID,    # Score = gene_relevance(stat) + theme_evidence(confidence×weight, LLM)
-    2: PROV_STAT,      # PPI degree（STRING 实验/预测证据 + RRA 度数，无 LLM 输入）
-    3: PROV_LLM,       # Theme：聚类、中英命名、rationale 全部 LLM 产出
-    4: PROV_HYBRID,    # GO/KEGG 合并聚合：term 集合/anchor 来自 LLM，统计量来自富集
-    5: PROV_LLM,       # Literature 卡片节点：Reported evidence/文献引用由 LLM 整理自检索文献
-    6: PROV_HYBRID,    # Mechanism 卡片节点：LLM 机制推断 + 统计/数据注释行（基因卡下半段）
+    2: PROV_STAT,      # PPI degree (STRING experimental/predicted evidence + RRA degree, no LLM input)
+    3: PROV_LLM,       # Theme: clustering, EN/ZH naming, rationale all LLM output
+    4: PROV_HYBRID,    # merged GO/KEGG aggregate: term set/anchors from LLM, statistics from enrichment
+    5: PROV_LLM,       # Literature card node: Reported evidence/citations arranged by the LLM from retrieved literature
+    6: PROV_HYBRID,    # Mechanism card node: LLM mechanism inference + statistical/data annotation rows (lower gene-card half)
 }
 
 EDGE_PROV_BY_TYPE = {
-    "score_component": PROV_DERIVED,   # value = fusion_weights，配置常数
-    "gene_theme": PROV_LLM,            # value = confidence，LLM 直接给出
+    "score_component": PROV_DERIVED,   # value = fusion_weights, config constant
+    "gene_theme": PROV_LLM,            # value = confidence, given directly by the LLM
     "theme_terms": PROV_HYBRID,
-    # 卡片连线（新连线设计）：机制→基因 / 机制→文献 / 文献→基因，
-    # 承载的是 LLM 基因解释卡片内容
+    # card links (new edge design): mechanism→gene / mechanism→literature / literature→gene,
+    # carrying the LLM gene-explanation card content
     "card_link": PROV_LLM,
-    # top-N 基因间的机制互作边（Mechanism_Agent directed_network）：证据边 =
-    # LLM 整理的文献/数据库证据 + 表达一致性 -> hybrid；rank_boost 引导边为
-    # 程序化补边（零证据），构建期逐边覆写为 derived
+    # mechanism interaction edges between top-N genes (Mechanism_Agent directed_network): evidence edges =
+    # literature/database evidence arranged by the LLM + expression consistency -> hybrid; rank_boost guidance
+    # edges are programmatically added edges (zero evidence), overwritten to derived per-edge at build time
     "mechanism": PROV_HYBRID,
 }
 
-# ---------------- 2. LLM 污染系数 ----------------
-# final_score = Σ wᵢ·sᵢ；taintᵢ ∈ [0,1] 表示该分量多大程度依赖 LLM 判定。
-#   theme_evidence：confidence 由 LLM 给出（Stage1_core_term/语义映射） -> 1.0
-#   ppi_support   ：STRING 数据，与 LLM 无关                              -> 0.0
-#   gene_relevance：view_similarities（function/go 视图）与 Thememiner 主题
-#       描述文本比对——比对对象含 LLM 撰写成分，取保守中间值 0.5。
-#       taint 值会写进 build_meta.json 并在前端面板显式展示，可自行折算。
+# ---------------- 2. LLM taint coefficients ----------------
+# final_score = Σ wᵢ·sᵢ; taintᵢ ∈ [0,1] expresses how much the component depends on LLM judgment.
+#   theme_evidence: confidence is given by the LLM (Stage1_core_term/semantic mapping) -> 1.0
+#   ppi_support   : STRING data, unrelated to the LLM                              -> 0.0
+#   gene_relevance: view_similarities (function/go views) compared against Thememiner theme
+#       description text — the comparison target contains LLM-written parts, take the
+#       conservative midpoint 0.5.
+#       Taint values are written into build_meta.json and shown explicitly in the front-end
+#       panel, so they can be reweighed at will.
 COMPONENT_TAINT = {
     "gene_relevance": 0.5,
     "theme_evidence": 1.0,
     "ppi_support": 0.0,
 }
 
-# ---------------- 3. 阈值 ----------------
+# ---------------- 3. thresholds ----------------
 
-SIG_ALPHA = 0.05            # 条目显著性阈值（作用于 p_adjusted，缺失回退 p_value）
-FLAG_CONFIDENCE = 0.70      # 高置信阈值：≥ 此值且零命中 -> flagged
+SIG_ALPHA = 0.05            # term significance threshold (on p_adjusted, falls back to p_value when missing)
+FLAG_CONFIDENCE = 0.70      # high-confidence threshold: ≥ this value with zero hits -> flagged
 UNSUPPORTED_WARN_RATIO = 0.30
 RESCUED_WARN_RATIO = 0.50
 DEPENDENCY_WARN = 0.60
 
-# ---------------- 4. 基因名归一化 ----------------
+# ---------------- 4. gene-name normalization ----------------
 
 _ISOFORM_RE = re.compile(r"\.\d+$")
 
 
 def normalize_gene(name: Any, alias_map: Dict[str, str] | None = None) -> str:
-    """大小写不敏感 + 去 isoform 后缀 + 可选别名映射。
+    """Case-insensitive + strip isoform suffix + optional alias mapping.
 
-    与前端三级查找策略保持同一套规则，避免前后端命中不一致。
+    Keeps the same rule set as the front-end's three-level lookup strategy, so
+    front-end and back-end hits stay consistent.
     """
     if name is None:
         return ""
@@ -97,7 +100,7 @@ def normalize_gene(name: Any, alias_map: Dict[str, str] | None = None) -> str:
     return g
 
 
-# ---------------- 5. term 索引 ----------------
+# ---------------- 5. term index ----------------
 
 def _to_float(v):
     try:
@@ -115,9 +118,9 @@ def build_term_index(
 ) -> Dict[str, dict]:
     """term_id -> {kind, genes(set, normalized), p_adjusted, p_value, sig, rescued, term_size}
 
-    go_stats / kegg_stats 需为「全集并集」版本（data_loading.go_stats_all /
-    kegg_stats_all），否则优先级覆盖会让部分 term 的 genes 列表缺失，
-    造成假的 unsupported。
+    go_stats / kegg_stats must be the "full-set union" version (data_loading.go_stats_all /
+    kegg_stats_all); otherwise priority-based overwrite leaves some terms missing genes,
+    producing false unsupported.
     """
     index: Dict[str, dict] = {}
     for kind, stats in (("GO", go_stats), ("KEGG", kegg_stats)):
@@ -138,7 +141,7 @@ def build_term_index(
     return index
 
 
-# ---------------- 6. gene_theme 边的统计交叉验证 ----------------
+# ---------------- 6. statistical cross-validation of gene_theme edges ----------------
 
 def evaluate_support(
     gene: str,
@@ -148,17 +151,18 @@ def evaluate_support(
     confidence: float | None,
     alias_map: Dict[str, str] | None = None,
 ) -> dict:
-    """判定 LLM 给出的 (gene, theme) 关联是否有富集统计支撑。
+    """Decide whether the LLM's (gene, theme) association has enrichment-statistics support.
 
     level:
-      corroborated —— 至少命中 1 个显著条目（genes 列表含该基因且 padj<α）
-      weak         —— 仅命中非显著 / rescued 条目
-      unsupported  —— 该主题全部条目的 genes 列表中都找不到该基因
-      unknown      —— 主题名下没有任何条目落在 term_index 里（索引缺失，非阴性证据）
+      corroborated — at least 1 significant term hit (gene in the term's genes list and padj<α)
+      weak         — only non-significant / rescued hits
+      unsupported  — the gene is missing from the genes list of every term under the theme
+      unknown      — no term under the theme name is in term_index (index gap, not negative evidence)
 
-    注意：unsupported ≠ 错误。零命中只表示「该主张缺少本管线内的独立证据」，
-    可能来自 LLM 的真实先验知识（富集分析覆盖不到），也可能是幻觉——
-    交给人工判断，本模块不做裁决。
+    Note: unsupported ≠ wrong. Zero hits only means "the claim lacks independent evidence
+    within this pipeline" — it may come from the LLM's genuine prior knowledge (beyond
+    enrichment coverage) or be a hallucination — left to human judgment; this module does
+    not adjudicate.
     """
     g = normalize_gene(gene, alias_map)
     sig_hits: List[str] = []
@@ -193,10 +197,10 @@ def evaluate_support(
     }
 
 
-# ---------------- 7. 基因的 LLM 依赖度 ----------------
+# ---------------- 7. gene LLM dependency ----------------
 
 def llm_dependency(scores: Dict[str, float], weights: Dict[str, float]) -> dict:
-    """final_score 中来自 LLM 判定的比例。
+    """Fraction of final_score traceable to LLM judgments.
 
     dep = Σ wᵢ·sᵢ·taintᵢ / Σ wᵢ·sᵢ
     """
@@ -216,10 +220,10 @@ def llm_dependency(scores: Dict[str, float], weights: Dict[str, float]) -> dict:
     }
 
 
-# ---------------- 8. 主题级审计 ----------------
+# ---------------- 8. theme-level audit ----------------
 
 def audit_theme(theme: dict, term_ids: Sequence[str], term_index: Dict[str, dict]) -> dict:
-    """主题的统计根基是否稳固。"""
+    """Whether the theme's statistical grounding is solid."""
     n = len(term_ids or [])
     known = [term_index[t] for t in (term_ids or []) if t in term_index]
     n_rescued = sum(1 for r in known if r["rescued"])
@@ -240,7 +244,7 @@ def audit_theme(theme: dict, term_ids: Sequence[str], term_index: Dict[str, dict
 
 
 def theme_flags(audit: dict) -> List[str]:
-    """把主题审计结果翻成可读告警标签。"""
+    """Translate theme audit results into readable warning labels."""
     flags = []
     if audit["rescued_ratio"] > RESCUED_WARN_RATIO:
         flags.append("rescue-heavy")

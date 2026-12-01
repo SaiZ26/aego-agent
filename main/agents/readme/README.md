@@ -1,48 +1,51 @@
-# AEGO-Agent 子 Agent 分析步骤说明
+# AEGO-Agent Sub-Agent Analysis Workflow Guide
 
-本目录是对 `main/agents/` 下五个子 agent 分析流程的具体说明文档，按流水线顺序组织。
+This directory contains detailed documentation for the five sub-agents under `main/agents/`, organized in pipeline order.
 
-## 总体架构
+## Overall Architecture
 
-全流程由根目录的 [run_pipeline.py](../run_pipeline.py) 统一调度（`--input_genes` 必填，
-`--input_genes/--background` 文件不存在直接退出），按以下顺序串联
-前置输入解析 + 四个阶段，任一阶段失败立即中止。阶段间衔接方式分两类：BioTheme 与 GenePrioritizer 的 runner 内置
-adopt/publish 目录机制（见各子文档）；Mechanism 与 Traceviz 无该机制，由 agent 内部按
-"新布局优先、旧名回退"直接读取上游产物：
+The entire workflow is orchestrated by [run_pipeline.py](../run_pipeline.py) at the repository root
+(`--input_genes` is required; the pipeline exits immediately if `--input_genes/--background` files do not exist).
+It chains the upstream input parsing plus four stages in the following order; any stage failure aborts the run
+immediately. Stage hand-off comes in two flavors: the runners of BioTheme and GenePrioritizer have a built-in
+adopt/publish directory mechanism (see each sub-document); Mechanism and Traceviz have no such mechanism and read
+upstream outputs directly inside the agent using "new layout first, legacy-name fallback":
 
 ```
 InputParse_Agent → BioTheme_Agent → GenePrioritizer_Agent → Mechanism_Agent → Traceviz_Agent
-(识别+拆分+缓存)   (富集+主题+注释+证据映射)  (PPI/打分/排名)    (机制网络 + 解释文本)  (溯源可视化 HTML)
+(detect+split+cache)   (enrichment+themes+annotation+evidence mapping)  (PPI/scoring/ranking)    (mechanism network + explanation text)  (provenance visualization HTML)
 ```
 
-| 阶段 | 入口 runner | 职责 | 核心产物 |
+| Stage | Runner entry point | Responsibility | Key outputs |
 |---|---|---|---|
-| InputParse | `run_InputParse_Agent.py` | 前置：识别输入类型（gene_only/de/expression），代码+LLM 融合判定，拆分出纯基因表与 DE/表达量表并缓存 | `<输入目录>/<stem>.parsed/{genes.csv, de_table.csv\|expression_table.csv, input_profile.json}` |
-| BioTheme | `run_BioTheme_Agent.py` | GO/KEGG 富集分析 + 主题聚类构建（LLM 命名）+ 基因功能注释 + 三阶段基因-主题证据映射 | `BioTheme_Agent/2_Themebuild/Thememiner.json` + `4_Evidence_map/` |
-| GenePrioritizer | `run_GenePrioritizer_Agent.py` | PPI 预测 → 证据打分 → RRA 排名 | `GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv` |
-| Mechanism | `run_Mechanism_Agent.py` | 机制调控网络构建（有向 + 逐边挂证据）+ 机制解释文本（LLM Generator/Reviewer/Narrator；默认文献扩展：四源检索 + LLM 筛选/摘要 → EV-LIT 证据，`--no_literature` 关闭） | `Mechanism_Agent/03_final/directed_network.tsv` + `mechanism_text.md` |
-| Traceviz | `run_Traceviz_Agent.py` | 基因溯源可解释网络 HTML（ECharts + LLM 解释 + 方案 A 可审计标注） | `Traceviz_Agent/trace_network.html` |
+| InputParse | `run_InputParse_Agent.py` | Upstream: detect input type (gene_only/de/expression) with fused code+LLM judgment, split out the pure gene table and the DE/expression table, and cache them | `<input dir>/<stem>.parsed/{genes.csv, de_table.csv\|expression_table.csv, input_profile.json}` |
+| BioTheme | `run_BioTheme_Agent.py` | GO/KEGG enrichment analysis + theme cluster construction (LLM naming) + gene functional annotation + three-stage gene-theme evidence mapping | `BioTheme_Agent/2_Themebuild/Thememiner.json` + `4_Evidence_map/` |
+| GenePrioritizer | `run_GenePrioritizer_Agent.py` | PPI prediction → evidence scoring → RRA ranking | `GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv` |
+| Mechanism | `run_Mechanism_Agent.py` | Mechanism regulatory network construction (directed + per-edge evidence) + mechanism explanation text (LLM Generator/Reviewer/Narrator; default literature extension: four-source retrieval + LLM filtering/summarization → EV-LIT evidence, disable with `--no_literature`) | `Mechanism_Agent/03_final/directed_network.tsv` + `mechanism_text.md` |
+| Traceviz | `run_Traceviz_Agent.py` | Gene provenance explainable network HTML (ECharts + LLM explanations + Plan A auditable annotation) | `Traceviz_Agent/trace_network.html` |
 
-各 runner 是薄 CLI 入口，编排驱动与分析函数都位于 `main/agents/<Agent>/<步骤>/` 目录下，
-例如 `BioTheme_Agent/1_Enrich/enrich_driver.py + enrich.py`。
+Each runner is a thin CLI entry point; the orchestration drivers and analysis functions live under
+`main/agents/<Agent>/<step>/`, e.g. `BioTheme_Agent/1_Enrich/enrich_driver.py + enrich.py`.
 
-**目录布局**：BioTheme 与 GenePrioritizer 的 agent 代码内部按**旧目录名**（`enrich_agent/`、
-`thememiner_agent/`、`geneprofiler_agent/`、`evidence_agent/`、`geneprioritizer_agent/`、
-`gene_rank_agent/`）读写并互相衔接；这两个 runner 运行**前**用 `_adopt_legacy_layout` 把新布局
-结果收编回旧名（供缓存续跑），运行**后**用 `_publish_agent_layout` 统一发布到镜像 `main/agents/`
-的 **`<Agent>/<步骤>/` 新布局**。Mechanism/Traceviz 不搬目录，读侧自适应（新布局优先）。
+**Directory layout**: internally, the agent code of BioTheme and GenePrioritizer reads and writes using the
+**legacy directory names** (`enrich_agent/`, `thememiner_agent/`, `geneprofiler_agent/`, `evidence_agent/`,
+`geneprioritizer_agent/`, `gene_rank_agent/`) and chains through them; these two runners use `_adopt_legacy_layout`
+**before** running to adopt new-layout results back into the legacy names (for cache resumption), and use
+`_publish_agent_layout` **after** running to publish everything uniformly to the **`<Agent>/<step>/` new layout**
+mirroring `main/agents/`. Mechanism/Traceviz do not move directories; the read side adapts automatically
+(new layout first).
 
-## 文档索引
+## Documentation Index
 
-- [InputParse_Agent.md](InputParse_Agent.md) — 输入 CSV 类型识别（快路径 + 代码/LLM 融合）、拆分提取与缓存、下游数据流
-- [BioTheme_Agent.md](BioTheme_Agent.md) — 富集分析（1_Enrich，含 v5 两级 rescue）、主题构建（2_Themebuild，
-  kappa 聚类 → 核心 term → LLM 命名）、基因注释（3_Gene_annotate）与证据映射（4_Evidence_map）
-- [GenePrioritizer_Agent.md](GenePrioritizer_Agent.md) — PPI 预测、两因子确定性打分与 RRA 多信号排名
-- [Mechanism_Agent.md](Mechanism_Agent.md) — 机制调控网络（网络优先、零外部 TF 库、S0–S3 内部证据分级）
-  与机制文本（Generator/Reviewer/Narrator 三层防线）
-- [Traceviz_Agent.md](Traceviz_Agent.md) — 溯源网络可视化（ECharts 自包含 HTML + 方案 A LLM 决策可审计层）
+- [InputParse_Agent.md](InputParse_Agent.md) — Input CSV type detection (fast path + fused code/LLM judgment), split extraction and caching, downstream data flow
+- [BioTheme_Agent.md](BioTheme_Agent.md) — Enrichment analysis (1_Enrich, with the v5 two-level rescue), theme construction (2_Themebuild,
+  kappa clustering → core terms → LLM naming), gene annotation (3_Gene_annotate), and evidence mapping (4_Evidence_map)
+- [GenePrioritizer_Agent.md](GenePrioritizer_Agent.md) — PPI prediction, deterministic two-factor scoring, and RRA multi-signal ranking
+- [Mechanism_Agent.md](Mechanism_Agent.md) — Mechanism regulatory network (network-first, zero external TF databases, S0–S3 internal evidence tiers)
+  and mechanism text (Generator/Reviewer/Narrator three-layer defense)
+- [Traceviz_Agent.md](Traceviz_Agent.md) — Provenance network visualization (self-contained ECharts HTML + Plan A auditable LLM decision layer)
 
-## 运行方式
+## How to Run
 
 ```bash
 python run_pipeline.py \
@@ -53,58 +56,56 @@ python run_pipeline.py \
     --output_name out/DEG__cb-12-28-60
 ```
 
-常用控制项（未列参数的默认值：`--background input-clean-new/background.yaml`、
-`--output_name out/<输入文件名去扩展名>`、`--species/--species_id/--genome_token
-bnapus/3708/ZS11.v0`、`--ppi_species/--ppi_version` 缺省继承 `--species/--genome_token`）：
+Common controls (defaults for parameters not listed: `--background input-clean-new/background.yaml`,
+`--output_name out/<input file name without extension>`, `--species/--species_id/--genome_token
+bnapus/3708/ZS11.v0`, `--ppi_species/--ppi_version` inherit from `--species/--genome_token` when omitted):
 
-- `--no_input_llm` / `--force_inputparse`：InputParse 关闭 LLM 判断 / 忽略缓存强制重算；另有 `--input_type/--gene_col/--logfc_col/--padj_col/--expr_cols` 手动覆盖列角色
-- `--from_stage mechanism` / `--only traceviz`：断点续跑或单阶段调试（`--only` 优先于
-  `--from_stage`；各 agent 内部有缓存签名，已完成的计算会命中跳过）
-- `--skip_ppi`：跳过外部 PPI API 阶段（主题多时耗时以小时计），GenePrioritizer 的 network 腿
-  与 Mechanism 的 PPI 建边会因 PPI 产物缺失自动降级（该参数只转发给 GenePrioritizer）
-- `--de_table`：未指定 → 自动使用 InputParse 派生的 DE 表（含差异表达结果）或表达量表（无 logFC，GenePrioritizer 按 expression 值排名；**Mechanism 不消费表达量表**）；显式给出 → 同时转发 GenePrioritizer 与 Mechanism；传空串 `""` → Mechanism 侧显式禁用 DEG，GenePrioritizer 侧
-  **不转发**、其表达腿靠基因能否匹配项目默认 DE 表自动降级
-- `--top_n`：Mechanism 取排名前 N 基因（默认 agent 内置 20），同时作 Traceviz 的 `--top`
-- `--no_literature`：转发 Mechanism 关闭文献扩展（默认开启：Europe PMC / PubMed / OpenAlex /
-  Crossref 四源逐基因检索 + LLM 筛选/总结 → EV-LIT 证据，需外网；缓存 `00_literature/` 跨运行复用）
-- `--no_llm`：Traceviz 跳过 LLM 解释阶段（其余阶段的 LLM 仍按各自默认）
+- `--no_input_llm` / `--force_inputparse`: disable LLM judgment in InputParse / ignore cache and force recomputation; `--input_type/--gene_col/--logfc_col/--padj_col/--expr_cols` also allow manual overrides of column roles
+- `--from_stage mechanism` / `--only traceviz`: resume from a checkpoint or debug a single stage (`--only` takes precedence over
+  `--from_stage`; each agent has an internal cache signature, so completed computations are hit and skipped)
+- `--skip_ppi`: skip the external PPI API stage (can take hours with many themes); GenePrioritizer's network leg
+  and Mechanism's PPI edge building automatically degrade when PPI outputs are missing (this flag is forwarded only to GenePrioritizer)
+- `--de_table`: if unspecified → automatically use the InputParse-derived DE table (with differential expression results) or the expression table (no logFC; GenePrioritizer ranks by expression values; **Mechanism does not consume the expression table**); if given explicitly → forwarded to both GenePrioritizer and Mechanism; if passed as an empty string `""` → Mechanism explicitly disables DEG, while on the GenePrioritizer side it is **not forwarded**, and its expression leg degrades automatically based on whether genes match the project's default DE table
+- `--top_n`: Mechanism takes the top N ranked genes (agent built-in default 20); also serves as Traceviz's `--top`
+- `--no_literature`: forwarded to Mechanism to disable the literature extension (on by default: Europe PMC / PubMed / OpenAlex /
+  Crossref four-source per-gene retrieval + LLM filtering/summarization → EV-LIT evidence; requires internet; the `00_literature/` cache is reused across runs)
+- `--no_llm`: Traceviz skips the LLM explanation stage (LLMs in the other stages still follow their own defaults)
 
-> 注意：pipeline 不转发 BioTheme 的 `--experiment_context`（context 主题置信度模式）等
-> 4_Evidence_map 参数——需要时请单独运行 `run_BioTheme_Agent.py`。
+> Note: the pipeline does not forward BioTheme's `--experiment_context` (context theme confidence mode) and other
+> 4_Evidence_map parameters — run `run_BioTheme_Agent.py` separately if needed.
 
-关键参数说明：
+Key parameter notes:
 
-- `--species / --species_id / --genome_token` 必须与输入基因匹配（物种参考基因组解析用，
-  见 `main/species/species_reference_genomes.csv`；NCBI 聚合记录 token=`NCBI`）
-- `--ppi_species / --ppi_version` 是外部 PPI API 的物种名/版本，支持列表可查
-  `GET https://yanglab.hzau.edu.cn/test_ppi/species`（鉴权 key 优先取环境变量 `PPI_API_KEY`，
-  其次 `main/agents/GenePrioritizer_Agent/1_Gene_PPI/.api_keys` 的首个非空非注释行）
+- `--species / --species_id / --genome_token` must match the input genes (used for species reference genome resolution,
+  see `main/species/species_reference_genomes.csv`; NCBI aggregate records use token=`NCBI`)
+- `--ppi_species / --ppi_version` are the species name/version for the external PPI API; the supported list can be queried at
+  `GET https://yanglab.hzau.edu.cn/test_ppi/species` (the auth key is taken first from the `PPI_API_KEY` environment variable,
+  then from the first non-empty non-comment line of `main/agents/GenePrioritizer_Agent/1_Gene_PPI/.api_keys`)
 
-## 运行时产物
+## Runtime Outputs
 
-全部阶段成功完成后会在 `<output_name>/` 下生成（任一阶段失败则只有 `pipeline.log` 即中止）：
+After all stages complete successfully, the following are generated under `<output_name>/` (on any stage failure, only `pipeline.log` exists and the run aborts):
 
-- `pipeline.log` — 各阶段子进程的实时日志（tee 同时打印终端）
-- `timing_summary.{json,md}` — stage（runner 进程）与 step（agent 分析步骤）两级耗时统计，
-  步骤耗时来自各 runner 打印的 `[timing] <Agent>/<步骤> <秒>` 标记行（实际以 TAB 分隔）
-- 各 agent 的镜像输出子目录（如 `BioTheme_Agent/1_Enrich/`，布局与 `main/agents/` 一致）
+- `pipeline.log` — live logs of each stage's subprocess (tee'd to the terminal as well)
+- `timing_summary.{json,md}` — two-level timing statistics for stages (runner processes) and steps (agent analysis steps);
+  step timings come from the `[timing] <Agent>/<step> <seconds>` marker lines printed by each runner (actually TAB-separated)
+- Mirror output subdirectories of each agent (e.g. `BioTheme_Agent/1_Enrich/`, layout identical to `main/agents/`)
 
 ```
 <output_name>/
 ├── pipeline.log / timing_summary.{json,md}
-├── InputParse_Agent/input_profile.json        (manifest 副本; 产物本体在输入目录 <stem>.parsed/)
+├── InputParse_Agent/input_profile.json        (copy of the manifest; the actual outputs live in the input directory <stem>.parsed/)
 ├── BioTheme_Agent/{1_Enrich, 2_Themebuild, 3_Gene_annotate, 4_Evidence_map}/
 ├── GenePrioritizer_Agent/{1_Gene_PPI, 2_Gene_evidence, 3_Gene_Rank}/
-├── Mechanism_Agent/{00_literature(默认), 00_evidence, 01_generator, 02_review, 03_final, 04_global, batches, errors}/
+├── Mechanism_Agent/{00_literature(default), 00_evidence, 01_generator, 02_review, 03_final, 04_global, batches, errors}/
 │   + run_manifest.json + overview.md + README.md
 └── Traceviz_Agent/{trace_network.html, llm_cache.json, build_meta.json}
 ```
 
-## LLM 凭证
+## LLM Credentials
 
-各 agent 的 LLM 配置统一从 `main/.env` 读取（`GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME`），
-真实环境变量与 CLI 参数优先。涉及 LLM 的阶段：BioTheme 的 `2_Themebuild`（主题命名）与
-`4_Evidence_map`（`context` 主题置信度模式的相关性评分，提供 `--experiment_context` 时启用）、
-Mechanism（Generator/Reviewer/Narrator/全局综合，文献扩展开启时另有文献筛选/总结）、Traceviz（节点解释）、
-GenePrioritizer（仅 `--reason` 时的推荐理由，默认关闭）。
-
+Each agent's LLM configuration is read uniformly from `main/.env` (`GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME`);
+real environment variables and CLI arguments take precedence. Stages involving an LLM: BioTheme's `2_Themebuild` (theme naming) and
+`4_Evidence_map` (relevance scoring in the `context` theme confidence mode, enabled when `--experiment_context` is provided),
+Mechanism (Generator/Reviewer/Narrator/global synthesis, plus literature filtering/summarization when the literature extension is on), Traceviz (node explanations),
+and GenePrioritizer (only recommendation rationales with `--reason`, disabled by default).

@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""run_case_batch.py — 批量运行 run_pipeline.py 分析 case/data 下各数据集
+r"""run_case_batch.py — batch-run run_pipeline.py over each dataset under case/data
 
-扫描 case/data/ 的每个子文件夹 (形如 erfVII_vs_WT_Hypo/, 内含
-<子文件夹名>.csv + background.yaml, 均为拟南芥数据), 逐个调用根目录的
-run_pipeline.py 运行指定阶段 (默认只跑前两个子 agent: BioTheme →
-GenePrioritizer; --stages all 可恢复全四阶段, 含 Mechanism/Traceviz),
-结果保存到 case/out/<子文件夹名>/。
+Scans every subfolder of case/data/ (named like erfVII_vs_WT_Hypo/, containing
+<subfolder>.csv + background.yaml, all Arabidopsis data), and invokes
+run_pipeline.py in the project root for each one to run the specified stages
+(by default only the first two sub-agents: BioTheme → GenePrioritizer;
+--stages all restores all four stages, including Mechanism/Traceviz).
+Results are saved to case/out/<subfolder>/.
 
-输入适配 (case CSV 是多列 DEG 表, run_pipeline 需要单列基因表):
+Input adaptation (the case CSV is a multi-column DEG table, while run_pipeline
+expects a single-column gene table):
     case/data/<name>/<name>.csv
-        ├── GeneID 列        → case/out/_derived/<name>/input_genes.csv (单列基因)
-        └── <对比名>_FC 列   → case/out/_derived/<name>/de_table.csv
-                               (列名 gene,combined_logFC; 原样透传 FC 数值,
-                                下游只用其符号定方向、绝对值参与 expression 排名)
+        ├── GeneID column        → case/out/_derived/<name>/input_genes.csv (single gene column)
+        └── <contrast>_FC column → case/out/_derived/<name>/de_table.csv
+                               (columns gene,combined_logFC; FC values passed through
+                                as-is; downstream only uses their sign for direction,
+                                absolute values feed the expression ranking)
 
-用法:
-    python run_case_batch.py                     # 全部数据集 × (biotheme, geneprioritizer)
-    python run_case_batch.py --dry_run           # 只打印将执行的命令
+Usage:
+    python run_case_batch.py                     # all datasets × (biotheme, geneprioritizer)
+    python run_case_batch.py --dry_run           # only print the commands that would run
     python run_case_batch.py --datasets erfVII_vs_WT_Hypo,TBHP_vs_mock_WT
-    python run_case_batch.py --stages all        # 全四阶段 (含 Mechanism/Traceviz)
-    python run_case_batch.py --skip_ppi          # 跳过外部 PPI API (省时)
+    python run_case_batch.py --stages all        # all four stages (incl. Mechanism/Traceviz)
+    python run_case_batch.py --skip_ppi          # skip the external PPI API (saves time)
 
-阶段执行方式: 全四阶段按序 → 单次 run_pipeline 调用; 任意子集 → 逐阶段
---only 调用 (阶段间经输出目录产物衔接, 前一阶段失败即止, 换下一个数据集)。
+Stage execution: all four stages in order → a single run_pipeline call; any
+other subset → per-stage --only calls (stages are chained via artifacts in the
+output directory; the first failed stage stops that dataset and moves on to the
+next one).
 
-已完成的判定: case/out/<name>/timing_summary.json 存在 (run_pipeline 每次
-调用结束都会写出, 即最后一个阶段跑完) 即跳过, --force 可强制重跑。单个
-数据集失败不中断批次, 末尾打印汇总并写 case/out/batch_summary.md。
+Completion detection: if case/out/<name>/timing_summary.json exists (written at
+the end of every run_pipeline call, i.e. once the last stage finishes), the
+dataset is skipped; --force forces a rerun. A single dataset failure does not
+abort the batch; a summary is printed at the end and written to
+case/out/batch_summary.md.
 """
 
 from __future__ import annotations
@@ -43,27 +50,29 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "case" / "data"
 OUT_DIR = ROOT_DIR / "case" / "out"
-DERIVED_DIRNAME = "_derived"          # 派生输入放 case/out/_derived/<name>/
-SUMMARY_NAME = "timing_summary.json"  # run_pipeline 每次调用结束都写出 → 完成标志
+DERIVED_DIRNAME = "_derived"          # derived inputs go to case/out/_derived/<name>/
+SUMMARY_NAME = "timing_summary.json"  # written at the end of every run_pipeline call → completion marker
 STAGE_ORDER = ["biotheme", "geneprioritizer", "mechanism", "traceviz"]
-DEFAULT_STAGES = "biotheme,geneprioritizer"  # 只跑前两个子 agent
+DEFAULT_STAGES = "biotheme,geneprioritizer"  # run only the first two sub-agents
 
-# 拟南芥 (Arabidopsis thaliana) 物种参数, 见 run_pipeline.py 文档示例
+# Arabidopsis thaliana species parameters, see the run_pipeline.py doc example
 SPECIES_ARGS = [
     "--species", "athaliana", "--species_id", "3702", "--genome_token", "NCBI",
     "--ppi_species", "athaliana", "--ppi_version", "TAIR10.1.NCBI",
 ]
 
-# LLM 统一走 main/.env 的 GLM 段 (GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME)。
-# 部分子进程 (如 GenePrioritizer evidence_score) 只读 os.environ 不加载 .env
-# 文件, 这里统一导出; 仅导出 GLM_*, 不动 .env 顶部 deepseek 段的旧键。
+# All LLM traffic goes through the GLM section of main/.env
+# (GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME).
+# Some subprocesses (e.g. GenePrioritizer evidence_score) only read os.environ
+# without loading the .env file, so we export here; only GLM_* keys are
+# exported, leaving the legacy keys in the deepseek section at the top of .env untouched.
 GLM_ENV_KEYS = ("GLM_BASE_URL", "GLM_API_KEY", "GLM_MODEL_NAME", "GLM_THINKING")
 
 
 def export_glm_env(main_env: Path) -> None:
-    """把 main/.env 的 GLM_* 配置导出为环境变量 (已存在的真实变量不覆盖)。"""
+    """Export the GLM_* settings from main/.env as environment variables (existing real variables are not overwritten)."""
     if not main_env.is_file():
-        print(f"[case-batch] 警告: 未找到 {main_env}, 子进程 LLM 配置依赖各组件默认")
+        print(f"[case-batch] warning: {main_env} not found; subprocess LLM config falls back to component defaults")
         return
     for raw in main_env.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -78,12 +87,12 @@ def export_glm_env(main_env: Path) -> None:
 
 
 # =========================================================
-# 数据集发现与输入派生
+# Dataset discovery and input derivation
 # =========================================================
 def find_datasets(data_dir: Path) -> list[Path]:
-    """返回 case/data 下含 CSV + background.yaml 的子文件夹 (按名称排序)。"""
+    """Return subfolders under case/data that contain a CSV + background.yaml (sorted by name)."""
     if not data_dir.is_dir():
-        sys.exit(f"[case-batch] 数据目录不存在: {data_dir}")
+        sys.exit(f"[case-batch] data directory does not exist: {data_dir}")
     datasets = []
     for sub in sorted(data_dir.iterdir()):
         if not sub.is_dir() or sub.name.startswith("."):
@@ -92,28 +101,29 @@ def find_datasets(data_dir: Path) -> list[Path]:
         if csvs and (sub / "background.yaml").is_file():
             datasets.append(sub)
         else:
-            print(f"[case-batch] 跳过 {sub.name}/ (缺少 CSV 或 background.yaml)")
+            print(f"[case-batch] skipping {sub.name}/ (missing CSV or background.yaml)")
     if not datasets:
-        sys.exit(f"[case-batch] {data_dir} 下未找到有效数据集子文件夹")
+        sys.exit(f"[case-batch] no valid dataset subfolders found under {data_dir}")
     return datasets
 
 
 def derive_inputs(csv_path: Path, derive_dir: Path) -> tuple[Path, Path | None, int]:
-    """从多列 DEG CSV 派生 run_pipeline 需要的两份输入。
+    """Derive the two inputs run_pipeline needs from the multi-column DEG CSV.
 
-    返回 (单列基因表, DE 表或 None, 基因数)。DE 表列名定为
-    gene/combined_logFC — GenePrioritizer 按列名含 "logfc" 识别,
-    Mechanism 默认 logfc_col=combined_logFC, 一份表两侧通吃。"""
+    Returns (single-column gene table, DE table or None, gene count). The DE
+    table's columns are named gene/combined_logFC — GenePrioritizer detects it
+    by the "logfc" substring in column names, and Mechanism defaults to
+    logfc_col=combined_logFC, so one table serves both sides."""
     with csv_path.open(newline="", encoding="utf-8-sig") as fh:
         rows = list(csv.reader(fh))
     if len(rows) < 2:
-        sys.exit(f"[case-batch] CSV 无数据行: {csv_path}")
+        sys.exit(f"[case-batch] CSV has no data rows: {csv_path}")
     header = [h.strip() for h in rows[0]]
 
-    # 基因列: 优先常见基因列表头, 否则退回第一列
+    # gene column: prefer common gene-list headers, otherwise fall back to the first column
     gi = next((i for i, h in enumerate(header)
                if h.lower() in ("geneid", "gene_id", "gene", "id")), 0)
-    # FC 列: 表头以 _FC 结尾 (每个数据集前缀不同, 如 erfVII vs WT (Hypo)_FC)
+    # FC column: header ends with _FC (each dataset has a different prefix, e.g. erfVII vs WT (Hypo)_FC)
     fi = next((i for i, h in enumerate(header)
                if h.lower().endswith("_fc") and "logfc" not in h.lower()), None)
 
@@ -142,30 +152,30 @@ def derive_inputs(csv_path: Path, derive_dir: Path) -> tuple[Path, Path | None, 
 
 
 # =========================================================
-# 批量执行
+# Batch execution
 # =========================================================
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="批量运行 run_pipeline.py 分析 case/data 下各数据集, 结果存 case/out/")
-    parser.add_argument("--data_dir", default=str(DATA_DIR), help="数据根目录 (默认 case/data)")
-    parser.add_argument("--out_dir", default=str(OUT_DIR), help="输出根目录 (默认 case/out)")
+        description="batch-run run_pipeline.py over each dataset under case/data, results saved to case/out/")
+    parser.add_argument("--data_dir", default=str(DATA_DIR), help="data root directory (default case/data)")
+    parser.add_argument("--out_dir", default=str(OUT_DIR), help="output root directory (default case/out)")
     parser.add_argument("--datasets", default=None,
-                        help="只跑指定数据集 (逗号分隔子文件夹名, 默认全部)")
+                        help="run only the given datasets (comma-separated subfolder names, default all)")
     parser.add_argument("--python", default=sys.executable,
-                        help="运行 run_pipeline.py 的解释器 (默认当前 Python)")
+                        help="interpreter used to run run_pipeline.py (default the current Python)")
     parser.add_argument("--force", action="store_true",
-                        help=f"忽略完成标志 ({SUMMARY_NAME}) 强制重跑")
-    parser.add_argument("--dry_run", action="store_true", help="只打印命令, 不执行")
+                        help=f"ignore the completion marker ({SUMMARY_NAME}) and force a rerun")
+    parser.add_argument("--dry_run", action="store_true", help="only print commands, do not execute")
     parser.add_argument("--no_de_table", action="store_true",
-                        help="不派生/不传 DE 表 (关闭 expression 腿与表达方向扩展)")
-    # ---- 以下透传给 run_pipeline.py ----
-    parser.add_argument("--skip_ppi", action="store_true", help="透传: 跳过外部 PPI API 阶段")
+                        help="do not derive/pass the DE table (disables the expression leg and expression-direction extension)")
+    # ---- passed through to run_pipeline.py ----
+    parser.add_argument("--skip_ppi", action="store_true", help="pass-through: skip the external PPI API stage")
     parser.add_argument("--stages", default=DEFAULT_STAGES,
-                        help="要运行的阶段, 逗号分隔按序执行 (可选 "
-                             "biotheme/geneprioritizer/mechanism/traceviz, all=全部四阶段; "
-                             f"默认 {DEFAULT_STAGES} 只跑前两个子 agent)")
+                        help="stages to run, comma-separated and executed in the given order (options: "
+                             "biotheme/geneprioritizer/mechanism/traceviz, all=all four stages; "
+                             f"default {DEFAULT_STAGES} runs only the first two sub-agents)")
     parser.add_argument("--top_n", type=int, default=None,
-                        help="透传: Mechanism 取排名前 N 基因 (同时作 Traceviz --top)")
+                        help="pass-through: Mechanism takes the top-N ranked genes (also used as Traceviz --top)")
     return parser
 
 
@@ -174,29 +184,29 @@ def main() -> None:
     data_dir, out_dir = Path(args.data_dir), Path(args.out_dir)
     datasets = find_datasets(data_dir)
 
-    # 阶段解析: all = 全四阶段; 否则逗号分隔子集, 按给定顺序执行
+    # stage parsing: all = all four stages; otherwise a comma-separated subset executed in the given order
     if args.stages.lower() == "all":
         stages = list(STAGE_ORDER)
     else:
         stages = [s.strip() for s in args.stages.split(",") if s.strip()]
         bad = [s for s in stages if s not in STAGE_ORDER]
         if bad or not stages:
-            sys.exit(f"[case-batch] 无效 --stages: {args.stages!r}; 可选 "
-                     f"{'/'.join(STAGE_ORDER)} 或 all")
+            sys.exit(f"[case-batch] invalid --stages: {args.stages!r}; options: "
+                     f"{'/'.join(STAGE_ORDER)} or all")
 
     if args.datasets:
         want = {s.strip() for s in args.datasets.split(",") if s.strip()}
         missing = want - {d.name for d in datasets}
         if missing:
-            sys.exit(f"[case-batch] 未知数据集: {', '.join(sorted(missing))}")
+            sys.exit(f"[case-batch] unknown datasets: {', '.join(sorted(missing))}")
         datasets = [d for d in datasets if d.name in want]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     export_glm_env(ROOT_DIR / "main" / ".env")
-    print(f"[case-batch] 数据目录: {data_dir}  ({len(datasets)} 个数据集)")
-    print(f"[case-batch] 输出目录: {out_dir}")
-    print(f"[case-batch] 阶段    : {' → '.join(stages)}")
-    print(f"[case-batch] 数据集  : {', '.join(d.name for d in datasets)}\n", flush=True)
+    print(f"[case-batch] data dir   : {data_dir}  ({len(datasets)} datasets)")
+    print(f"[case-batch] output dir : {out_dir}")
+    print(f"[case-batch] stages     : {' → '.join(stages)}")
+    print(f"[case-batch] datasets   : {', '.join(d.name for d in datasets)}\n", flush=True)
 
     results: list[dict] = []
     for idx, sub in enumerate(datasets, 1):
@@ -205,7 +215,7 @@ def main() -> None:
         tag = f"[{idx}/{len(datasets)}] {name}"
 
         if not args.force and (output_base / SUMMARY_NAME).is_file():
-            print(f"{tag} 已完成 (存在 {SUMMARY_NAME}), 跳过; 重跑请加 --force\n", flush=True)
+            print(f"{tag} already done ({SUMMARY_NAME} exists), skipping; add --force to rerun\n", flush=True)
             results.append({"name": name, "status": "skipped", "sec": 0.0})
             continue
 
@@ -214,8 +224,8 @@ def main() -> None:
             genes_csv, de_csv, n_genes = derive_inputs(csv_path, out_dir / DERIVED_DIRNAME / name)
         except SystemExit:
             raise
-        except Exception as exc:  # 派生失败只影响本数据集
-            print(f"{tag} 输入派生失败: {exc}\n", flush=True)
+        except Exception as exc:  # derivation failure affects only this dataset
+            print(f"{tag} input derivation failed: {exc}\n", flush=True)
             results.append({"name": name, "status": "derive-failed", "sec": 0.0})
             continue
 
@@ -232,13 +242,13 @@ def main() -> None:
             base.append("--skip_ppi")
         if args.top_n is not None:
             base += ["--top_n", str(args.top_n)]
-        # 全四阶段按序 → 单次 run_pipeline 调用 (计时汇总完整); 任意子集 →
-        # 逐阶段 --only 调用, 阶段间经输出目录产物衔接
+        # all four stages in order → a single run_pipeline call (full timing summary); any
+        # other subset → per-stage --only calls chained via artifacts in the output directory
         cmds = [base] if stages == STAGE_ORDER else [base + ["--only", s] for s in stages]
 
-        print(f"{tag} 输入基因 {n_genes} 个" + (f", DE 表 {len(de_csv.read_text().splitlines()) - 1} 行" if de_csv and not args.no_de_table else ""))
+        print(f"{tag} input genes: {n_genes}" + (f", DE table rows: {len(de_csv.read_text().splitlines()) - 1}" if de_csv and not args.no_de_table else ""))
         for c in cmds:
-            print(f"{tag} 命令: {' '.join(c)}")
+            print(f"{tag} command: {' '.join(c)}")
         print(flush=True)
         if args.dry_run:
             results.append({"name": name, "status": "dry-run", "sec": 0.0})
@@ -249,33 +259,33 @@ def main() -> None:
         for c in cmds:
             rc = subprocess.call(c, cwd=str(ROOT_DIR))
             if rc != 0:
-                break  # 后续阶段依赖前序产物, 本数据集到此为止
+                break  # later stages depend on earlier artifacts, stop this dataset here
         sec = time.time() - t0
         status = "ok" if rc == 0 else f"failed(rc={rc})"
-        print(f"\n{tag} 结束: {status}, 用时 {sec / 60:.1f} min\n", flush=True)
+        print(f"\n{tag} finished: {status}, took {sec / 60:.1f} min\n", flush=True)
         results.append({"name": name, "status": status, "sec": sec})
-        # 失败不中断批次, 继续下一个数据集
+        # a failure does not abort the batch; continue with the next dataset
 
-    # ---- 汇总 ----
+    # ---- summary ----
     total_min = sum(r["sec"] for r in results) / 60
     lines = [
-        "# case 批量运行汇总", "",
-        f"- 生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"- 数据目录: `{data_dir}` → 输出目录: `{out_dir}`",
-        f"- 累计用时: {total_min:.1f} min (不含 skipped)", "",
-        "| 数据集 | 状态 | 用时 (min) |",
+        "# case batch run summary", "",
+        f"- Generated at: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- Data dir: `{data_dir}` → output dir: `{out_dir}`",
+        f"- Total time: {total_min:.1f} min (excluding skipped)", "",
+        "| Dataset | Status | Time (min) |",
         "|---|---|---:|",
     ]
     for r in results:
         lines.append(f"| {r['name']} | {r['status']} | {r['sec'] / 60:.1f} |")
     print("=" * 64)
-    print(f"[case-batch] 全部结束, {len(results)} 个数据集, 累计 {total_min:.1f} min")
+    print(f"[case-batch] all done, {len(results)} datasets, total {total_min:.1f} min")
     for r in results:
         print(f"  {r['status']:<14} {r['name']}")
     if not args.dry_run:
         summary_path = out_dir / "batch_summary.md"
         summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"[case-batch] 汇总已写: {summary_path}", flush=True)
+        print(f"[case-batch] summary written: {summary_path}", flush=True)
     if any(r["status"].startswith(("failed", "derive-failed")) for r in results):
         sys.exit(1)
 

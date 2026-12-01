@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""Run the InputParse_Agent (输入基因表识别 + 拆分提取) independently.
+r"""Run the InputParse_Agent (input gene table detection + splitting/extraction) independently.
 
-调用 main/agents/InputParse_Agent/1_Detect_extract/input_profiler.py:
+Calls main/agents/InputParse_Agent/1_Detect_extract/input_profiler.py:
 
-    1. 识别输入基因表类型:
-         gene_only    只有基因 ID (单列, 或多列但无 logFC/表达量信号) — 零 LLM
-         de           含 logFC 差异表达结果
-         expression   无 logFC 但有表达量列 (baseMean/TPM/FPKM/counts ...)
-    2. 多列且含信号时: 代码检测 + LLM 判断 (GLM_*) 融合定案, LLM 失败自动回退代码结果
-    3. 拆分提取 (缓存于输入文件同目录 <stem>.parsed/):
-         genes.csv             单列 gene, 去重保序 (恒生成)
-         de_table.csv          gene, logFC, padj?, baseMean? + 其余列原名保留
-         expression_table.csv  gene, expression, <其余列原名保留>
-         input_profile.json    判定过程与产物清单 (sha256 缓存键, --force 重算)
+    1. Detect the input gene table type:
+         gene_only    gene IDs only (single column, or multiple columns with no
+                      logFC/expression signal) — zero LLM calls
+         de           contains logFC differential expression results
+         expression   no logFC but has expression columns (baseMean/TPM/FPKM/counts ...)
+    2. Multi-column tables with signal: code detection + LLM judgment (GLM_*) are
+       fused into a final decision; if the LLM fails, automatically fall back to
+       the code-based result
+    3. Split and extract (cached in <stem>.parsed/ next to the input file):
+         genes.csv             single gene column, deduplicated order-preserving (always produced)
+         de_table.csv          gene, logFC, padj?, baseMean? + other columns kept under original names
+         expression_table.csv  gene, expression, <other columns kept under original names>
+         input_profile.json    decision process and output inventory (sha256 cache key, --force recompute)
 
-用法:
+Usage:
     python run_InputParse_Agent.py --input_genes case/data/xxx/xxx.csv
     python run_InputParse_Agent.py --input_genes a.csv --no_llm --force
-    python run_InputParse_Agent.py --input_genes a.csv --logfc_col 'xxx_FC'   # 手动覆盖
+    python run_InputParse_Agent.py --input_genes a.csv --logfc_col 'xxx_FC'   # manual override
 
-与 pipeline 集成: run_pipeline.py 在各阶段前自动运行本 runner, 并把 manifest
-副本发布到 <output_name>/InputParse_Agent/input_profile.json, 供
-run_GenePrioritizer_Agent.py / run_Mechanism_Agent.py 独立运行时自动发现
-派生 DE 表 / 表达量表。
+Pipeline integration: run_pipeline.py runs this runner automatically before each
+stage and publishes a copy of the manifest to
+<output_name>/InputParse_Agent/input_profile.json, so that
+run_GenePrioritizer_Agent.py / run_Mechanism_Agent.py can auto-discover the
+derived DE table / expression table when run independently.
 
-LLM 隐私提示: 判定会把表头、列画像与前 5 行样例发送到 main/.env 配置的
-GLM 服务端; --no_llm 可完全关闭。
+LLM privacy note: the decision step sends table headers, column profiles, and the
+first 5 sample rows to the GLM service configured in main/.env; --no_llm
+disables this entirely.
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ MAIN_DIR = ROOT_DIR / "main"
 PROFILER = (MAIN_DIR / "agents" / "InputParse_Agent" / "1_Detect_extract"
             / "input_profiler.py")
 
-# Windows 控制台默认 GBK; 统一 UTF-8 防中文打印报错
+# Windows consoles default to GBK; force UTF-8 to avoid errors printing Chinese
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")
@@ -54,19 +59,19 @@ from input_profiler import build_parser, profile_input  # noqa: E402
 
 
 def publish_manifest(manifest: dict, output_name: str | None) -> None:
-    """把 manifest 副本发布到 <output_name>/InputParse_Agent/, 供下游 runner 发现。"""
+    """Publish a copy of the manifest to <output_name>/InputParse_Agent/ for downstream runners to discover."""
     if not output_name:
         return
     dest = Path(output_name) / "InputParse_Agent"
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(Path(manifest["outputs"]["genes_csv"]).parent / "input_profile.json",
                     dest / "input_profile.json")
-    print(f"[InputParse_Agent] manifest 副本: {dest / 'input_profile.json'}")
+    print(f"[InputParse_Agent] manifest copy: {dest / 'input_profile.json'}")
 
 
 def main() -> None:
     parser = build_parser()
-    # --output_name: pipeline 传入, 用于发布 manifest 副本 (独立运行可省略)
+    # --output_name: passed in by the pipeline to publish a manifest copy (can be omitted when run standalone)
     parser.add_argument("--output_name", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 

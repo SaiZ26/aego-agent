@@ -8,16 +8,18 @@ import pandas as pd
 import numpy as np
 import torch
 
-# 导入本地 GO 富集分析
+# Local GO enrichment analysis
 from go_enrich.local_go_enrich import local_go_enrichment, get_gene_go_csv
-# 导入 g:Profiler 在线 API GO 富集分析
+# g:Profiler online-API GO enrichment analysis
 from go_enrich.gproflier import get_go_enrichment as gprofiler_go_enrichment
-# 导入本地 KEGG 富集分析
+# Local KEGG enrichment analysis
 from go_enrich.local_kegg_enrich import local_kegg_enrichment
 
-# GO namespace -> source 简码（与 g:Profiler 的 BP/MF/CC 子本体口径一致）。
-# 本地富集结果按每个 term 的 namespace 分别标注 source，而非统一的 "GO"；
-# 极少数 namespace 仍为空（既不在图中也不是 alt_id）时兜底为 "GO"。
+# GO namespace -> source short code (consistent with g:Profiler's BP/MF/CC
+# sub-ontology convention). Local enrichment results are labeled with a
+# per-term namespace-derived source rather than a uniform "GO"; as a fallback,
+# the rare namespaces that remain empty (neither in the graph nor an alt_id)
+# are labeled "GO".
 _GO_NS_TO_SOURCE = {
     "biological_process": "BP",
     "molecular_function": "MF",
@@ -37,18 +39,21 @@ class Enrich:
         self.medcpt_path = medcpt_path
         self.medcpt_batch_size = 64
         self.use_local_go_db = use_local_go_db
-        # 多重检验校正方法（g:Profiler 命名）：默认 fdr（BH），可选 g_SCS(本地→BH 近似) / bonferroni
+        # Multiple-testing correction method (g:Profiler naming): default fdr (BH);
+        # alternatives are g_SCS (local -> BH approximation) and bonferroni
         self.significance_threshold_method = significance_threshold_method
         self.pval_threshold = float(pval_threshold)
-        # KEGG 后端由 use_local_kegg_db 显式决定（stage1 已与 use_local_go_db 对齐传入；
-        # 在线模式两者都为 False → GO 与 KEGG 均走 g:Profiler 在线）
+        # The KEGG backend is decided explicitly by use_local_kegg_db (stage1 already
+        # passes it aligned with use_local_go_db; in online mode both are False ->
+        # GO and KEGG both go through g:Profiler online)
         self.use_local_kegg_db = bool(use_local_kegg_db)
         self.kegg_pathway_csv = kegg_pathway_csv
-        # 本地 KEGG 结果输出前，是否用 rest.kegg.jp 把 ko id 解析为通路名（失败回退为 id）
+        # Whether local KEGG results resolve ko ids into pathway names via
+        # rest.kegg.jp before output (falls back to the id on failure)
         self.fetch_kegg_names = bool(fetch_kegg_names)
 
-        # 本地富集分析路径参数
-        # 优先级：gene_go_csv 显式指定 > species_id 自动解析
+        # Local enrichment path parameters
+        # Priority: explicit gene_go_csv > automatic resolution via species_id
         self.species_id = species_id
         if gene_go_csv:
             self.gene_go_csv = gene_go_csv
@@ -56,28 +61,30 @@ class Enrich:
             try:
                 self.gene_go_csv = get_gene_go_csv(species_id)
             except FileNotFoundError:
-                # 旧 go_database 缺该物种文件时，退化为 None（交由 g:Profiler 或 gokegg 适配输出处理）
+                # Older go_database missing this species' file -> degrade to None
+                # (handled by g:Profiler or the gokegg adapter output)
                 self.gene_go_csv = None
         else:
             self.gene_go_csv = None
-        self.gene_id_csv = gene_id_csv  # 默认 None
+        self.gene_id_csv = gene_id_csv  # default None
 
         # Shared MedCPT encoder (built lazily by _encoder(); see medcpt.py).
         self._medcpt = None
 
     def get_go_enrichment(self, gene, specie, pval=0.05, highlight=True, all_results=False):
         """
-        GO 富集分析：根据 use_local_go_db 参数选择本地数据库或 g:Profiler 在线 API。
-        
+        GO enrichment analysis: chooses the local database or the g:Profiler online
+        API based on the use_local_go_db parameter.
+
         Args:
-            gene: 基因列表
-            specie: 物种名称 (用于 g:Profiler API)
-            pval: p 值阈值
-            highlight: 是否高亮显著 term
-            all_results: 是否返回所有结果（含不显著的）
-        
+            gene: gene list
+            specie: species name (for the g:Profiler API)
+            pval: p-value threshold
+            highlight: whether to highlight significant terms
+            all_results: whether to return all results (including non-significant)
+
         Returns:
-            list: GO 富集分析结果列表
+            list: GO enrichment analysis result list
         """
         if self.use_local_go_db:
             if not self.gene_go_csv:
@@ -88,7 +95,7 @@ class Enrich:
 
     def _get_go_enrichment_local(self, gene, pval=0.05, highlight=True, all_results=False):
         """
-        使用本地数据库进行 GO 富集分析。
+        GO enrichment analysis against the local database.
         """
         kwargs = {
             "gene_list": gene,
@@ -104,7 +111,7 @@ class Enrich:
 
         df_result = local_go_enrichment(**kwargs)
 
-        # 将 DataFrame 转换为与 g:Profiler API 兼容的字典列表格式
+        # Convert the DataFrame into a dict-list format compatible with the g:Profiler API
         results = []
         for _, row in df_result.iterrows():
             intersections_str = row.get("intersections", "")
@@ -134,15 +141,16 @@ class Enrich:
 
     def _get_go_enrichment_gprofiler(self, gene, specie, pval=0.05, highlight=True, all_results=False):
         """
-        使用 g:Profiler 在线 API 进行 GO 富集分析。
+        GO enrichment analysis via the g:Profiler online API.
         """
         results_raw = gprofiler_go_enrichment(
             gene=gene, specie=specie, pval=pval,
             highlight=highlight, all_results=all_results
         )
 
-        # g:Profiler 返回的结果可能已经是字典列表格式，直接返回
-        # 但需要确保每个 term 包含 "genes" 字段兼容后续处理
+        # g:Profiler results may already be in dict-list format and can be returned
+        # directly; however, make sure each term carries a "genes" field compatible
+        # with later processing
         results = []
         for item in results_raw:
             term_dict = {
@@ -172,7 +180,7 @@ class Enrich:
         return results
 
     def get_kegg_enrichment(self, gene, specie, pval=0.05, highlight=True, all_results=False):
-        """KEGG 富集分析：根据 use_local_kegg_db 选择本地或 g:Profiler 在线 API。"""
+        """KEGG enrichment analysis: chooses local or the g:Profiler online API based on use_local_kegg_db."""
         if self.use_local_kegg_db:
             if not self.kegg_pathway_csv:
                 raise FileNotFoundError("Local KEGG annotation CSV is required")
@@ -180,7 +188,7 @@ class Enrich:
         return self._get_kegg_enrichment_gprofiler(gene, specie, pval, highlight, all_results)
 
     def _get_kegg_enrichment_local(self, gene, pval=0.05, all_results=False):
-        """使用本地数据库进行 KEGG 富集分析。"""
+        """KEGG enrichment analysis against the local database."""
         df_result = local_kegg_enrichment(
             gene_list=gene,
             kegg_pathway_csv=self.kegg_pathway_csv,
@@ -202,20 +210,23 @@ class Enrich:
                 "p_value": float(row.get("p_adjusted", 1.0)),
                 "source": "KEGG",
                 "intersection_size": int(row.get("intersection_size", 0)),
-                # 本地 KEGG 只用 significant（p_adjusted < pval，与 g:Profiler 同语义），无 highlighted
+                # Local KEGG uses only `significant` (p_adjusted < pval, same
+                # semantics as g:Profiler); no highlighted flag
                 "significant": float(row.get("p_adjusted", 1.0)) < pval,
                 "namespace": "",
                 "p_adjusted": float(row.get("p_adjusted", 1.0)),
                 "enrichment_ratio": float(row.get("enrichment_ratio", 0)),
                 "intersections": intersection_genes,
             })
-        # 输出前把 ko id 解析为 KEGG 通路名，填充 description / name（native 保持 id）。
+        # Before output, resolve ko ids into KEGG pathway names to fill
+        # description / name (native keeps the id).
         self._annotate_kegg_names(results)
         return results
 
     def _annotate_kegg_names(self, results):
-        """就地给本地 KEGG 结果的 description / name 填上 KEGG 通路名。
-        native（稳定 id，用于匹配/去重）保持 ko id 不变；拿不到 name 的回退为原 id。"""
+        """Fill in the KEGG pathway names for description / name of local KEGG results in place.
+        native (stable id used for matching/dedup) keeps the ko id; entries without a
+        resolvable name fall back to the original id."""
         if not results:
             return
         ids = [r.get("native") or r.get("name") or "" for r in results]
@@ -223,7 +234,7 @@ class Enrich:
             from go_enrich.kegg_names import fetch_kegg_pathway_names
             names = fetch_kegg_pathway_names(ids, enabled=self.fetch_kegg_names)
         except Exception as e:
-            print(f"⚠️  [Enrich] KEGG 通路名解析失败，回退为 ko id: {e}")
+            print(f"⚠️  [Enrich] Failed to resolve KEGG pathway names, falling back to ko ids: {e}")
             names = {}
         for r in results:
             nm = names.get(r.get("native") or "")
@@ -232,7 +243,7 @@ class Enrich:
                 r["name"] = nm
 
     def _get_kegg_enrichment_gprofiler(self, gene, specie, pval=0.05, highlight=True, all_results=False):
-        """KEGG 富集分析（通过 g:Profiler 在线 API）。"""
+        """KEGG enrichment analysis (via the g:Profiler online API)."""
         url = "https://biit.cs.ut.ee/gprofiler/api/gost/profile/"
         headers = {"Content-Type": "application/json"}
         payload = {
@@ -251,19 +262,20 @@ class Enrich:
         }
         response = requests.post(url, headers=headers, data=json.dumps(payload))
         if response.status_code != 200:
-            print(f"⚠️  [Enrich] g:Profiler KEGG 请求失败 (organism={specie}): {response.text.strip()}")
-            print(f"⚠️  [Enrich] KEGG 富集分析将被跳过")
+            print(f"⚠️  [Enrich] g:Profiler KEGG request failed (organism={specie}): {response.text.strip()}")
+            print(f"⚠️  [Enrich] KEGG enrichment analysis will be skipped")
             return []
         return response.json().get("result", [])
 
     def get_term_genes(self, term):
-        # 本地富集分析直接返回基因 ID 列表，无需再通过索引映射
+        # Local enrichment directly returns gene ID lists; no index mapping needed
         intersections = term.get("intersections", [])
         if intersections and isinstance(intersections[0], str):
-            # 新格式：intersections 已经是基因 ID 列表
+            # New format: intersections is already a list of gene IDs
             return [g for g in intersections if g]
-        # 兼容旧 g:Profiler 格式：intersections 是位置索引列表（整数），
-        # 用索引值（而非枚举下标）从 self.genes 取对应基因
+        # Compatibility with the old g:Profiler format: intersections is a list of
+        # positional indices (ints); use the index values (not the enumeration
+        # subscripts) to fetch the corresponding genes from self.genes
         new_genes = []
         for idx in intersections:
             if isinstance(idx, int) and idx < len(self.genes):
@@ -306,8 +318,9 @@ class Enrich:
         else:
             raise ValueError("type must be GO or KEGG")
         
-        # p_value 保留原始富集 p 值；p_adjusted 保留多重检验校正值。
-        # 显著/不显著与 highlighted 的筛选仍基于 p_adjusted。
+        # p_value keeps the original enrichment p-value; p_adjusted keeps the
+        # multiple-testing corrected value. The significant/non-significant and
+        # highlighted filtering still relies on p_adjusted.
         keys_to_keep = {"description", "name", "native", "parents", "term_size",
                         "p_value", "p_adjusted",
                         "source", "intersection_size", "genes", "significant", "highlighted"}
@@ -375,9 +388,10 @@ class Enrich:
             run_kegg_rescue,
         )
 
-        # 本文件位于 main/agents/BioTheme_Agent/1_Enrich/, parents[3] 才是 main/
-        # (词库在 main/go_graph/; parents[2] 指向 main/agents/ 是无效内部默认,
-        #  运行期通常被 driver 的 go_obo_path 覆盖)
+        # This file lives in main/agents/BioTheme_Agent/1_Enrich/; parents[3] is main/
+        # (the vocabulary lives in main/go_graph/; parents[2] points to main/agents/
+        #  which is an invalid internal default, usually overridden at runtime by the
+        #  driver's go_obo_path)
         main_dir = Path(__file__).resolve().parents[3]
         obo_path = go_obo_path or (main_dir / "go_graph" / "go-basic.obo")
         try:
@@ -410,7 +424,7 @@ class Enrich:
                 kappa_cut=kappa_cut,
                 min_hits=min_hits,
                 min_shared=min_shared,
-                obo_path=obo_path,   # 兜底: ontology 对象无效时可由路径重建
+                obo_path=obo_path,   # fallback: rebuild from the path if the ontology object is invalid
             ),
             "kegg": run_kegg_rescue(
                 kegg_sig,
@@ -452,7 +466,7 @@ class Enrich:
         ]
         go_sig_terms, go_nonsig_terms = self.split_by_significance(res_go_split)
 
-        # GO enrichment 比率改用 sig term 覆盖的基因 (原为 highlighted term)
+        # GO enrichment rate now uses genes covered by sig terms (previously highlighted terms)
         go_genes, _ = self.caculate_term_genes(go_sig_terms)
 
         gene_count = len(self.genes) if self.genes else 1

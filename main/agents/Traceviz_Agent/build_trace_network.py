@@ -1,25 +1,29 @@
 # -*- coding: utf-8 -*-
 """build_trace_network.py — Traceviz agent CLI.
 
-用法（任意已装依赖的 Python 环境; 或项目根目录的 run_Traceviz_Agent.py）:
+Usage (any Python env with the dependencies installed; or the project-root run_Traceviz_Agent.py):
   python build_trace_network.py \
       --dataset out/new \
       [--top 20] [--no-llm] [--llm-genes 20] [--open] [--refresh-echarts] [--skip-checks]
 
---dataset 是数据集根目录: 新布局 (BioTheme_Agent//GenePrioritizer_Agent/ 各步骤
-子目录, 如 out/new) 与旧布局 (扁平 *_agent 目录) 均可直接加载 (data_loading.resolve)。
+--dataset is the dataset root: both the new layout (BioTheme_Agent//GenePrioritizer_Agent/
+step subdirectories, e.g. out/new) and the old layout (flat *_agent dirs) load directly
+(data_loading.resolve).
 
-排序感知同步 (2026-10, 与其他 3 个 agent 的更新对齐):
-  - 基因排名统一用 RRA 排名 (GenePrioritizer_Agent/3_Gene_Rank/
-    stage2_final_ranking.csv, 旧编号 5_Gene_Rank 回退): payload.rank 即 rra_rank,
-    不再使用「各打分相加后排序」(final_score) 的名次。基因顺序/Top-N 亦按 RRA
-    排名, 与 Mechanism_Agent 的 top-N 锚定集合一致; 无该文件时按 genes_order
-    顺序垫底回退 (不再是 final_score 排序逻辑)。
-  - Mechanism_Agent/03_final 可用时, 机制边 (gene<->gene) 并入溯源网络:
-    证据边实线, rank_boost 引导边虚线浅灰 (零证据, 仅维持 top 基因中心性)。
+Rank-aware sync (2026-10, aligned with the other 3 agents' updates):
+  - Gene ranking uniformly uses the RRA rank (GenePrioritizer_Agent/3_Gene_Rank/
+    stage2_final_ranking.csv, old numbering 5_Gene_Rank fallback): payload.rank is the
+    rra_rank; the "sum scores then sort" (final_score) rank is no longer used. Gene
+    order/Top-N also follow the RRA rank, matching Mechanism_Agent's top-N anchored set;
+    without that file, genes fall to the genes_order tail as fallback (no longer the
+    final_score sorting logic).
+  - When Mechanism_Agent/03_final is available, mechanism edges (gene<->gene) are merged
+    into the provenance network: evidence edges solid, rank_boost guidance edges dashed
+    light gray (zero evidence, only keeps top genes central).
 
-输出 <dataset>/Traceviz_Agent/{trace_network.html, llm_cache.json, build_meta.json}
-（--out-dir 可指向另一份结果目录，如用 test 数据重生成 out/bnapus/Traceviz_Agent）
+Outputs <dataset>/Traceviz_Agent/{trace_network.html, llm_cache.json, build_meta.json}
+(--out-dir can point at another result directory, e.g. regenerate out/bnapus/Traceviz_Agent
+from test data)
 """
 from __future__ import annotations
 
@@ -39,62 +43,62 @@ from llm_explain import run_llm_stage
 
 
 def _verify_provenance(graph: dict, data: dict, lines: list[str]) -> None:
-    """方案 A 追加自检 ⑫–⑯（保持 [OK]/[WARN] 输出风格，不改变返回值语义）。"""
+    """Plan A appended self-checks ⑫–⑯ (keeps the [OK]/[WARN] output style, does not change return-value semantics)."""
     audit = graph["audit"]
 
-    # ⑫ 每个 node/edge 都有 prov 字段
+    # ⑫ every node/edge carries a prov field
     bad_n = [n["id"] for n in graph["nodes"] if not n.get("prov")]
     bad_e = [f'{e["source"]}->{e["target"]}' for e in graph["edges"] if not e.get("prov")]
     if bad_n or bad_e:
-        lines.append(f"[WARN] ⑫ provenance 缺失：{len(bad_n)} 节点 / {len(bad_e)} 边，"
-                     f"样例 {(bad_n + bad_e)[:3]}")
+        lines.append(f"[WARN] ⑫ provenance missing: {len(bad_n)} nodes / {len(bad_e)} edges, "
+                     f"sample {(bad_n + bad_e)[:3]}")
     else:
-        lines.append(f"[OK]   ⑫ provenance 覆盖完整（{len(graph['nodes'])} 节点 / "
-                     f"{len(graph['edges'])} 边）")
+        lines.append(f"[OK]   ⑫ provenance fully covered ({len(graph['nodes'])} nodes / "
+                     f"{len(graph['edges'])} edges)")
 
-    # ⑬ gene_theme 支撑度分布
+    # ⑬ gene_theme support distribution
     s = audit["gene_theme_support"]
     ratio = s["unsupported"] / s["total"] if s["total"] else 0.0
-    msg = (f"⑬ gene_theme 统计支撑：corroborated={s['corroborated']} "
+    msg = (f"⑬ gene_theme statistical support: corroborated={s['corroborated']} "
            f"weak={s['weak']} unsupported={s['unsupported']} unknown={s['unknown']} "
-           f"（无支撑率 {ratio:.1%}）")
+           f"(unsupported rate {ratio:.1%})")
     lines.append(("[WARN] " if ratio > prov.UNSUPPORTED_WARN_RATIO else "[OK]   ") + msg)
     if s["unknown"] > s["total"] * 0.1:
-        lines.append("[WARN] ⑬b unknown 占比偏高，可能是 term 索引未覆盖主题条目，"
-                     "先检查 go_stats_all 是否包含 Thememiner 全部 term_ids")
+        lines.append("[WARN] ⑬b unknown share is high — the term index may not cover theme entries; "
+                     "first check whether go_stats_all contains all Thememiner term_ids")
 
-    # ⑭ 高置信无支撑边逐条列出
+    # ⑭ list high-confidence unsupported edges one by one
     fl = audit["flagged_edges"]
     if fl:
-        lines.append(f"[WARN] ⑭ 高置信(≥{prov.FLAG_CONFIDENCE})但零富集命中的 "
-                     f"gene→theme 断言 {len(fl)} 条：")
+        lines.append(f"[WARN] ⑭ gene→theme assertions with high confidence (≥{prov.FLAG_CONFIDENCE}) "
+                     f"but zero enrichment hits: {len(fl)}:")
         for e in fl[:15]:
             lines.append(f"         {e['gene']:<14} → {e['theme']}  "
                          f"conf={e['confidence']:.2f}  checked={e['n_checked']} terms")
         if len(fl) > 15:
-            lines.append(f"         ... 其余 {len(fl) - 15} 条见 build_meta.json")
+            lines.append(f"         ... remaining {len(fl) - 15} entries in build_meta.json")
     else:
-        lines.append("[OK]   ⑭ 无高置信零支撑断言")
+        lines.append("[OK]   ⑭ no high-confidence zero-support assertions")
 
-    # ⑮ 主题统计根基
+    # ⑮ theme statistical grounding
     bad_themes = {t: a for t, a in audit["themes"].items() if a["flags"]}
     if bad_themes:
-        lines.append(f"[WARN] ⑮ {len(bad_themes)} 个主题存在统计根基告警：")
+        lines.append(f"[WARN] ⑮ {len(bad_themes)} themes carry statistical grounding warnings:")
         for t, a in list(bad_themes.items())[:10]:
             lines.append(f"         {t}: {','.join(a['flags'])} "
                          f"(rescued {a['rescued_ratio']:.0%}, sig {a['sig_ratio']:.0%})")
     else:
-        lines.append("[OK]   ⑮ 全部主题统计根基正常")
+        lines.append("[OK]   ⑮ all themes' statistical grounding normal")
 
-    # ⑯ Top-N 基因的 LLM 依赖度
+    # ⑯ LLM dependency of Top-N genes
     d = audit["llm_dependency"]
     heavy = [g for g in d["top"] if g["dependency"] > prov.DEPENDENCY_WARN]
-    lines.append(f"[OK]   ⑯ LLM 依赖度 mean={d['mean']:.2f} median={d['median']:.2f} "
-                 f"p90={d['p90']:.2f}；>{prov.DEPENDENCY_WARN} 的基因 {len(heavy)} 个")
+    lines.append(f"[OK]   ⑯ LLM dependency mean={d['mean']:.2f} median={d['median']:.2f} "
+                 f"p90={d['p90']:.2f}; genes >{prov.DEPENDENCY_WARN}: {len(heavy)}")
 
 
 def verify_bundle(graph: dict, data: dict) -> bool:
-    """构建期自检：打印 [OK]/[WARN]，返回是否全部通过。"""
+    """Build-time self-checks: print [OK]/[WARN], return whether all passed."""
     ok = True
 
     def check(cond, msg):
@@ -104,97 +108,97 @@ def verify_bundle(graph: dict, data: dict) -> bool:
             ok = False
 
     c = graph["meta"]["counts"]
-    check(c["genes"] == data["counts"]["genes_ranked"], f"基因节点 {c['genes']} == ranking {data['counts']['genes_ranked']}")
+    check(c["genes"] == data["counts"]["genes_ranked"], f"gene nodes {c['genes']} == ranking {data['counts']['genes_ranked']}")
     check(c["components"] == 2 * c["genes"],
-          f"分量节点 {c['components']} == 2×{c['genes']}（展示层：每个基因只连 Score + PPI 两个点）")
-    check(c["themes"] == len(data["themes"]), f"主题节点 {c['themes']} == Thememiner 主题数 {len(data['themes'])}")
+          f"component nodes {c['components']} == 2×{c['genes']} (display layer: each gene connects only Score + PPI)")
+    check(c["themes"] == len(data["themes"]), f"theme nodes {c['themes']} == Thememiner themes {len(data['themes'])}")
     check(c["gene_theme_edges"] == data["counts"]["gene_theme_pairs"],
-          f"gene_theme 边 {c['gene_theme_edges']} == final_mapping 对数 {data['counts']['gene_theme_pairs']}")
+          f"gene_theme edges {c['gene_theme_edges']} == final_mapping pairs {data['counts']['gene_theme_pairs']}")
 
-    # 每主题 GO 聚合计数必须等于 Thememiner.json term_ids（GO-only 权威，非 CSV 行数）
-    # GO/KEGG 已合并为单个 gokegg 节点：payload.go / payload.kegg 各自查
+    # per-theme GO aggregate count must equal Thememiner.json term_ids (GO-only authority, not CSV row count)
+    # GO/KEGG merged into a single gokegg node: check payload.go / payload.kegg respectively
     theme_terms = {t["theme_id"]: len(t["term_ids"]) for t in data["themes"]}
     gokegg_nodes = [n for n in graph["nodes"] if n["category"] == CAT_GOKEGG]
     for n in gokegg_nodes:
         tid = n["id"].split(":", 1)[1]
         check(n["payload"]["go"]["count"] == theme_terms.get(tid),
-              f"{tid} GO 条目 {n['payload']['go']['count']} == Thememiner term_ids {theme_terms.get(tid)}")
+              f"{tid} GO terms {n['payload']['go']['count']} == Thememiner term_ids {theme_terms.get(tid)}")
 
-    # GO term 行统计完整性（stats 来自 go_sig_merged 链，n_gene/rescued 来自 term_table）
+    # GO term row stats completeness (stats from the go_sig_merged chain, n_gene/rescued from term_table)
     missing_stats = sum(1 for n in gokegg_nodes for t in n["payload"]["go"]["terms"]
                         if t["p_adjusted"] is None or t["n_gene"] is None or t["rescued"] is None)
     total_go = sum(n["payload"]["go"]["count"] for n in gokegg_nodes)
-    check(missing_stats == 0, f"GO term 行统计完整 {total_go - missing_stats}/{total_go}")
+    check(missing_stats == 0, f"GO term row stats complete {total_go - missing_stats}/{total_go}")
 
     anchors = {n["id"].split(":", 1)[1]: sum(1 for t in n["payload"]["kegg"]["terms"] if t.get("anchor"))
                for n in gokegg_nodes}
     anchors_nz = {k: v for k, v in anchors.items() if v > 0}
     expected_anchors = {t["theme_id"]: len(t["kegg_pathways"]) for t in data["themes"] if t["kegg_pathways"]}
-    check(anchors_nz == expected_anchors, f"KEGG 锚定 {anchors_nz} == Thememiner kegg_pathways {expected_anchors}")
+    check(anchors_nz == expected_anchors, f"KEGG anchors {anchors_nz} == Thememiner kegg_pathways {expected_anchors}")
     no_kegg = [n["id"].split(":", 1)[1] for n in gokegg_nodes if n["payload"]["kegg"]["count"] == 0]
     check(len(gokegg_nodes) == len(data["themes"]),
-          f"gokegg 合并节点 {len(gokegg_nodes)} == 主题数 {len(data['themes'])}"
-          + (f"（无 KEGG 条目的主题: {no_kegg}）" if no_kegg else ""))
+          f"gokegg merged nodes {len(gokegg_nodes)} == theme count {len(data['themes'])}"
+          + (f" (themes without KEGG terms: {no_kegg})" if no_kegg else ""))
 
-    # 字符串浮点解析抽查
+    # string-float parsing spot check
     g0 = next(n for n in graph["nodes"] if n["category"] == CAT_GENE)
     tcc = g0["payload"]["top_conf_theme_confidence"]
-    check(isinstance(tcc, (int, float)) or tcc is None, f"top_conf_theme_confidence 已转数值（{tcc!r}）")
+    check(isinstance(tcc, (int, float)) or tcc is None, f"top_conf_theme_confidence converted to number ({tcc!r})")
 
-    # 每类节点 payload 必需字段
+    # required payload fields per node category
     required = {
         CAT_GENE: ["final_score", "profiler", "fusion_weights"],
-        # Score 节点：公式 + 数据记录（terms/gene_relevance）+ 分析结果（analysis）
+        # Score node: formulas + data records (terms/gene_relevance) + analysis result (analysis)
         CAT_SCORE: ["formulas", "terms", "gene_relevance", "analysis"],
-        # PPI degree 节点：RRA 连接度 + 迷你 PPI 网络伙伴（degree 无 RRA 时可为 None，回退 score）
+        # PPI degree node: RRA connection degree + mini PPI network partners (degree may be None without RRA, falls back to score)
         CAT_PPI: ["gene_id", "partners", "degree_source"],
         CAT_THEME: ["weight", "member_genes", "rationale"],
-        # GO/KEGG 合并节点：两份条目表（kegg 可为空表但键必须在）
+        # merged GO/KEGG node: two term tables (kegg may be empty but the key must exist)
         CAT_GOKEGG: ["go", "kegg"],
-        # 卡片节点：悬浮窗运行时回查基因节点 payload 渲染，只需携带指位字段
+        # card nodes: hover looks up the gene node payload at render time; only pointer fields needed
         CAT_LIT: ["gene_id"], CAT_MECH: ["gene_id"],
     }
     bad = [n["id"] for n in graph["nodes"] if any(n["payload"].get(k) is None for k in required.get(n["category"], []))]
-    check(not bad, "全部节点 payload 必需字段非空" + (f"，缺失: {bad[:5]}" if bad else ""))
+    check(not bad, "all node payload required fields non-null" + (f", missing: {bad[:5]}" if bad else ""))
 
-    # 主题 id 应为显示形式 Txx（M->T 重命名生效）
+    # theme ids should be display form Txx (M->T rename applied)
     import re as _re
     stray_m = [n["id"] for n in graph["nodes"]
                if n["category"] in (CAT_THEME, CAT_GOKEGG) and _re.match(r"^(theme|gokegg):M\d+$", n["id"])]
-    check(not stray_m, "主题 id 已全部 M->T 重命名" + (f"，残留: {stray_m[:5]}" if stray_m else ""))
+    check(not stray_m, "all theme ids renamed M->T" + (f", stragglers: {stray_m[:5]}" if stray_m else ""))
 
-    # ⑰ 新连线设计：文献/机制卡片节点与 card_link 边；top-N 基因互作边（机制边）上画布
+    # ⑰ new edge design: literature/mechanism card nodes with card_link edges; top-N gene interaction edges (mechanism edges) on canvas
     ra = graph["meta"].get("rank_aware") or {}
     if ra.get("mechanism_available"):
         check(c["mechanism_edges"] == ra.get("mechanism_network_edges", 0),
-              f"机制互作边上画布 {c['mechanism_edges']} == 加载量 {ra.get('mechanism_network_edges', 0)}"
-              "（两端均入 ranking；证据边实线 / rank_boost 虚线浅灰）")
+              f"mechanism interaction edges on canvas {c['mechanism_edges']} == loaded {ra.get('mechanism_network_edges', 0)}"
+              " (both endpoints in ranking; evidence edges solid / rank_boost dashed light gray)")
         n_rb = sum(1 for e in graph["edges"]
                    if e["etype"] == "mechanism" and e.get("rb"))
         check(n_rb == ra.get("mechanism_rank_boost", 0),
-              f"rank_boost 引导边 {n_rb} == 加载量 {ra.get('mechanism_rank_boost', 0)}（零证据，虚线浅灰）")
-        print(f"[OK]   ⑰b 机制网络 {ra.get('mechanism_network_edges', 0)} 条上画布"
-              f"（rank_boost {ra.get('mechanism_rank_boost', 0)}，"
-              f"跳过未排名端点 {ra.get('mechanism_skipped_unranked', 0)}）")
+              f"rank_boost guidance edges {n_rb} == loaded {ra.get('mechanism_rank_boost', 0)} (zero evidence, dashed light gray)")
+        print(f"[OK]   ⑰b mechanism network {ra.get('mechanism_network_edges', 0)} edges on canvas"
+              f" (rank_boost {ra.get('mechanism_rank_boost', 0)}, "
+              f"skipped unranked endpoints {ra.get('mechanism_skipped_unranked', 0)})")
     else:
-        print("[OK]   ⑰ Mechanism_Agent 输出缺失——机制数据未加载（可选输入，跳过）")
+        print("[OK]   ⑰ Mechanism_Agent output missing — mechanism data not loaded (optional input, skipped)")
     llm_cards = sum(1 for n in graph["nodes"]
                     if n["category"] == CAT_GENE and n["payload"].get("llm"))
     check(c.get("lit_cards") == llm_cards and c.get("mech_cards") == llm_cards,
-          f"文献/机制卡片节点 {c.get('lit_cards')}/{c.get('mech_cards')} == 有 LLM 解释的基因 {llm_cards}")
+          f"literature/mechanism card nodes {c.get('lit_cards')}/{c.get('mech_cards')} == genes with LLM explanation {llm_cards}")
     check(c.get("card_edges") == 3 * llm_cards,
-          f"card_link 边 {c.get('card_edges')} == 3×{llm_cards}（机制→基因/机制→文献/文献→基因）")
+          f"card_link edges {c.get('card_edges')} == 3×{llm_cards} (mechanism→gene / mechanism→literature / literature→gene)")
     bad_cards = [n["id"] for n in graph["nodes"]
                  if n["category"] in (CAT_LIT, CAT_MECH)
                  and not any(e["etype"] == "card_link" and n["id"] in (e["source"], e["target"])
                              for e in graph["edges"])]
-    check(not bad_cards, "卡片节点全部有 card_link 连线" + (f"，孤立: {bad_cards[:3]}" if bad_cards else ""))
+    check(not bad_cards, "all card nodes have card_link edges" + (f", isolated: {bad_cards[:3]}" if bad_cards else ""))
     if ra.get("rra_available"):
         n_order = len(graph["genes_order"])
         check(n_order == data["counts"]["genes_ranked"],
-              f"RRA 排序后 genes_order {n_order} == ranking 基因数 {data['counts']['genes_ranked']}")
+              f"genes_order after RRA sort {n_order} == ranking gene count {data['counts']['genes_ranked']}")
 
-    # 方案 A：审计自检 ⑫–⑯（只打印，不影响 ok 的既有 ①–⑪ 语义）
+    # Plan A: audit self-checks ⑫–⑯ (print-only; does not affect the existing ①–⑪ ok semantics)
     lines: list[str] = []
     _verify_provenance(graph, data, lines)
     for ln in lines:
@@ -203,11 +207,12 @@ def verify_bundle(graph: dict, data: dict) -> bool:
 
 
 def _strip_lit_payloads(graph: dict) -> int:
-    """渲染前整体剥掉基因节点的 payload.literature（返回剥离的基因节点数）。
+    """Strip gene nodes' payload.literature wholesale before rendering (returns the number of stripped gene nodes).
 
-    literature（papers + summary）只进 LLM 输入（Reported evidence 总结的
-    依据）；悬浮窗展示的引用来自 llm.literature（保留）。整块剥离既控制自包含
-    HTML 体积，也保证检索原文（可能含非拉丁文字）不进入页面（HTML 全英文）。
+    literature (papers + summary) only feeds the LLM input (basis of the Reported
+    evidence summary); the hover's citations come from llm.literature (kept). Stripping
+    the block wholesale both controls the self-contained HTML size and ensures retrieved
+    raw text (possibly with non-Latin characters) never enters the page (English-only HTML).
     """
     n = 0
     for node in graph["nodes"]:
@@ -219,40 +224,40 @@ def _strip_lit_payloads(graph: dict) -> int:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="构建基因溯源可解释网络 HTML")
+    ap = argparse.ArgumentParser(description="Build the gene provenance explainable-network HTML")
     ap.add_argument("--dataset", required=True,
-                    help="数据集根目录 (新布局 BioTheme_Agent//GenePrioritizer_Agent/ 或旧 *_agent 布局)")
-    ap.add_argument("--top", type=int, default=20, help="HTML 默认 Top-N（10/20/50/-1 全部）")
-    ap.add_argument("--no-llm", action="store_true", help="跳过 LLM 解释阶段（不动缓存）")
+                    help="dataset root directory (new layout BioTheme_Agent//GenePrioritizer_Agent/ or old *_agent layout)")
+    ap.add_argument("--top", type=int, default=20, help="default HTML Top-N (10/20/50/-1 all)")
+    ap.add_argument("--no-llm", action="store_true", help="skip the LLM explanation stage (cache untouched)")
     ap.add_argument("--llm-cache-only", action="store_true",
-                    help="只回放已有 llm_cache，不发起任何 LLM 调用（复用原有解释数据）")
-    ap.add_argument("--llm-genes", type=int, default=20, help="基因级 LLM 解释数量（按 RRA 排名）")
-    ap.add_argument("--open", action="store_true", help="构建完成后用浏览器打开")
-    ap.add_argument("--refresh-echarts", action="store_true", help="强制重新下载 echarts.min.js")
-    ap.add_argument("--skip-checks", action="store_true", help="跳过 verify_bundle 自检")
+                    help="replay the existing llm_cache only, no LLM calls (reuse existing explanation data)")
+    ap.add_argument("--llm-genes", type=int, default=20, help="number of gene-level LLM explanations (by RRA rank)")
+    ap.add_argument("--open", action="store_true", help="open in a browser after the build")
+    ap.add_argument("--refresh-echarts", action="store_true", help="force re-download of echarts.min.js")
+    ap.add_argument("--skip-checks", action="store_true", help="skip the verify_bundle self-checks")
     ap.add_argument("--mechanism-dir", default=None,
-                    help="机制结果目录名（相对数据集根，默认 Mechanism_Agent；"
-                         "可指向 mechanism_new 等另一份机制输出）")
+                    help="mechanism result directory name (relative to dataset root, default Mechanism_Agent; "
+                         "can point at another mechanism output such as mechanism_new)")
     ap.add_argument("--out-dir", default=None,
-                    help="输出目录（默认 <dataset>/Traceviz_Agent；"
-                         "可指向另一份结果目录，如用 test 数据重生成 out/bnapus/Traceviz_Agent）")
+                    help="output directory (default <dataset>/Traceviz_Agent; "
+                         "can point at another result directory, e.g. regenerate out/bnapus/Traceviz_Agent from test data)")
     args = ap.parse_args()
 
     t0 = time.time()
     ds = Path(args.dataset)
-    print(f"[traceviz] 数据集: {ds}")
+    print(f"[traceviz] dataset: {ds}")
     data = load_dataset(ds, mechanism_dir=args.mechanism_dir)
     mech_src = args.mechanism_dir or "Mechanism_Agent"
-    print(f"[traceviz] 加载完成 (机制源: {mech_src}): {data['counts']}")
+    print(f"[traceviz] loaded (mechanism source: {mech_src}): {data['counts']}")
 
     graph = build_graph(data)
-    print(f"[traceviz] 图构建: {graph['meta']['counts']}")
+    print(f"[traceviz] graph built: {graph['meta']['counts']}")
     ra = graph["meta"].get("rank_aware") or {}
-    print(f"[traceviz] 排序感知: genes_order 按 {ra.get('genes_order_by', '?')}"
-          f" (RRA 覆盖 {ra.get('rra_genes', 0)} 基因)"
-          f" · 机制网络加载 {ra.get('mechanism_network_edges', 0)} 条"
+    print(f"[traceviz] rank-aware: genes_order by {ra.get('genes_order_by', '?')}"
+          f" (RRA covers {ra.get('rra_genes', 0)} genes)"
+          f" · mechanism network loaded {ra.get('mechanism_network_edges', 0)} edges"
           f" (rank_boost {ra.get('mechanism_rank_boost', 0)}, "
-          f"跳过未排名端点 {ra.get('mechanism_skipped_unranked', 0)}；top-N 基因互作边上画布)")
+          f"skipped unranked endpoints {ra.get('mechanism_skipped_unranked', 0)}; top-N gene interaction edges on canvas)")
 
     out_dir = Path(args.out_dir) if args.out_dir else ds / "Traceviz_Agent"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -261,27 +266,27 @@ def main():
         stats = run_llm_stage(graph, out_dir / "llm_cache.json", llm_genes=args.llm_genes,
                               cache_only=args.llm_cache_only,
                               phenotype_terms=data.get("phenotype_terms"))
-        tag = "缓存复用" if args.llm_cache_only else "新生成"
-        print(f"[traceviz] LLM: {tag} {stats['new']} · 缓存命中 {stats['hits']} · 失败 {stats['failures']}"
-              + (f" · 跳过(无缓存) {stats['misses']}" if args.llm_cache_only else ""))
+        tag = "cache replay" if args.llm_cache_only else "newly generated"
+        print(f"[traceviz] LLM: {tag} {stats['new']} · cache hits {stats['hits']} · failures {stats['failures']}"
+              + (f" · skipped (no cache) {stats['misses']}" if args.llm_cache_only else ""))
     else:
         graph["meta"]["llm_genes"] = 0
-        print("[traceviz] --no-llm：跳过 LLM 阶段")
+        print("[traceviz] --no-llm: LLM stage skipped")
 
-    # 新连线设计：为带 LLM 解释的基因补挂文献/机制卡片节点与 card_link 边
+    # new edge design: attach literature/mechanism card nodes and card_link edges for genes with LLM explanations
     cards = attach_card_nodes(graph)
-    print(f"[traceviz] 卡片节点: literature {cards['lit']} · mechanism {cards['mech']}"
-          f" (card_link 边 {cards['edges']})")
+    print(f"[traceviz] card nodes: literature {cards['lit']} · mechanism {cards['mech']}"
+          f" (card_link edges {cards['edges']})")
 
     if not args.skip_checks:
-        print("[traceviz] 自检:")
+        print("[traceviz] self-checks:")
         verify_bundle(graph, data)
 
     echarts = ensure_echarts(refresh=args.refresh_echarts)
-    # literature 原始块只进 LLM 输入，渲染前整块剥掉（控制体积 + HTML 全英文）
+    # the raw literature block only feeds the LLM input; strip it wholesale before rendering (size control + English-only HTML)
     n_lit = _strip_lit_payloads(graph)
     if n_lit:
-        print(f"[traceviz] 渲染前剥离文献原始数据 {n_lit} 个基因节点（只进 LLM 输入，不进 HTML）")
+        print(f"[traceviz] stripped raw literature data from {n_lit} gene nodes before rendering (LLM input only, not in HTML)")
     out_html = out_dir / "trace_network.html"
     render_html(graph, echarts, args.top, out_html)
 
@@ -290,7 +295,7 @@ def main():
         "default_top": args.top,
         "llm_used": not args.no_llm,
         "mechanism_dir": mech_src,
-        # 方案 A：审计段——不开浏览器即可 diff；两次运行间 flagged 边集合变化可入 CI 断言
+        # Plan A: audit section — diffable without opening a browser; flagged-edge set changes between runs can feed CI assertions
         "audit": {**graph["audit"], "schema_version": 1},
         "html_bytes": out_html.stat().st_size,
         "elapsed_sec": round(time.time() - t0, 1),
@@ -299,7 +304,7 @@ def main():
     (out_dir / "build_meta.json").write_text(
         json.dumps(meta_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"[traceviz] 输出: {out_html}  ({out_html.stat().st_size / 1e6:.2f} MB, 用时 {meta_out['elapsed_sec']}s)")
+    print(f"[traceviz] output: {out_html}  ({out_html.stat().st_size / 1e6:.2f} MB, elapsed {meta_out['elapsed_sec']}s)")
     if args.open:
         webbrowser.open(out_html.resolve().as_uri())
 

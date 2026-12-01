@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Scheme 3 (方案三) — connectivity-ranked network leg + three-way RRA.
+"""Scheme 3 (scheme three) -- connectivity-ranked network leg + three-way RRA.
 
 Copy of scheme_1_pipeline.py with ONE change: the network leg is ranked by
 plain gene connectivity (degree on the symmetrised graph) instead of the
@@ -41,7 +41,7 @@ in_network / has_de flags so nothing is silently imputed.
 CLI
     python scheme_3_pipeline.py                       # all genes
     python scheme_3_pipeline.py --top-n 100           # cap the pool
-Output: a-score/result/test/<agent>/      (结果直接落在步骤目录, 不再建 scheme_3 子文件夹)
+Output: a-score/result/test/<agent>/      (results land directly in the step directory; no scheme_3 subfolder is created)
     stage1_network_ranking.csv, stage2_final_ranking.csv, run_summary.txt
 """
 
@@ -187,8 +187,9 @@ def rra_score(norm_ranks: Sequence[float]) -> tuple:
 def stage1_network(sig: Signals, directed: bool,
                    log=print) -> List[dict]:
     if not sig.network_path:
-        # 网络边表缺失 (如未跑 PPI): network 腿整体不可用, 生成全零行保持
-        # stage1 产物完整, stage2 会丢弃该腿 (不参与 RRA)。
+        # Network edge table missing (e.g. PPI not run): the network leg is unavailable as a
+        # whole; emit all-zero rows to keep the stage1 artifacts complete, and stage2 drops
+        # this leg (excluded from RRA).
         log("[stage1] no network file — network leg unavailable, "
             "all degrees set to 0")
         rows = [{"gene_id": g, "display_id": sig.display_ids[i],
@@ -255,9 +256,10 @@ def stage2_aggregate(sig: Signals, stage1_rows: List[dict],
     r_net = rank_desc(network, gid)
     r_expr = rank_desc(expression, gid)
 
-    # 可用腿动态聚合: evidence 恒在; network 腿需有网络边表且至少 1 个候选
-    # 命中; expression 腿需有 DE 表且至少 1 条记录。缺失的腿不参与 RRA,
-    # 对应列写空串标记 (不伪造 0 分排名)。
+    # Dynamic aggregation of available legs: evidence is always present; the network leg needs
+    # an edge table and at least 1 candidate hit; the expression leg needs a DE table with at
+    # least 1 record. Missing legs do not participate in RRA and their columns are marked with
+    # empty strings (no fake 0-score rankings).
     legs = [("evidence", r_ev)]
     if sig.network_path is not None and any(sig.in_network):
         legs.append(("network", r_net))
@@ -323,11 +325,11 @@ def main() -> None:
                    help="count out-edges only (default: symmetrise, i.e. "
                         "total connectivity)")
     p.add_argument("--de-table", default=None,
-                   help="DE 结果 CSV (含 logFC) 显式路径; 缺失时 expression 腿"
-                        "不参与聚合 (不报错)")
+                   help="Explicit path to the DE results CSV (with logFC); when missing, the "
+                        "expression leg is excluded from aggregation (no error)")
     p.add_argument("--network", default=None,
-                   help="网络边表 TSV 显式路径 (如 PPI ppi_edges.tsv); "
-                        "缺失时 network 腿不参与聚合 (不报错)")
+                   help="Explicit path to the network edge-table TSV (e.g. PPI ppi_edges.tsv); "
+                        "when missing, the network leg is excluded from aggregation (no error)")
     p.add_argument("--output-dir", default=None)
     a = p.parse_args()
     if not a.data_root:

@@ -1,14 +1,15 @@
-"""goSim 的 Python 移植 (含 Wang 法与 IC 法: Resnik / Lin / Rel)。
+"""Python port of goSim (including the Wang method and IC methods: Resnik / Lin / Rel).
 
-对应 GOSemSim R/goSim.R:
+Corresponds to GOSemSim R/goSim.R:
     goSim <- function(GOID1, GOID2, semData, measure="Wang") {
         res <- termSim(GOID1, GOID2, semData, method=measure)
         res <- as.numeric(res)
         return(round(res, digits = 3))
     }
 
-measure 支持 "Wang" / "Resnik" / "Lin" / "Rel"(Schlicker)。
-IC 法需要信息量数据: 用 godata(..., annotations=..., compute_ic=True) 构建。
+Supported measures: "Wang" / "Resnik" / "Lin" / "Rel" (Schlicker).
+IC methods require information-content data: build with
+ godata(..., annotations=..., compute_ic=True).
 """
 
 import math
@@ -19,16 +20,16 @@ from .ontology import Ontology, build_rel_df, compute_ic as _compute_ic, ROOT_TE
 
 
 class SemData:
-    """语义相似度计算所需的轻量上下文 (对应 R 的 semData)。
+    """Lightweight context required for semantic similarity (corresponds to R's semData).
 
     attributes
     ----------
-    ont : str  命名空间 ("BP"/"CC"/"MF")
+    ont : str  namespace ("BP"/"CC"/"MF")
     rel_df : list of (id, relationship, parent, ontology)
-    ic : dict or None       原始 IC (term_id -> IC), Wang 法不需要
-    mic : float or None     最大原始 IC (Rel 公式指数项需要)
-    ancestors : dict or None term_id -> set(祖先, 含自身)
-    root_term : str or None 命名空间根节点
+    ic : dict or None       raw IC (term_id -> IC); not needed by the Wang method
+    mic : float or None     maximum raw IC (needed by the Rel formula's exponential term)
+    ancestors : dict or None term_id -> set(ancestors, including self)
+    root_term : str or None namespace root node
     """
 
     def __init__(self, ont, rel_df, ic=None, mic=None, ancestors=None, root_term=None):
@@ -41,16 +42,16 @@ class SemData:
 
 
 def godata(obo_path, ont="MF", annotations=None, compute_ic=False):
-    """从 OBO 文件构建计算所需的 SemData (对应 R 的 godata())。
+    """Build the SemData required for computation from an OBO file (corresponds to R's godata()).
 
     Parameters
     ----------
-    obo_path : str  go-basic.obo 路径
-    ont : str       命名空间
+    obo_path : str  path to go-basic.obo
+    ont : str       namespace
     annotations : iterable of term_id, optional
-        扁平注释术语列表; 仅当 compute_ic=True 时用于计算 IC。
+        Flat list of annotated terms; used to compute IC only when compute_ic=True.
     compute_ic : bool
-        若为 True 且提供 annotations, 则计算 IC / mic / ancestors。
+        If True and annotations are provided, computes IC / mic / ancestors.
 
     Returns
     -------
@@ -66,7 +67,7 @@ def godata(obo_path, ont="MF", annotations=None, compute_ic=False):
 
     if compute_ic:
         if annotations is None:
-            raise ValueError("compute_ic=True 时需要提供 annotations (注释术语列表)")
+            raise ValueError("compute_ic=True requires annotations (a list of annotated terms)")
         ic = _compute_ic(ontology, annotations, ont)
         finite = [v for v in ic.values() if v is not None and not math.isinf(v) and not math.isnan(v)]
         mic = max(finite) if finite else None
@@ -77,16 +78,16 @@ def godata(obo_path, ont="MF", annotations=None, compute_ic=False):
 
 
 def _as_list(x):
-    """把标量/向量统一成 list (对应 R 对 term1/term2 的向量化)。"""
+    """Normalize a scalar/vector into a list (mirrors R's vectorization of term1/term2)."""
     if isinstance(x, (list, tuple)):
         return list(x)
     return [x]
 
 
 def term_sim(term1, term2, semdata, method="Wang"):
-    """计算引擎 (对应 R/termSim.R 的 Wang / IC 分支)。
+    """Computation engine (corresponds to the Wang / IC branches of R/termSim.R).
 
-    返回 n1 x n2 相似度矩阵 (list of list)。
+    Returns an n1 x n2 similarity matrix (list of list).
     """
     t1 = _as_list(term1)
     t2 = _as_list(term2)
@@ -96,25 +97,26 @@ def term_sim(term1, term2, semdata, method="Wang"):
     if method in ("Resnik", "Lin", "Rel", "Jiang"):
         return _ic.ic_method(t1, t2, semdata, method)
     raise NotImplementedError(
-        "此移植实现 Wang / Resnik / Lin / Rel; 收到 method=%r。" % method
+        "This port implements Wang / Resnik / Lin / Rel; got method=%r." % method
     )
 
 
 def go_sim(goid1, goid2, semdata, measure="Wang"):
-    """两个 GO 术语的语义相似度 (对应 R/goSim.R)。
+    """Semantic similarity of two GO terms (corresponds to R/goSim.R).
 
     Parameters
     ----------
-    goid1, goid2 : str  GO ID (标量)
+    goid1, goid2 : str  GO IDs (scalars)
     semdata : SemData
-    measure : str  相似度方法, 默认 "Wang"; 另支持 "Resnik"/"Lin"/"Rel"
+    measure : str  similarity method, default "Wang"; also supports "Resnik"/"Lin"/"Rel"
 
     Returns
     -------
-    float or None  保留 3 位小数; 不可比时返回 None (对应 R 的 NA)
+    float or None  rounded to 3 decimals; None when the terms are not comparable
+                   (corresponds to R's NA)
     """
     res = term_sim(goid1, goid2, semdata, method=measure)
-    # 对应 R: as.numeric(res) 取出 1x1 矩阵的数值
+    # Corresponds to R: as.numeric(res) extracts the value of the 1x1 matrix
     val = res[0][0]
     if val is None:
         return None

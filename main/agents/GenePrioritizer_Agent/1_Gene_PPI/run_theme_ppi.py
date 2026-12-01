@@ -45,7 +45,7 @@ KEYS_FILE = SCRIPT_DIR / ".api_keys"
 
 
 def _paired_entries() -> list[tuple[str, str]]:
-    """解析 .api_keys 的 '<base_url> <key>' 配对行（只写 key 的旧格式行跳过）。"""
+    """Parse '<base_url> <key>' paired lines from .api_keys (legacy lines with only a key are skipped)."""
     entries: list[tuple[str, str]] = []
     try:
         lines = KEYS_FILE.read_text(encoding="utf-8").splitlines()
@@ -59,9 +59,10 @@ def _paired_entries() -> list[tuple[str, str]]:
 
 
 def _default_api_url() -> str:
-    """$PPI_API_URL > .api_keys 首个配对行的 URL > 内置域名端点。
+    """$PPI_API_URL > URL of the first paired line in .api_keys > built-in domain endpoint.
 
-    与 client_example.py 的 BASE_URL 解析规则一致（两处独立实现，改一处须同步另一处）。
+    Same resolution rules as client_example.py's BASE_URL (two independent implementations;
+    change one and update the other).
     """
     env = (os.environ.get("PPI_API_URL") or "").strip().rstrip("/")
     if env:
@@ -72,25 +73,28 @@ def _default_api_url() -> str:
 
 
 def precheck_species_version(module: Any, args: argparse.Namespace) -> None:
-    """请求前校验端点支持 (species, version)；不支持时列可用版本并探测其他部署。
+    """Verify the endpoint supports (species, version) before requesting; when unsupported,
+    list available versions and probe other deployments.
 
-    服务端数据会动态变化（如 taestiv/iwgsc_refseqv1.1 曾从域名部署下线、
-    仅存于 IP 直连部署），此预检把「逐主题 × 重试退避」的漫长失败压缩成
-    一次带行动提示的清晰报错。/species 本身不可达时不拦截（交由常规重试）。
+    Server-side data changes over time (e.g. taestiv/iwgsc_refseqv1.1 was once retired from
+    the domain deployment and only exists on the IP direct-connection deployment), so this
+    precheck compresses the long failure loop of "per-theme x retry backoff" into one clear
+    error with actionable hints. If /species itself is unreachable, do not block (leave it to
+    the normal retry flow).
     """
     probe = module.PPIClient(base_url=args.api_url, timeout=min(args.timeout, 30.0))
     try:
         listing = probe.list_species()
     except Exception as exc:  # noqa: BLE001
-        print(f"[precheck] /species 不可达（{exc}），跳过预检，进入常规重试流程", file=sys.stderr)
+        print(f"[precheck] /species unreachable ({exc}); skipping precheck, entering normal retry flow", file=sys.stderr)
         return
     combos = {(s.get("species"), s.get("version")) for s in listing.get("species", [])}
     if (args.species, args.version) in combos:
         return
     available = sorted(v for sp, v in combos if sp == args.species)
     print(
-        f"[precheck] 当前端点 {probe.base} 不支持 {args.species}/{args.version}；"
-        f"该物种在此端点的可用版本: {available or '（无）'}",
+        f"[precheck] current endpoint {probe.base} does not support {args.species}/{args.version}; "
+        f"versions available for this species on this endpoint: {available or '(none)'}",
         file=sys.stderr,
     )
     for url, key in _paired_entries():
@@ -106,8 +110,8 @@ def precheck_species_version(module: Any, args: argparse.Namespace) -> None:
             continue
         if hit:
             print(
-                f"[precheck] 提示: {args.species}/{args.version} 在 {url} 可用，"
-                f"请改用 PPI_API_URL={url} 或 --api-url {url} 后重跑",
+                f"[precheck] hint: {args.species}/{args.version} is available on {url}; "
+                f"set PPI_API_URL={url} or --api-url {url} and rerun",
                 file=sys.stderr,
             )
     sys.exit(2)
@@ -170,7 +174,7 @@ def parse_args() -> argparse.Namespace:
     selection.add_argument("--all-themes", action="store_true", help="Predict all mapped gene pairs within every Theme.")
     parser.add_argument("--species", required=True, help="PPI API species, e.g. bnapus.")
     parser.add_argument("--version", required=True, help="PPI API reference version, e.g. ZS11.v0.")
-    # 与 client_example.py 的 BASE_URL 解析一致：$PPI_API_URL > .api_keys 首个配对行 > 内置端点
+    # Same BASE_URL resolution as client_example.py: $PPI_API_URL > first paired line in .api_keys > built-in endpoint
     default_api_url = _default_api_url()
     parser.add_argument("--api-url", default=default_api_url,
                         help=f"PPI API base URL (default: $PPI_API_URL or {DEFAULT_BASE_URL}).")
@@ -511,7 +515,7 @@ def main() -> int:
     aggregate_rows: list[dict[str, Any]] = []
 
     # Sequential submission deliberately protects the shared GPU service.
-    # (并发版见 run_theme_ppi-concurrent.bak; 默认保持串行)
+    # (concurrent version in run_theme_ppi-concurrent.bak; serial kept as the default)
     for index, (theme, genes, metadata) in enumerate(prepared, start=1):
         print(f"[{index}/{len(prepared)}] {metadata['theme_name']}")
         theme_dir = output_base / "evidence_agent" / "ppi_api" / f"theme_{metadata['theme_id']}"

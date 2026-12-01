@@ -1,379 +1,388 @@
-# BioTheme_Agent — 富集分析、主题构建、基因注释与证据映射
+# BioTheme_Agent — Enrichment Analysis, Theme Construction, Gene Annotation, and Evidence Mapping
 
-> 源码位置：`main/agents/BioTheme_Agent/`，四个步骤子目录：
-> `1_Enrich/`（GO/KEGG 富集 + rescue 挽救）、`2_Themebuild/`（kappa 聚类 → 核心 term → LLM 命名）、
-> `3_Gene_annotate/`（基因功能注释）、`4_Evidence_map/`（三阶段基因-主题证据映射）
-> 入口脚本：`run_BioTheme_Agent.py`
+> Source location: `main/agents/BioTheme_Agent/`, with four step subdirectories:
+> `1_Enrich/` (GO/KEGG enrichment + rescue), `2_Themebuild/` (kappa clustering → core terms → LLM naming),
+> `3_Gene_annotate/` (gene functional annotation), `4_Evidence_map/` (three-stage gene-theme evidence mapping)
+> Entry script: `run_BioTheme_Agent.py`
 
-## 1. 整体职责
+## 1. Overall Responsibility
 
-**"差异基因列表 → 生物学功能主题 → 基因-主题证据映射"的四阶段自动化分析 agent**：
+**A four-stage automated analysis agent: "differential gene list → biological functional themes → gene-theme evidence mapping"**:
 
-- **`1_Enrich/`**：对输入基因列表做 GO 与 KEGG 过度代表性分析（ORA，本地超几何或 g:Profiler 在线后端），
-  统一结果格式并划分为显著/非显著集合；随后用 **v5 两步级联 rescue**（语义门控 + kappa 基因门控）把
-  "统计上不显著、但与显著条目语义相近且有基因重叠支持"的条目挽救回来。全部为确定性计算，不调用 LLM。
-- **`2_Themebuild/`**：把阶段 1 合并后的显著+rescued GO/KEGG term 表做
-  **kappa 聚类 → 模块内核心 term 去冗余 → LLM 主题命名** 三步流水线，最终产出
-  `Thememiner.json`（主题列表，含 `module_id/theme_name/term_ids/kegg_pathways`），供下游 agent 消费。
-- **`3_Gene_annotate/`**：纯本地表格操作，把输入基因经 `ReferenceGenomeResolver` 做 ID 解析后与
-  物种 gene-info 注释表左连接，产出统一功能注释表 `GeneProfiler.json`（+ ID 转换表）。
-- **`4_Evidence_map/`**：三阶段（确定性 term 直接映射 → M00 语义补位 → 全量语义映射）把输入基因
-  映射到阶段 2 的主题上，产出 `final_mapping.json` / `theme_mappings_result.json` /
-  `theme_gene_pairs.json`，供 GenePrioritizer 打分与 Mechanism 建网消费。
+- **`1_Enrich/`**: runs GO and KEGG over-representation analysis (ORA; local hypergeometric or the g:Profiler online backend) on the input gene
+  list, unifies result formats, and splits them into significant/non-significant sets; then the **v5 two-step cascade rescue**
+  (semantic gating + kappa gene gating) recovers terms that are "statistically non-significant but semantically close to significant terms
+  and supported by gene overlap". All computation is deterministic; no LLM calls.
+- **`2_Themebuild/`**: runs the three-step pipeline of **kappa clustering → in-module core term deduplication → LLM theme naming**
+  over the merged significant+rescued GO/KEGG term table from stage 1, ultimately producing
+  `Thememiner.json` (the theme list, with `module_id/theme_name/term_ids/kegg_pathways`) for downstream agents to consume.
+- **`3_Gene_annotate/`**: purely local table operations; after ID resolution via `ReferenceGenomeResolver`, input genes are left-joined
+  with the species gene-info annotation table, producing the unified functional annotation table `GeneProfiler.json` (+ an ID conversion map).
+- **`4_Evidence_map/`**: in three stages (deterministic term direct mapping → M00 semantic backfill → full semantic mapping), input genes are
+  mapped onto the themes from stage 2, producing `final_mapping.json` / `theme_mappings_result.json` /
+  `theme_gene_pairs.json` for GenePrioritizer scoring and Mechanism network building.
 
-设计目标：**所有 term 全部保留、无丢弃**（不参与聚类的归入 `M00_unassigned`）；聚类无有效模块时
-写 `_NO_THEMES` 哨兵，`run_thememiner` 检测后跳过 step2/3（注意：调度层 run_pipeline/runners
-**并不检测**该哨兵——代码注释中"run_pipeline 检测后跳过后续阶段"是未实现的期望；实际效果是
-无 `Thememiner.json` 产出，后续依赖主题的阶段因缺输入而失败或跳过）。
+Design goal: **all terms are retained, none discarded** (terms not participating in clustering go into `M00_unassigned`); when clustering yields
+no valid modules, the `_NO_THEMES` sentinel is written, and `run_thememiner` skips step2/3 after detecting it (note: the scheduling layer
+run_pipeline/runners **does not detect** the sentinel — the code comment claiming "run_pipeline detects it and skips subsequent stages" is
+an unimplemented aspiration; the actual effect is no `Thememiner.json` output, and downstream theme-dependent stages then fail or skip
+for lack of input).
 
-## 2. 输入与调用方式
+## 2. Inputs and Invocation
 
-### 2.1 入口脚本机制（`run_BioTheme_Agent.py`）
+### 2.1 Entry Script Mechanics (`run_BioTheme_Agent.py`)
 
-- 用 `importlib.import_module` 按绝对点路径加载四个步骤模块
-  （`agents.BioTheme_Agent.1_Enrich.enrich_driver`、`...2_Themebuild.thememiner_driver`、
-  `...3_Gene_annotate.geneprofiler_driver`、`...4_Evidence_map.evidence_map`——数字开头目录无法普通 import）；
-  `sys.path` 注入 `main/` 与 `main/utils/`（`from genome_resolver import ...` 兼容）。
-- `run_biotheme_agent(config)` 顺序执行四阶段，每阶段打印
-  `[timing] BioTheme_Agent/<步骤> <秒>` 供 pipeline 汇总，返回四阶段结果的合并字典；
-  `1_Enrich`/`2_Themebuild` 调 driver 的 `run_enrich`/`run_thememiner`，
-  `3_Gene_annotate` 调 `run_geneprofiler`，
-  `4_Evidence_map` 经 `sys.argv` 驱动 `evidence_map.main()`（其 argparse 会改写模块级全局变量）。
-- **新旧目录布局兼容**：agent 代码内部写死旧目录名，运行期 `_adopt_legacy_layout`（按路径层数**升序**）
-  把新布局结果搬回旧名（`enrich_agent/`、`thememiner_agent/`、`geneprofiler_agent/`、`evidence_agent/`）
-  供缓存续跑与步骤间衔接；结束后 `_publish_agent_layout`（按路径层数**降序**，嵌套的 `ppi_api` 先移出）
-  统一发布回新布局；`evidence_agent/ppi_api` 对应 `GenePrioritizer_Agent/1_Gene_PPI`（仅归位用）。
-- LLM 凭证从 `main/.env` 读（优先 `GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME`，driver 层另回退
-  无前缀的 `BASE_URL/API_KEY/MODEL` 旧命名），可用 `--api_url/--api_key/--model` 覆盖；共两个
-  调用点——step3 主题命名（无 key 时只写 prompt 并跳过命名）与 step4 证据映射的 `context`
-  主题置信度模式（无 key 时退化为仅核心词相似度，见阶段 4）。
+- Loads the four step modules by absolute dotted path with `importlib.import_module`
+  (`agents.BioTheme_Agent.1_Enrich.enrich_driver`, `...2_Themebuild.thememiner_driver`,
+  `...3_Gene_annotate.geneprofiler_driver`, `...4_Evidence_map.evidence_map` — directories starting with digits cannot be imported normally);
+  injects `main/` and `main/utils/` into `sys.path` (for `from genome_resolver import ...` compatibility).
+- `run_biotheme_agent(config)` executes the four stages in sequence, printing
+  `[timing] BioTheme_Agent/<step> <seconds>` per stage for pipeline aggregation, and returns a merged dict of the four stage results;
+  `1_Enrich`/`2_Themebuild` call the drivers' `run_enrich`/`run_thememiner`,
+  `3_Gene_annotate` calls `run_geneprofiler`,
+  and `4_Evidence_map` drives `evidence_map.main()` via `sys.argv` (its argparse rewrites module-level globals).
+- **Legacy/new directory layout compatibility**: the agent code hard-codes the legacy directory names; at runtime `_adopt_legacy_layout`
+  (ascending by path depth) moves new-layout results back to legacy names (`enrich_agent/`, `thememiner_agent/`, `geneprofiler_agent/`,
+  `evidence_agent/`) for cache resumption and step chaining; at the end, `_publish_agent_layout` (descending by path depth, with the nested
+  `ppi_api` moved out first) publishes everything back to the new layout; `evidence_agent/ppi_api` maps to `GenePrioritizer_Agent/1_Gene_PPI`
+  (for relocation only).
+- LLM credentials are read from `main/.env` (preferring `GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME`; the driver layer additionally falls back to the
+  unprefixed legacy names `BASE_URL/API_KEY/MODEL`), overridable with `--api_url/--api_key/--model`; there are exactly two
+  call sites — step3 theme naming (without a key, only the prompt is written and naming is skipped) and step4 evidence mapping's `context`
+  theme confidence mode (without a key, degrades to core-term similarity only; see stage 4).
 
-### 2.2 关键默认参数
+### 2.2 Key Default Parameters
 
-| 参数 | 默认值 |
+| Parameter | Default |
 |---|---|
-| `--input_genes` | `input-clean-new/DEG__M_N_intersection_genes.csv`（单列基因 CSV。**表头兼容性注意**：仅 `2_Themebuild` 的基因计数会自动剔除 `gene/genes/gene_id/geneid/id` 表头；`1_Enrich` 与 `3_Gene_annotate` 的 `read_genes` 不剔表头，首行若为表头会被当作基因 ID 送入解析——建议输入不带表头） |
+| `--input_genes` | `input-clean-new/DEG__M_N_intersection_genes.csv` (single-column gene CSV. **Header compatibility note**: only `2_Themebuild`'s gene counting automatically strips a `gene/genes/gene_id/geneid/id` header; `1_Enrich` and `3_Gene_annotate`'s `read_genes` does not strip headers, so a first-row header would be fed in as a gene ID — inputs should have no header) |
 | `--species / --species_id / --genome_token` | `bnapus` / `3708` / `ZS11.v0` |
 | `--medcpt` | `main/embedding_model/medcpt` |
-| `--use_local_go_db / --use_local_kegg_db` | `true` / None（None 时跟随 GO 开关） |
+| `--use_local_go_db / --use_local_kegg_db` | `true` / None (follows the GO switch when None) |
 | `--significance_threshold_method / --pval_threshold` | `fdr` / `0.05` |
-| rescue 系列 | `rescue_min_positive/negative=8`、`null_permutations=200`、`rescue_random_seed=0`、`rescue_q_threshold=0.05`、`go_rescue_p_adjusted_min/max=0.05/0.25`、`go_rescue_mica_ic_percentile=0.75`、`go_rescue_min_lin_similarity=0.70`、`go_rescue_min_shared_deg=3`、`go_rescue_overlap_q_threshold=0.05`、`go_rescue_min_candidate_coverage=0.50`。**v4 遗留说明**：其中仅 `go_rescue_min_lin_similarity`（语义门控阈值 0.70，参数名是 v4 Lin 法残留——gosim 包完整移植了 IC 法 Resnik/Lin/Rel/Jiang，v5 实际用 Wang）与 `go_rescue_min_shared_deg`(3) 参与 v5 计算，其余参数（含 coverage）不生效、只进缓存签名 |
-| step1 聚类 | `resolution=1.0`、`kappa_edge=0.30`、`q_split_threshold=0.35`、`min_intersection=3`、`max_term_size=2000` |
-| step2 核心 | `kappa_redundant=0.50`、`n_core_max=5` |
-| step3 分批 | `--llm_batch_min_modules/--llm_batch_size/--llm_batch_workers/--llm_dedup_max_rounds` 默认 None（用 agent 内置值：模块数 > 20 才分批、批大小 16、3 workers、去重最多 3 轮） |
-| 3_Gene_annotate 注释目录 | `--gokegg_dir/--gene_info_dir/--id_xref_dir/--species_ref_csv` 默认 `main/species/` 下对应子目录 |
-| 4_Evidence_map | `--sim_threshold`/`--theme_text_mode`/`--theme_conf_mode`/`--context_weight`/`--encoder` 默认 None（用 agent 内置值：`0.60`/`anchors`/`mean`/`0.7`/`auto`）；给 `--experiment_context` 且未显式指定 mode 时 `theme_conf_mode` 自动切 `context`；`--skip_planteome` 关。注意 `--context_weight` 仅写入输出元数据、不参与计算（见阶段 4） |
+| rescue family | `rescue_min_positive/negative=8`, `null_permutations=200`, `rescue_random_seed=0`, `rescue_q_threshold=0.05`, `go_rescue_p_adjusted_min/max=0.05/0.25`, `go_rescue_mica_ic_percentile=0.75`, `go_rescue_min_lin_similarity=0.70`, `go_rescue_min_shared_deg=3`, `go_rescue_overlap_q_threshold=0.05`, `go_rescue_min_candidate_coverage=0.50`. **v4 legacy note**: only `go_rescue_min_lin_similarity` (semantic gating threshold 0.70; the parameter name is a v4 Lin-method leftover — the gosim package fully ports the IC-based Resnik/Lin/Rel/Jiang methods, but v5 actually uses Wang) and `go_rescue_min_shared_deg`(3) participate in the v5 computation; the remaining parameters (including coverage) have no effect and only enter the cache signature |
+| step1 clustering | `resolution=1.0`, `kappa_edge=0.30`, `q_split_threshold=0.35`, `min_intersection=3`, `max_term_size=2000` |
+| step2 core terms | `kappa_redundant=0.50`, `n_core_max=5` |
+| step3 batching | `--llm_batch_min_modules/--llm_batch_size/--llm_batch_workers/--llm_dedup_max_rounds` default to None (agent built-ins: batching only when modules > 20, batch size 16, 3 workers, up to 3 dedup rounds) |
+| 3_Gene_annotate annotation directories | `--gokegg_dir/--gene_info_dir/--id_xref_dir/--species_ref_csv` default to the corresponding subdirectories under `main/species/` |
+| 4_Evidence_map | `--sim_threshold`/`--theme_text_mode`/`--theme_conf_mode`/`--context_weight`/`--encoder` default to None (agent built-ins: `0.60`/`anchors`/`mean`/`0.7`/`auto`); when `--experiment_context` is given and the mode is not explicitly specified, `theme_conf_mode` automatically switches to `context`; `--skip_planteome` is off. Note that `--context_weight` is only written into output metadata and does not participate in computation (see stage 4) |
 
-## 3. 分析步骤详解
+## 3. Step-by-Step Analysis
 
-### 阶段 0：基因解析（调用共享模块）
+### Stage 0: Gene Resolution (shared module)
 
-- `read_genes`：读 CSV（`utf-8-sig`）取每行第一列非空值。
-- `resolve_genes`：按 `(species_id, genome_token)` 精确匹配 `main/species/species_reference_genomes.csv`
-  选参考基因组，定位对应 gokegg 注释宽表。非 NCBI token 直接用分基因组文件并做 isoform 归一化；
-  token=`NCBI` 时走 `GeneIdResolver` 经 `main/species/id_xref/` 交叉表把任意命名空间基因 ID 转到 NCBI gene_id。
+- `read_genes`: reads the CSV (`utf-8-sig`) taking the first non-empty value of each row.
+- `resolve_genes`: matches `main/species/species_reference_genomes.csv` exactly by `(species_id, genome_token)` to
+  select the reference genome and locate the corresponding gokegg annotation wide table. Non-NCBI tokens use the per-subgenome file directly
+  with isoform normalization; when token=`NCBI`, `GeneIdResolver` converts gene IDs from any namespace to NCBI gene_id via the
+  cross-reference tables in `main/species/id_xref/`.
 
-### 阶段 1a：主富集（`run_primary_enrichment` → `enrich.py::Enrich`）
+### Stage 1a: Primary Enrichment (`run_primary_enrichment` → `enrich.py::Enrich`)
 
-**两层缓存**：主富集签名（基因排序列表 + 物种 + 注释文件指纹 + 方法的 sha256）命中则直接读缓存 JSON；
-rescue 签名额外含 GO obo / gene_go / medcpt 资源指纹与全部 rescue 阈值。
+**Two-level cache**: the primary enrichment signature (sorted gene list + species + annotation file fingerprints + method sha256) reads the cached JSON directly on a hit;
+the rescue signature additionally includes the GO obo / gene_go / medcpt resource fingerprints and all rescue thresholds.
 
-**注释准备**：`gokegg_adapter.py` 把 gokegg 宽表（双 schema 自动探测）explode 成 gene_go 与 kegg 两列长表，
-缓存于 `main/species/gokegg/cache/`（cache_key 同时含 species_id 和 genome_token 防跨物种/跨版本冲突）。
+**Annotation preparation**: `gokegg_adapter.py` explodes the gokegg wide table (dual-schema auto-detection) into two long tables, gene_go and kegg,
+cached in `main/species/gokegg/cache/` (the cache_key includes both species_id and genome_token to prevent cross-species/cross-version conflicts).
 
-**GO 富集核心算法**（`main/go_enrich/local_go_enrich.py` → `enrich_core.py`）：
+**GO enrichment core algorithm** (`main/go_enrich/local_go_enrich.py` → `enrich_core.py`):
 
-1. GO DAG 来自 `main/go_graph/go_graph.pkl`（或从 `go-basic.obo` 重建，仅 is_a+part_of 边）；
-2. **真实路径规则传播**：每基因注释沿本体上传至全部祖先 term；
-3. **累积超几何检验** `hypergeom.sf(k-1, N, n, K)`（k=0 不输出），同时算
-   `enrichment_ratio = k/(K·n/N)`；
-4. **多重校正**：`fdr`(BH) / `bonferroni` / `g_SCS`（g:Profiler 2023 算法：解析二分搜索阈值，或
-   经验法 2000 次随机模拟）；
-5. **两阶段驱动 term 过滤（highlight）**（g:Profiler 2023 算法）：阶段 1 按本体父子关系把显著 term
-   组织成连通分量；阶段 2 分量内按 p 升序贪婪搜索——排除已见基因后重算超几何 p，仍 ≤ α 则标 driver
-   （分量内首个 term 无条件标 driver，保证每个分量至少一个 driver）。
+1. The GO DAG comes from `main/go_graph/go_graph.pkl` (or rebuilt from `go-basic.obo`, using only is_a+part_of edges);
+2. **True-path-rule propagation**: each gene's annotations are propagated up the ontology to all ancestor terms;
+3. **Cumulative hypergeometric test** `hypergeom.sf(k-1, N, n, K)` (k=0 not emitted), with
+   `enrichment_ratio = k/(K·n/N)` computed alongside;
+4. **Multiple-testing correction**: `fdr`(BH) / `bonferroni` / `g_SCS` (g:Profiler 2023 algorithm: analytic binary-search threshold, or
+   the empirical method with 2000 random simulations);
+5. **Two-stage driver term filtering (highlight)** (g:Profiler 2023 algorithm): stage 1 groups significant terms into connected components by
+   ontology parent-child relations; stage 2 greedily searches within each component in ascending p order — recomputing the hypergeometric p after
+   excluding already-seen genes; if still ≤ α the term is marked a driver
+   (the first term in each component is unconditionally marked a driver, guaranteeing at least one driver per component).
 
-**KEGG 富集**（`main/go_enrich/local_kegg_enrich.py`）：无本体 → 不传播、不 highlight，同一引擎；KEGG 后端由
-`use_local_kegg_db` 显式决定（在线模式 GO 与 KEGG 均走 g:Profiler 在线）；输出前经 `kegg_names.py`
-调 KEGG REST（`rest.kegg.jp/get/`，批 ≤10 id、持久缓存）把 ko id 解析成通路名（`fetch_kegg_names`
-开关控制，失败回退为 id）。
+**KEGG enrichment** (`main/go_enrich/local_kegg_enrich.py`): no ontology → no propagation, no highlight, same engine; the KEGG backend is decided
+explicitly by `use_local_kegg_db` (in online mode both GO and KEGG go through g:Profiler online); before output, `kegg_names.py`
+calls KEGG REST (`rest.kegg.jp/get/`, batches of ≤10 ids, persistent cache) to resolve ko ids into pathway names (controlled by the
+`fetch_kegg_names` switch, falling back to ids on failure).
 
-**本地后端 `source` 标注口径**：本地 GO 结果按每个 term 的 namespace 逐一标注为 `BP/MF/CC`
-（与 g:Profiler 口径一致，而非统一 "GO"；namespace 为空兜底 "GO"），使下游 kappa 聚类/主题构建在
-本地与在线模式下行为一致。在线后备：`gproflier.py` POST g:Profiler API（`use_local_*=false` 时启用）。
+**Local backend `source` labeling convention**: local GO results are labeled `BP/MF/CC` per term namespace
+(consistent with g:Profiler's convention, rather than a uniform "GO"; empty namespaces fall back to "GO"), so downstream kappa clustering/theme
+building behaves identically in local and online modes. Online fallback: `gproflier.py` POSTs the g:Profiler API (enabled when `use_local_*=false`).
 
-**结果统一**：`Enrich.get_enrich_res()` 把结果统一成 gProfiler 风格字典，拆成五组：
-`go_high`（highlighted）、`go_sig`、`go_nosig`、`kegg_sig`、`kegg_nosig`，并计算富集覆盖率
-（显著 term 覆盖基因数 / 输入基因数）。**MedCPT 编码器**为共享惰性实例（`_encoder()`，batch 64、
-不截断 max_length，全 agent 复用，rescue 复用已加载模型；自带 GO/KEGG 名称预计算缓存
-`go_term_names.npz / kegg_pathway_names.npz / go_term_name_def.npz`，与阶段 4 共用
-`main/species/evidence_embedding_cache/` 目录）。
+**Result unification**: `Enrich.get_enrich_res()` unifies results into a gProfiler-style dictionary, split into five groups:
+`go_high` (highlighted), `go_sig`, `go_nosig`, `kegg_sig`, `kegg_nosig`, and computes the enrichment coverage rate
+(genes covered by significant terms / input gene count). **The MedCPT encoder** is a shared lazy instance (`_encoder()`, batch 64,
+no max_length truncation, reused across the whole agent; rescue reuses the loaded model; it has its own GO/KEGG name precomputed caches
+`go_term_names.npz / kegg_pathway_names.npz / go_term_name_def.npz`, sharing the
+`main/species/evidence_embedding_cache/` directory with stage 4).
 
-**输出**（`<output_name>/BioTheme_Agent/1_Enrich/gokegg/`）：`enrich_rate.csv`、
-`go_highlighted_terms.json`、`go_sig_terms.json`、`go_nonsig_terms.json`、`kegg_sig_terms.json`、
-`kegg_nonsig_terms.json`、`enrichment_cache_manifest.json`。
+**Outputs** (`<output_name>/BioTheme_Agent/1_Enrich/gokegg/`): `enrich_rate.csv`,
+`go_highlighted_terms.json`, `go_sig_terms.json`, `go_nonsig_terms.json`, `kegg_sig_terms.json`,
+`kegg_nonsig_terms.json`, `enrichment_cache_manifest.json`.
 
-### 阶段 1b：定量 rescue（`filter_and_merge_terms` → `rescue.py`，v5 两步级联）
+### Stage 1b: Quantitative Rescue (`filter_and_merge_terms` → `rescue.py`, v5 two-step cascade)
 
-设计锁定阈值（模块常量）：`GO_SIM_CUT=0.70`（clusterProfiler simplify() 冗余阈值）、
-`KEGG_COS_CUT=0.844`（162 条植物通路随机背景 p95）、`KAPPA_CUT=0.35`（DAVID 默认）、`MIN_HITS=3`、
-`MIN_SHARED=3`。
+Locked design thresholds (module constants): `GO_SIM_CUT=0.70` (clusterProfiler simplify() redundancy threshold),
+`KEGG_COS_CUT=0.844` (p95 of a random background over 162 plant pathways), `KAPPA_CUT=0.35` (DAVID default), `MIN_HITS=3`,
+`MIN_SHARED=3`.
 
-- **候选池**：非显著 term 中 `intersection_size ≥ 3` 者；**锚点集** = 显著 term。
-- **GO 语义门控**：按 BP/MF/CC 命名空间分组，候选 × 显著的 **Wang 语义相似度**矩阵
-  （`gosim/wang.py`，GOSemSim Wang 法的 Python 移植：边权 `is_a=0.8, part_of=0.6, other=0.7`
-  （regulates 等其它边），SV 沿 DAG 递减传播；SV 有进程内+磁盘缓存
-  `main/species/wang_sv_cache/`）。相似度 ≥ 0.70 的显著 term 进入该候选的 AnchorSet。
-- **KEGG 语义门控**：MedCPT 文本编码（`"{name}. {description}"`，词库默认
-  `main/go_graph/kegg-filter/kegg_ath.csv`——**拟南芥词库被所有物种复用**，换物种时注意覆盖率）
-  → 余弦相似度 ≥ 0.844。
-- **基因门控**：DAVID kappa 统计量在 **DEG 列表**（非全基因组）上算 2×2 列联表 `κ=(Po-Pe)/(1-Pe)`；
-  仅统计共享基因 ≥3 的配对，取 κ 最大锚点，要求 `κ > 0.35`。
-- **Rescue 不翻转显著性**：通过者保持 `significant: False`，追加 `rescued: True` 与嵌套 rescue 证据
-  （anchor/semantic_similarity/kappa/n_shared_with_anchor/n_new_genes/overlap_ratio 等；kappa 最大
-  锚点平局时按更高语义相似度打破）；分层拒绝原因记入 `candidate_statistics`，漏斗
-  `{pool, semantic, kappa}` 记入 `summary`。
-- **OBO 解析磁盘缓存（`gosim/obo_cache.py`）**：`go-basic.obo` 三种解析产物（networkx DAG /
-  GOMetadata 映射 / gosim Ontology）均为 OBO-only、与数据集无关，按 OBO sha256 键 pickle 到
-  `main/species/obo_cache/<name>_<sha16>.pkl`，命中即 load 不再解析；缓存目录沿父目录向上探测
-  `main/`（同时含 species/ 与 go_graph/ 的目录）定位；损坏（占位/毒化条目、EOFError）或目录重组后
-  旧 pickle 引用已迁移模块路径（ImportError/AttributeError）时自动重建并以当前模块路径覆盖落盘
-  自愈，落盘失败不影响运行。rescue 内部的 OBO/KEGG 词库默认路径也改为相对 `main/` 解析。
+- **Candidate pool**: non-significant terms with `intersection_size ≥ 3`; **anchor set** = significant terms.
+- **GO semantic gating**: grouped by BP/MF/CC namespace, the **Wang semantic similarity** matrix between candidate × significant terms
+  (`gosim/wang.py`, a Python port of GOSemSim's Wang method: edge weights `is_a=0.8, part_of=0.6, other=0.7`
+  (for other edges such as regulates), SV propagated with decay along the DAG; SV has in-process + disk caches in
+  `main/species/wang_sv_cache/`). Significant terms with similarity ≥ 0.70 enter that candidate's AnchorSet.
+- **KEGG semantic gating**: MedCPT text encoding (`"{name}. {description}"`, lexicon default
+  `main/go_graph/kegg-filter/kegg_ath.csv` — **the Arabidopsis lexicon is reused for all species**; watch coverage when switching species)
+  → cosine similarity ≥ 0.844.
+- **Gene gating**: the DAVID kappa statistic is computed on the **DEG list** (not the whole genome) from 2×2 contingency tables `κ=(Po-Pe)/(1-Pe)`;
+  only pairs sharing ≥3 genes are counted, taking the anchor with the largest κ, requiring `κ > 0.35`.
+- **Rescue does not flip significance**: passing terms keep `significant: False`, gaining `rescued: True` and nested rescue evidence
+  (anchor/semantic_similarity/kappa/n_shared_with_anchor/n_new_genes/overlap_ratio etc.; ties on the kappa-max
+  anchor are broken by higher semantic similarity); tiered rejection reasons go into `candidate_statistics`, and the funnel
+  `{pool, semantic, kappa}` goes into `summary`.
+- **OBO parsing disk cache (`gosim/obo_cache.py`)**: the three parse products of `go-basic.obo` (networkx DAG /
+  GOMetadata maps / gosim Ontology) are OBO-only and dataset-independent; keyed by OBO sha256, they are pickled to
+  `main/species/obo_cache/<name>_<sha16>.pkl`; on a hit they are loaded without re-parsing; the cache directory is located by walking up
+  parent directories looking for `main/` (a directory containing both species/ and go_graph/); when corrupted (placeholder/poisoned entries, EOFError)
+  or when old pickles reference module paths moved after a directory reorganization (ImportError/AttributeError), they are automatically rebuilt and
+  overwritten with the current module paths (self-healing); a failed write does not affect the run. The default OBO/KEGG lexicon paths inside rescue are
+  also resolved relative to `main/`.
 
-**输出**（`1_Enrich/rescue_filter/`）：`go_rescue_analysis.json`、`kegg_rescue_analysis.json`、
-`go_sig_nonsig.json`、`kegg_sig_nonsig.json`，以及**关键衔接文件 `go_sig_merged.json` /
-`kegg_sig_merged.json`**（= 全部显著 + rescued 按 `native` 去重合并）。
+**Outputs** (`1_Enrich/rescue_filter/`): `go_rescue_analysis.json`, `kegg_rescue_analysis.json`,
+`go_sig_nonsig.json`, `kegg_sig_nonsig.json`, and the **key hand-off files `go_sig_merged.json` /
+`kegg_sig_merged.json`** (= all significant + rescued merged and deduplicated by `native`).
 
-### 阶段 2 编排（`thememiner_driver.py::run_thememiner`）
+### Stage 2 Orchestration (`thememiner_driver.py::run_thememiner`)
 
-默认直接读 `rescue_filter/{go,kegg}_sig_merged.json`（可用 `--go_terms/--kegg_terms` 覆盖）；两者皆空 →
-返回 `skipped_reason="no_terms"`。运行签名（go/kegg terms 全量 + 输入基因指纹 + effective_config）匹配
-已有 `Thememiner.json` 时缓存命中直接返回。顺序调 step1 → 检查 `_NO_THEMES` 哨兵（term<2 或聚类后
-无有效 module 时 step1 写出，跳过后续）→ step2 → step3，最后原子写 manifest。
+By default reads `rescue_filter/{go,kegg}_sig_merged.json` directly (overridable with `--go_terms/--kegg_terms`); when both are empty →
+returns `skipped_reason="no_terms"`. When the run signature (full go/kegg terms + input gene fingerprint + effective_config) matches an
+existing `Thememiner.json`, the cache hits and it returns immediately. It calls step1 in sequence → checks the `_NO_THEMES` sentinel
+(written by step1 when terms < 2 or no valid module after clustering; subsequent steps are skipped) → step2 → step3, finally writing the manifest atomically.
 
-### Step 1 — kappa 聚类（`step1_kappa_clustering.py`）
+### Step 1 — kappa clustering (`step1_kappa_clustering.py`)
 
-- **输入**：`go_sig_merged.json` + `kegg_sig_merged.json`（显著与 rescued 全部参与）。
-- **`load_terms`**：展平 rescue 字段成统一表（term_id/description/source〔BP/MF/CC/KEGG〕/category/
-  term_size/n_gene/p_value/p_adjusted/significant/rescued/genes）；**确定性平局裁决**——先按
-  `(p_adjusted, term_id)` mergesort 排序再去重（上游 enrich 的行序受 set/dict 迭代顺序影响，
-  不稳定排序会把任意顺序带进 kappa 矩阵列序，而 Louvain(seed 固定) 对节点顺序敏感，会导致模块
-  划分不可复现）。
-- **QC 过滤**（不丢弃只豁免）：`n_gene < 3` 或 `term_size > 2000` 者不参与聚类，聚类后统一归入
-  `M00_unassigned`（带 `exclusion_reason`）。
-- **kappa 矩阵**（全向量化）：背景 N = 所有保留 term 的**基因并集**（"研究基因池"——注意与阶段 1b
-  rescue 的论域 `N=|DEG 输入列表|` **有意不同**：rescue 检验"两 term 在本次差异基因集里是否共富集"，
-  聚类衡量"term 在研究基因池里的共成员模式"，两处口径不可互换）；term×gene 0/1 矩阵乘法得列联表 → κ；
-  对角置 1、对称化消浮点误差。
-- **建图**：`kappa ≥ 0.30` 建边（Metascape 惯例）；最大 κ < 0.30 的孤立 term 进 M00。
-- **社区发现**：`networkx`（≥2.8 内置 `nx.community.louvain_communities`，无需 python-louvain 包）
-  Louvain（`resolution=1.0`, seed=0）；同时做 `RESOLUTION_SCAN=[0.6,0.8,1.0,1.2,1.5,2.0]` 稳定性扫描。
-- **递归细分**：模块 term 数 ≥ `MIN_SPLIT_SIZE(6)` 才尝试；对每个社区子图重跑 Louvain，若子图模块度
-  `Q_sub ≥ 0.35` 且 ≥2 个 size≥3 的子簇则接受拆分并递归（深度 ≤3）；细分碎片（<3 term）不丢弃，
-  按平均 kappa 就近归并。
-- **小簇规则**：Louvain/细分结束后 size < `MIN_MODULE_SIZE(3)` 的簇整体改标 `M00_unassigned`
-  （决定最终模块数与 M00 规模）。
-- **防御**：聚类后无有效 module（term 间 kappa 全 < 建边阈值）→ 写 `_NO_THEMES` 哨兵，
-  `run_thememiner` 检测后跳过 step2/3（返回 `skipped_reason="no_themes"`；调度层不检测该哨兵，
-  后续依赖 `Thememiner.json` 的阶段会因缺输入而失败或跳过）。
-- **模块命名**：按各模块最显著 `p_adjusted` 升序编号 `M01, M02, ...`。
-- **输出**（`2_Themebuild/`）：`01_term_table.csv`（全部 term + module 归属 + 豁免原因）、
-  `01_module_summary.csv`、`01_kappa_matrix.csv.gz`（**step2 复用**）、`01_not_clustered_terms.csv`、
-  `01_resolution_scan.csv`、`01_split_log.csv`、`01_kappa_heatmap.png`。
+- **Inputs**: `go_sig_merged.json` + `kegg_sig_merged.json` (all significant and rescued terms participate).
+- **`load_terms`**: flattens rescue fields into a unified table (term_id/description/source [BP/MF/CC/KEGG]/category/
+  term_size/n_gene/p_value/p_adjusted/significant/rescued/genes); **deterministic tie-breaking** — sorted by
+  `(p_adjusted, term_id)` with mergesort before deduplication (the row order of upstream enrich output is affected by set/dict iteration order;
+  unstable sorting would carry arbitrary order into the kappa matrix column order, and Louvain(fixed seed) is sensitive to node order, which would make
+  the module partition non-reproducible).
+- **QC filtering** (exempted, not discarded): terms with `n_gene < 3` or `term_size > 2000` do not participate in clustering and are uniformly
+  assigned to `M00_unassigned` after clustering (with `exclusion_reason`).
+- **kappa matrix** (fully vectorized): the background N = the **gene union** of all retained terms (the "studied gene pool" — note this is
+  **intentionally different** from the rescue domain in stage 1b where `N=|DEG input list|`: rescue tests "whether two terms are co-enriched in this
+  differential gene set", while clustering measures "terms' co-membership patterns in the studied gene pool"; the two conventions are not interchangeable);
+  the term×gene 0/1 matrix multiplication yields contingency tables → κ;
+  diagonal set to 1, symmetrized to remove floating-point error.
+- **Graph building**: edges at `kappa ≥ 0.30` (Metascape convention); isolated terms whose max κ < 0.30 go to M00.
+- **Community detection**: `networkx` (≥2.8 has built-in `nx.community.louvain_communities`, no python-louvain package needed)
+  Louvain (`resolution=1.0`, seed=0); a stability scan over `RESOLUTION_SCAN=[0.6,0.8,1.0,1.2,1.5,2.0]` is also performed.
+- **Recursive splitting**: attempted only for modules with term count ≥ `MIN_SPLIT_SIZE(6)`; Louvain is re-run on each community subgraph, and the split
+  is accepted and recursed if the subgraph modularity `Q_sub ≥ 0.35` with ≥2 sub-clusters of size ≥3 (depth ≤3); split fragments (<3 terms) are not
+  discarded but merged into the nearest cluster by average kappa.
+- **Small-cluster rule**: after Louvain/splitting, clusters with size < `MIN_MODULE_SIZE(3)` are relabeled `M00_unassigned` as a whole
+  (this determines the final module count and the size of M00).
+- **Defense**: if clustering yields no valid module (all pairwise kappas below the edge threshold) → the `_NO_THEMES` sentinel is written,
+  and `run_thememiner` skips step2/3 after detecting it (returning `skipped_reason="no_themes"`; the scheduling layer does not detect the sentinel;
+  subsequent stages depending on `Thememiner.json` fail or skip for lack of input).
+- **Module naming**: modules are numbered `M01, M02, ...` in ascending order of each module's most significant `p_adjusted`.
+- **Outputs** (`2_Themebuild/`): `01_term_table.csv` (all terms + module assignment + exemption reason),
+  `01_module_summary.csv`, `01_kappa_matrix.csv.gz` (**reused by step2**), `01_not_clustered_terms.csv`,
+  `01_resolution_scan.csv`, `01_split_log.csv`, `01_kappa_heatmap.png`.
 
-### Step 2 — 模块内核心 term 去冗余（`step2_core_terms.py`，方案 2A 贪婪最大独立集）
+### Step 2 — In-Module Core Term Deduplication (`step2_core_terms.py`, scheme 2A greedy maximum independent set)
 
-- **输入**：step1 的 `01_term_table.csv` + `01_kappa_matrix.csv.gz`（复用矩阵，不重算相似度）。
-- **复合打分** `score = -log10(padj) × log2(1 + rel_fold_enrichment)`，其中
-  `rel_fold_enrichment = (n_gene/term_size) / median(n_gene/term_size)`（`SCORE_MODE=composite`，
-  可切 `padj` / `fe`）。只按 padj 排会偏向宽泛 term，只按富集倍数排会偏向小 term。
-- **贪婪最大独立集**：按 score 降序遍历模块内候选，与已入选核心的 kappa `> KAPPA_REDUNDANT(0.50)`
-  则丢弃（记录代表 term 与 kappa），否则收入；至多 `N_CORE_MAX(5)` 个。与 clusterProfiler `simplify()`
-  的局部邻居判定不同，这里保证**核心集内两两 kappa 均低于阈值**（链式 A-B-C 不会同时留下 A 和 C）。
-- **三条规则**：① `CORE_MUST_BE_SIG=True`——核心 term 原则上必须显著，rescued term 只支撑聚类结构、
-  不能代表模块命名主题；仅当模块内一个显著 term 都没有时降级启用 rescued 并打标
-  （`degraded_to_rescued`）。② 复合打分见上。③ 两级阈值有意不同：`kappa≥0.30` 进同一模块（step1）、
-  `kappa>0.50` 才算"同一件事"（本步）。④ `ENSURE_KEGG=True`——模块含显著 KEGG 但核心集没选中时，
-  补一个非冗余的 KEGG 条目（`core_via_kegg_rule`；该补入**不受 `N_CORE_MAX` 限制**，
-  模块可出现第 6 个核心 term）。
-- **输出**（`2_Themebuild/`）：`02_core_terms.csv`（核心 term，含打分/富集倍数/基因）、
-  `02_module_core_summary.csv`（模块 → 一行式汇总，含 `compression` 如 `9->3`）、
-  `02_redundancy_dropped.csv`（被丢弃 term + 代表 term + kappa + `drop_reason`：`redundant` /
-  `not_significant` / `over_n_core_max` / `not_clustered*`，可追溯）。
+- **Inputs**: step1's `01_term_table.csv` + `01_kappa_matrix.csv.gz` (matrix reused; similarities not recomputed).
+- **Composite score** `score = -log10(padj) × log2(1 + rel_fold_enrichment)`, where
+  `rel_fold_enrichment = (n_gene/term_size) / median(n_gene/term_size)` (`SCORE_MODE=composite`,
+  switchable to `padj` / `fe`). Ranking by padj alone biases toward broad terms; ranking by fold enrichment alone biases toward small terms.
+- **Greedy maximum independent set**: candidates within each module are traversed in descending score; any candidate with kappa
+  `> KAPPA_REDUNDANT(0.50)` against an already-selected core term is dropped (the representative term and kappa are recorded), otherwise it is admitted;
+  at most `N_CORE_MAX(5)` terms. Unlike clusterProfiler `simplify()`'s local-neighbor criterion, this guarantees **all pairwise kappas within the
+  core set are below the threshold** (a chain A-B-C will not leave both A and C).
+- **Four rules**: ① `CORE_MUST_BE_SIG=True` — core terms must in principle be significant; rescued terms only support the clustering structure and
+  cannot represent the module's named theme; only when a module has no significant term at all does it degrade to enabling rescued terms, which are flagged
+  (`degraded_to_rescued`). ② Composite scoring as above. ③ The two-level thresholds are intentionally different: `kappa≥0.30` puts terms in the same
+  module (step1), while `kappa>0.50` counts as "the same thing" (this step). ④ `ENSURE_KEGG=True` — when a module contains significant KEGG terms but
+  none was selected into the core set, a non-redundant KEGG term is added (`core_via_kegg_rule`; this addition is **not bound by `N_CORE_MAX`**,
+  so a module can have a 6th core term).
+- **Outputs** (`2_Themebuild/`): `02_core_terms.csv` (core terms, with scores/fold enrichment/genes),
+  `02_module_core_summary.csv` (module → one-line summary, including `compression` such as `9->3`),
+  `02_redundancy_dropped.csv` (dropped terms + representative term + kappa + `drop_reason`: `redundant` /
+  `not_significant` / `over_n_core_max` / `not_clustered*`, fully traceable).
 
-### Step 3 — LLM 主题命名（`step3_llm_theme.py`，方案 3A）
+### Step 3 — LLM Theme Naming (`step3_llm_theme.py`, scheme 3A)
 
-- **输入**：`02_core_terms.csv`（核心 term 的 description + 本体来源；**不送基因、不送 p 值**——
-  喂 p 值会诱导模型写"显著富集于…"这类空话，喂非模式物种基因号没有语义价值）。
-- **调用约定**：GLM OpenAI 兼容接口（`main/.env` 的 `GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME`，
-  可用 `--api_url/--api_key/--model` 覆盖）；`response_format=json_object`，GLM 端点附加
-  `thinking={"type":"disabled"}`（推理模型在重负载下会耗尽 token 截断 JSON）。环境变量
-  `GLM_THINKING` 可切 `disabled`（默认）/`enabled`/`max`（enabled/max 时 budget_tokens=65536、
-  max_tokens=98304，Kimi 态温度强制 1.0，DeepSeek 态 max_tokens=16384）。
-- **一次性提交全部模块**（而非逐个调用——逐个调用时模型看不到其他模块，极易产出近义标签）；
-  强制 JSON 输出，含 `coherent` 出口；只有 ≥2 个核心 term 的模块送 LLM，单核心模块直接沿用
-  term 描述（`label_en=description`、`rationale="single core term, used verbatim"`）。
-- **分批并发**：模块数超过内置阈值（默认 20）时启用分批（内置批大小 16、3 workers、跨批主题名去重
-  最多 3 轮），可用 `--llm_batch_min_modules/--llm_batch_size/--llm_batch_workers/--llm_dedup_max_rounds`
-  覆盖。
-- **无 key 降级**：只写出 `03_llm_prompt.txt` 与 payload 并跳过命名；把模型返回的 JSON 存为
-  `03_module_themes_manual.json` 后重跑即可。
-- **实验上下文是硬编码常量**：USER prompt 里的 `EXPERIMENT_CONTEXT`（当前为油菜 ORA 分析描述）写死在
-  `step3_llm_theme.py`，换物种/实验设计时需改源码——它是标签质量的**最大单一影响因素**。
-- **标签后处理**：`_sentence_case` 把 `label_en` 规范为 sentence case（首词首字母大写），内置约百词的
-  缩写/专有名词白名单（DNA、NAD+、P450、bZIP、ABA、Calvin、pH 等）保护真实大小写。
-- **端点适配**：除 GLM 外自动探测 Kimi（k3/moonshot，温度约束 0.6/1.0）与 DeepSeek（thinking 顶层参数）
-  端点；4 次指数退避重试。
-- **输出**（`2_Themebuild/`）：`03_llm_payload.json` / `03_llm_prompt.txt`（送 LLM 的输入与完整 prompt）、
-  `03_module_themes.csv`（模块主题：中英标签 `label_zh/label_en`、依据 `rationale`、`coherent`）、
-  `03_final_annotated.csv`（核心 term + 主题的最终合并表）。
+- **Input**: `02_core_terms.csv` (core term descriptions + ontology sources; **no genes and no p-values are sent** —
+  feeding p-values induces the model to write empty phrases like "significantly enriched in…", and feeding non-model-species gene IDs has no semantic value).
+- **Calling convention**: GLM OpenAI-compatible interface (`GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME` from `main/.env`,
+  overridable with `--api_url/--api_key/--model`); `response_format=json_object`, with GLM endpoints additionally getting
+  `thinking={"type":"disabled"}` (reasoning models under heavy load can exhaust tokens and truncate the JSON). The environment variable
+  `GLM_THINKING` switches between `disabled` (default)/`enabled`/`max` (enabled/max use budget_tokens=65536 and
+  max_tokens=98304; Kimi mode forces temperature 1.0; DeepSeek mode uses max_tokens=16384).
+- **All modules submitted in one call** (rather than one call each — with per-module calls the model cannot see the other modules and very
+  easily produces near-synonymous labels); JSON output is forced, including a `coherent` exit; only modules with ≥2 core terms go to the LLM;
+  single-core modules reuse the term description directly (`label_en=description`, `rationale="single core term, used verbatim"`).
+- **Batched concurrency**: when the module count exceeds the built-in threshold (default 20), batching kicks in (built-ins: batch size 16, 3 workers, up to 3
+  rounds of cross-batch theme-name deduplication), overridable with
+  `--llm_batch_min_modules/--llm_batch_size/--llm_batch_workers/--llm_dedup_max_rounds`.
+- **No-key degradation**: only `03_llm_prompt.txt` and the payload are written and naming is skipped; save the model-returned JSON as
+  `03_module_themes_manual.json` and rerun to proceed.
+- **The experiment context is a hard-coded constant**: the `EXPERIMENT_CONTEXT` in the USER prompt (currently a rapeseed ORA analysis description) is hard-coded in
+  `step3_llm_theme.py` and must be edited in the source when switching species/experimental designs — it is the **single biggest influence** on label quality.
+- **Label post-processing**: `_sentence_case` normalizes `label_en` to sentence case (first word capitalized), with a built-in whitelist of roughly a hundred
+  abbreviations/proper nouns (DNA, NAD+, P450, bZIP, ABA, Calvin, pH, etc.) protecting their true casing.
+- **Endpoint adaptation**: besides GLM, it auto-detects Kimi (k3/moonshot, temperature constrained to 0.6/1.0) and DeepSeek (thinking as a top-level
+  parameter) endpoints; 4 retries with exponential backoff.
+- **Outputs** (`2_Themebuild/`): `03_llm_payload.json` / `03_llm_prompt.txt` (the input and full prompt sent to the LLM),
+  `03_module_themes.csv` (module themes: Chinese/English labels `label_zh/label_en`, rationale, `coherent`),
+  `03_final_annotated.csv` (the final merged table of core terms + themes).
 
-### 阶段 2 汇总产物（`thememiner_driver.py::run_thememiner` 落盘）
+### Stage 2 Summary Outputs (written by `thememiner_driver.py::run_thememiner`)
 
-- `Thememiner.json`（**唯一权威主题列表**）：每主题 `module_id / theme_name / theme_description /
-  term_ids / kegg_pathways`（`theme_description` 当前**恒为空串**；`M00_unassigned` 及占位主题名
-  不写入），供 BioTheme 阶段 4、GenePrioritizer、Mechanism、Traceviz 共同消费。
-- `thememiner_manifest.json`：运行签名、各步产物路径与配置快照。
+- `Thememiner.json` (**the single authoritative theme list**): per theme `module_id / theme_name / theme_description /
+  term_ids / kegg_pathways` (`theme_description` is currently **always an empty string**; `M00_unassigned` and placeholder theme names
+  are not written), consumed jointly by BioTheme stage 4, GenePrioritizer, Mechanism, and Traceviz.
+- `thememiner_manifest.json`: run signature, per-step output paths, and a configuration snapshot.
 
-### 阶段 3：基因功能注释（`geneprofiler_driver.py` → `gene_annotation.py::GeneProfiler`）
+### Stage 3: Gene Functional Annotation (`geneprofiler_driver.py` → `gene_annotation.py::GeneProfiler`)
 
-- `read_genes` → `resolve_genes`：`ReferenceGenomeResolver`（`main/utils/genome_resolver.py`）按
-  `(species_id, genome_token)` 选参考基因组，返回 `gene_info_path`、`gokegg_csv` 与
-  `gene_id_mapping`（`input_gene / converted_gene / converted / namespace`）。
-- `GeneProfiler.get_uniprot_info()`：以转换后 ID 对输入基因表与 gene-info 注释表执行**左连接**
-  （未命中注释的基因保留、字段留空），输出/去重后把 `Gene ID` **还原为用户原始输入 ID**（避免下游
-  结果改变基因命名空间）；仅保留预定义展示字段 `Function / Family / Domains / Subcellular_location /
-  Gene Ontology / KEGG pathway`（源表不存在的列不补建）。
-- `_attach_kegg_pathways()`：从本地 `species/gokegg/cache/*_kegg_from_gokegg.csv` 读基因→pathway_id
-  映射，通路名经 `fetch_kegg_pathway_names` 解析（本地 JSON 缓存优先、缺失走 KEGG REST），填充
-  "KEGG pathway" 列（仅通路名、`; ` 连接）；任一步失败该列留空，不影响主输出。
-- 缓存策略：driver **不做**"文件存在即跳过"的原始缓存（那会让输入变化后静默复用旧注释）；代码
-  注释把幂等性归属"工具层（geneagent.tools 按参数哈希判定）"，该层不在本仓库内，本项目实际每次重算。
-- **输出**（`3_Gene_annotate/`）：`GeneProfiler.json`（列式 DataFrame 序列化）、
-  `gene_id_conversion_map.csv`（仅当发生 ID 转换时写出：`original_gene_id / converted_gene_id /
-  namespace`）。
+- `read_genes` → `resolve_genes`: `ReferenceGenomeResolver` (`main/utils/genome_resolver.py`) selects the reference genome by
+  `(species_id, genome_token)`, returning `gene_info_path`, `gokegg_csv`, and
+  `gene_id_mapping` (`input_gene / converted_gene / converted / namespace`).
+- `GeneProfiler.get_uniprot_info()`: performs a **left join** between the input gene table and the gene-info annotation table using the converted IDs
+  (genes without annotations are retained with empty fields); after output/dedup, `Gene ID` is **restored to the user's original input ID** (to avoid
+  downstream results changing the gene namespace); only the predefined display columns `Function / Family / Domains / Subcellular_location /
+  Gene Ontology / KEGG pathway` are kept (columns absent from the source table are not created).
+- `_attach_kegg_pathways()`: reads the gene→pathway_id mapping from local `species/gokegg/cache/*_kegg_from_gokegg.csv`; pathway names are
+  resolved via `fetch_kegg_pathway_names` (local JSON cache first, KEGG REST when missing), filling the "KEGG pathway" column (pathway names only,
+  joined by `; `); if any step fails the column is left empty, without affecting the main output.
+- Caching policy: the driver does **not** do the naive "file exists → skip" cache (which would silently reuse old annotations after inputs change); code
+  comments attribute idempotency to "the tool layer (geneagent.tools, judged by argument hash)", which is not in this repository; this project actually
+  recomputes every time.
+- **Outputs** (`3_Gene_annotate/`): `GeneProfiler.json` (columnar DataFrame serialization),
+  `gene_id_conversion_map.csv` (written only when ID conversion occurred: `original_gene_id / converted_gene_id /
+  namespace`).
 
-### 阶段 4：三阶段基因-主题证据映射（`evidence_map.py`，确定性映射 + 语义相似度；LLM 仅 context 置信度模式可选）
+### Stage 4: Three-Stage Gene-Theme Evidence Mapping (`evidence_map.py`, deterministic mapping + semantic similarity; LLM only optional in the context confidence mode)
 
-| 阶段 | 做法 | 输出 |
+| Stage | Method | Output |
 |---|---|---|
-| **Stage1_core_term**（确定性） | 读 `01_term_table.csv`，除 `M00_unassigned` 外各模块的 GO/KEGG term 所对应的基因直接映射到该模块主题。基因置信度 = `clip[0.75, 1.00]( 0.75 + 0.25·raw/(raw+10.0) + min((命中数−1)×0.02, 0.10) )`，其中 `raw = −log10 p_adjusted`（**半饱和式**而非 logistic，`CONF_HALF_SAT=10.0`） | `stage1_core_mappings.json` |
-| **Stage1_unassigned_semantic**（语义补位） | `M00_unassigned` 的 term 基因并集 − 其余模块 term 基因并集 − Stage1_core 已映射基因 = 差异基因；与各主题算语义相似度（用**核心 term 锚点**），分配到最高主题（不设阈值）。按构造与 Stage1_core 不重叠 | `stage1_mappings.json` |
-| **Stage2_semantic_best**（语义映射） | 剩余输入基因与各主题算 MedCPT 语义相似度（`weighted_sim`，用**全量 term 锚点**）；与所有主题的最大相似度 `≥ SIM_THRESHOLD`（默认 0.60）者分配到最高主题，`<` 阈值者丢弃（**灰区基因直接拒绝，不送 LLM**） | `stage2_mappings.json` |
+| **Stage1_core_term** (deterministic) | Reads `01_term_table.csv`; genes of the GO/KEGG terms of each module except `M00_unassigned` are mapped directly to that module's theme. Gene confidence = `clip[0.75, 1.00]( 0.75 + 0.25·raw/(raw+10.0) + min((hits−1)×0.02, 0.10) )`, where `raw = −log10 p_adjusted` (**half-saturation form** rather than logistic, `CONF_HALF_SAT=10.0`) | `stage1_core_mappings.json` |
+| **Stage1_unassigned_semantic** (semantic backfill) | Union of M00_unassigned term genes − union of the other modules' term genes − genes already mapped in Stage1_core = the remaining genes; semantic similarity is computed against each theme (using **core term anchors**) and they are assigned to the highest-scoring theme (no threshold). By construction, non-overlapping with Stage1_core | `stage1_mappings.json` |
+| **Stage2_semantic_best** (semantic mapping) | Remaining input genes get MedCPT semantic similarity against each theme (`weighted_sim`, using **full term anchors**); those whose maximum similarity across all themes is `≥ SIM_THRESHOLD` (default 0.60) are assigned to the highest-scoring theme, those below are discarded (**gray-zone genes are rejected outright, never sent to the LLM**) | `stage2_mappings.json` |
 
-- **两套主题锚点**（勿混）：`Stage1_unassigned` 用**核心 term 锚点**（`02_core_terms.csv` 的
-  term_id→term 名称索引，缺失时回退全部 term 名、再回退 theme_name，summary 记
-  `"anchor":"core_terms"`）；`Stage2` 用**全量锚点**（`THEME_TEXT_MODE="anchors"` 时该主题下所有
-  GO/KEGG term 的功能名，`build_theme_embeddings` 编码）。两套 term 名均来自本体、跨 run 不变，
-  不受 LLM 改写主题名影响（这是稳健性关键）。
-- **`weighted_sim` 计算**（`score_gene_vs_themes`）：基因的 Function 与 Gene Ontology 两个注释
-  视角分别与该主题**全部锚点**算平均余弦，再取视角均值；空视角跳过。
-- **主题置信度两种算法**（`compute_theme_confidence`，`THEME_CONF_MODE`）：
-  - `mean`（默认）：主题内基因置信度均值（同基因多 match 先取最高置信度去重）；
-  - `context`（提供 `--experiment_context` 且未显式指定 mode 时自动启用）：
-    **`conf = 0.1 × core_sim + 0.9 × llm_score`**——
-    `core_sim` = 主题**核心 term 描述**（`02_core_terms.csv` 的 description 列）与实验背景串的
-    MedCPT 平均余弦（原始值）；`llm_score` = LLM 对"核心 term vs 实验背景"的相关性评分 0–1
-    （`compute_theme_llm_relevance`：植物分子生物学家角色，按 1.0=直接核心 / 0.5=部分相关 /
-    0.0=无关 housekeeping 打分，返回 `{"score","reason"}`；temperature=0、6 次指数退避）。
-    无 LLM 凭证时退化为仅 `core_sim`（mode 记 `coreterm(no_llm)`）；无 `core_sim` 时回退 `mean`；
-  - `--context_weight`（默认 0.7）是**遗留参数**：只写进输出的 `theme_confidence_config` 元数据，
-    **不参与计算**（旧公式 `CONTEXT_WEIGHT·cos+(1−W)·均值` 已废弃，勿再引用）。
-- **注释完整度系数**（`get_gene_info_fast`，决定 stage1_unassigned/stage2 输出的 `confidence`
-  数值）：按基因注释完备度分级 `func_go=1.0`（Function+GO 双全）/ `func_only=go_only=0.9` /
-  `planteome=0.85`（仅 Planteome）/ `other_fields=0.8`（仅 Family/Domains/Subcellular）/
-  `empty=0`；`confidence = weighted_sim × coeff`（即 final_score）。
-- **MedCPT 文本哈希缓存**：`MedCPTEncoder.encode` 对每条文本算 `sha256(clean_text)[:16]`，命中
-  `main/species/evidence_embedding_cache/*.npz`（含各物种基因 Function/GO 文本 + GO term 名 +
-  KEGG 通路名向量）即直接复用、跳过模型编码，未命中的才送 MedCPT，两者可混用。**注意**：原先
-  预生成这些缓存的 `build_evidence_embeddings.py` 脚本已不在仓库中——新物种目前无缓存再生成入口，
-  未命中条目会现场编码（结果不变、耗时增加）。`--encoder` 可切 `auto/medcpt/lexical`
-  （`lexical` 为 HashingVectorizer 词面回退，相似度与 MedCPT **不可比**，仅无 GPU 时的降级手段）。
-- **编码参数**：阶段 4 `EMBED_BATCH=32`、`max_length=512` 截断（与 1_Enrich 侧 batch 64、不截断
-  不同——两处编码器行为有意不同）。
-- **Planteome 补注释**（流程最前执行）：已有 `genes_with_planteome_annotations.json`（evidence_agent/
-  或 geneprofiler_agent/ 下；旧文件名 `gene_profiles.json` 也兼容）或 `--skip_planteome` 时跳过；
-  否则读 `GeneProfiler.json`，对
-  **Function 与 Gene Ontology 均为空**的基因查 Planteome API（`browser.planteome.org/api/search/annotation`，
-  rows=3、线程池并发 50、AT 基因号自动尝试加/去 `.1` 后缀变体），`annotation_class_label` 去重后
-  `;` 连接；结果与缓存原子写盘。Stage1_unassigned/Stage2 的基因注释文本即来自该文件（缺失抛
-  `FileNotFoundError`）。
-- **输出**（`4_Evidence_map/`）：`stage1_core_mappings.json`、`stage1_mappings.json`、
-  `stage2_mappings.json`、`final_mapping.json`（基因→主题统一映射，含 `confidence`/`mapping_source`）、
-  `theme_mappings_result.json`（**每主题成员基因**，GenePrioritizer step1 PPI 的直接输入）、
-  `theme_gene_pairs.json`（各主题 `theme_confidence` 与成员对）、`genes_with_planteome_annotations.json`、
-  `planteome_cache.json`。
+- **Two sets of theme anchors** (do not mix): `Stage1_unassigned` uses **core term anchors** (a term_id→term name index from
+  `02_core_terms.csv`, falling back to all term names when missing, then to theme_name; the summary records
+  `"anchor":"core_terms"`); `Stage2` uses **full anchors** (the functional names of all GO/KEGG terms of the theme when
+  `THEME_TEXT_MODE="anchors"`, encoded by `build_theme_embeddings`). Both sets of term names come from the ontology and are invariant across runs,
+  unaffected by LLM-rewritten theme names (a key robustness property).
+- **`weighted_sim` computation** (`score_gene_vs_themes`): the gene's Function and Gene Ontology annotation views are each averaged-cosined
+  against **all anchors** of the theme, then averaged over the views; empty views are skipped.
+- **Two theme-confidence algorithms** (`compute_theme_confidence`, `THEME_CONF_MODE`):
+  - `mean` (default): mean gene confidence within the theme (multi-match genes are deduplicated taking the highest confidence first);
+  - `context` (auto-enabled when `--experiment_context` is provided and the mode is not explicitly specified):
+    **`conf = 0.1 × core_sim + 0.9 × llm_score`** —
+    `core_sim` = MedCPT mean cosine between the theme's **core term descriptions** (the description column of `02_core_terms.csv`) and the
+    experiment background string (raw value); `llm_score` = the LLM's relevance score 0–1 for "core terms vs experiment background"
+    (`compute_theme_llm_relevance`: plant molecular biologist persona, scoring 1.0=directly core / 0.5=partially relevant /
+    0.0=unrelated housekeeping, returning `{"score","reason"}`; temperature=0, 6 retries with exponential backoff).
+    Without LLM credentials it degrades to `core_sim` only (mode recorded as `coreterm(no_llm)`); without `core_sim` it falls back to `mean`;
+  - `--context_weight` (default 0.7) is a **legacy parameter**: it is only written into the output's `theme_confidence_config` metadata and
+    **does not participate in computation** (the old formula `CONTEXT_WEIGHT·cos+(1−W)·mean` is deprecated; do not reference it).
+- **Annotation completeness coefficients** (`get_gene_info_fast`, determining the `confidence` values of stage1_unassigned/stage2 outputs):
+  graded by gene annotation completeness: `func_go=1.0` (both Function+GO present) / `func_only=go_only=0.9` /
+  `planteome=0.85` (Planteome only) / `other_fields=0.8` (Family/Domains/Subcellular only) /
+  `empty=0`; `confidence = weighted_sim × coeff` (i.e. final_score).
+- **MedCPT text-hash cache**: `MedCPTEncoder.encode` computes `sha256(clean_text)[:16]` per text; on a hit in
+  `main/species/evidence_embedding_cache/*.npz` (containing per-species gene Function/GO texts + GO term names +
+  KEGG pathway name embeddings) it is reused directly, skipping model encoding; only misses go to MedCPT, and both paths can be mixed. **Note**: the
+  `build_evidence_embeddings.py` script that originally pre-generated these caches is no longer in the repository — there is currently no entry point to
+  regenerate caches for new species; missed entries are encoded on the fly (same results, more time). `--encoder` switches between `auto/medcpt/lexical`
+  (`lexical` is a HashingVectorizer lexical fallback whose similarities are **not comparable** to MedCPT; a stopgap only when no GPU is available).
+- **Encoding parameters**: stage 4 uses `EMBED_BATCH=32` with `max_length=512` truncation (different from the 1_Enrich side's batch 64 without
+  truncation — the two encoders' behavior intentionally differs).
+- **Planteome annotation backfill** (runs at the very front of the flow): skipped when `genes_with_planteome_annotations.json` already exists (under
+  evidence_agent/ or geneprofiler_agent/; the legacy file name `gene_profiles.json` is also accepted) or with `--skip_planteome`;
+  otherwise it reads `GeneProfiler.json` and, for genes where
+  **both Function and Gene Ontology are empty**, queries the Planteome API (`browser.planteome.org/api/search/annotation`,
+  rows=3, thread pool concurrency 50, AT gene IDs automatically trying suffix-adding/stripping `.1` variants); `annotation_class_label` entries are
+  deduplicated and joined by `;`; results and the cache are written atomically. The gene annotation texts of Stage1_unassigned/Stage2 come from this
+  file (a missing file raises `FileNotFoundError`).
+- **Outputs** (`4_Evidence_map/`): `stage1_core_mappings.json`, `stage1_mappings.json`,
+  `stage2_mappings.json`, `final_mapping.json` (unified gene→theme mapping, with `confidence`/`mapping_source`),
+  `theme_mappings_result.json` (**member genes per theme**, the direct input to GenePrioritizer step1 PPI),
+  `theme_gene_pairs.json` (each theme's `theme_confidence` and member pairs), `genes_with_planteome_annotations.json`,
+  `planteome_cache.json`.
 
-### 已移除的旧流程（不再支持）
+### Removed Legacy Flow (no longer supported)
 
-- 旧 Evidence Agent 走过「Stage1 + Stage2 语义 + **LLM 灰区验证**」四步；灰区 LLM 映射因
-  `temperature=0` 仍逐次抖动（两次接受集合 0 vs 3 完全不一致）已**彻底移除**，Stage2 灰区基因
-  直接拒绝、不送 LLM。旧参数 `--only_llm`、`--batch_size`、`--max_workers` 已删除，不要再传。
-- 旧入口 `run_stage2_evidence_agent(config, stage1_result)` 与 `_ensure_enrich_inputs`
-  （go_highlighted 桥接）也已删除——新流程直接读 `01_term_table.csv`。
-- **更正**：早期版本的本文档曾称 "`--model/--api_url/--api_key` 已删除、evidence 阶段不再用 LLM"——
-  该说法**已过时**：`main()` 现已重新暴露这三个参数（`run_BioTheme_Agent.py` 的 step4 会转发），
-  在 `context` 置信度模式下用于 LLM 主题相关性评分（见上）；三阶段映射与阈值判断本身仍是确定性的。
+- The legacy Evidence Agent went through "Stage1 + Stage2 semantic + **LLM gray-zone validation**" in four steps; gray-zone LLM mapping was
+  **removed entirely** because even with `temperature=0` it still jittered run-to-run (two runs accepted 0 vs 3 genes, completely inconsistent);
+  Stage2 gray-zone genes are now rejected outright, never sent to the LLM. The legacy parameters `--only_llm`, `--batch_size`, `--max_workers` have
+  been deleted; do not pass them.
+- The legacy entry points `run_stage2_evidence_agent(config, stage1_result)` and `_ensure_enrich_inputs`
+  (the go_highlighted bridge) have also been deleted — the new flow reads `01_term_table.csv` directly.
+- **Correction**: an earlier version of this document claimed "`--model/--api_url/--api_key` were removed and the evidence stage no longer uses an LLM" —
+  that claim is **outdated**: `main()` has re-exposed these three parameters (run_BioTheme_Agent.py's step4 forwards them),
+  used for LLM theme relevance scoring in the `context` confidence mode (see above); the three-stage mapping and threshold judgments themselves remain deterministic.
 
 ---
 
-## 4. 数据流总览
+## 4. Data Flow Overview
 
 ```
-输入基因 CSV ──read_genes──> 基因列表
+Input gene CSV ──read_genes──> gene list
    │
-   ├─ 阶段0 resolve_genes（ReferenceGenomeResolver, species_reference_genomes.csv）
-   │     └─ 非 NCBI token: 分基因组 gokegg 宽表
-   │         token=NCBI:   id_xref 交叉表 → NCBI gene_id
+   ├─ Stage0 resolve_genes (ReferenceGenomeResolver, species_reference_genomes.csv)
+   │     └─ non-NCBI token: per-subgenome gokegg wide table
+   │         token=NCBI:   id_xref cross-reference tables → NCBI gene_id
    ↓
-阶段1a 主富集 (enrich.py::Enrich)                         [签名缓存 v2]
-   GO DAG 传播 + 超几何 + 多重校正 + highlight + KEGG REST 通路名
+Stage1a primary enrichment (enrich.py::Enrich)                         [signature cache v2]
+   GO DAG propagation + hypergeometric + multiple-testing correction + highlight + KEGG REST pathway names
    → 1_Enrich/gokegg/{go_sig,go_highlighted,go_nonsig,kegg_sig,kegg_nonsig}_terms.json
    ↓
-阶段1b v5 两步级联 rescue (rescue.py)                     [签名缓存 v4]
-   GO: Wang 语义≥0.70 + kappa>0.35,≥3 shared;  KEGG: MedCPT cos≥0.844 + 同 kappa 门
-   → 1_Enrich/rescue_filter/{go,kegg}_sig_merged.json   ← 阶段 2 的关键输入
+Stage1b v5 two-step cascade rescue (rescue.py)                     [signature cache v4]
+   GO: Wang semantic≥0.70 + kappa>0.35,≥3 shared;  KEGG: MedCPT cos≥0.844 + same kappa gate
+   → 1_Enrich/rescue_filter/{go,kegg}_sig_merged.json   ← the key input to stage 2
    ↓
-阶段2 2_Themebuild (thememiner_driver: step1→step2→step3)  [run 签名 thememiner-run-v3]
-   step1 kappa 聚类 → step2 核心 term → step3 LLM 命名
-   → 2_Themebuild/Thememiner.json  ← 唯一权威主题列表
+Stage2 2_Themebuild (thememiner_driver: step1→step2→step3)  [run signature thememiner-run-v3]
+   step1 kappa clustering → step2 core terms → step3 LLM naming
+   → 2_Themebuild/Thememiner.json  ← the single authoritative theme list
    ↓
-阶段3 3_Gene_annotate (geneprofiler_driver) —— 仅依赖输入基因 + species 注释表
+Stage3 3_Gene_annotate (geneprofiler_driver) —— depends only on input genes + species annotation tables
    → 3_Gene_annotate/GeneProfiler.json (+ gene_id_conversion_map.csv)
    ↓
-阶段4 4_Evidence_map (三阶段确定性映射 + 语义相似度; context 置信度模式可选 LLM)
-   输入: 2_Themebuild/01_term_table.csv + 02_core_terms.csv + Thememiner.json
+Stage4 4_Evidence_map (three-stage deterministic mapping + semantic similarity; optional LLM in the context confidence mode)
+   Inputs: 2_Themebuild/01_term_table.csv + 02_core_terms.csv + Thememiner.json
          + 1_Enrich/gokegg/*.json + 3_Gene_annotate/genes_with_planteome_annotations.json
    → 4_Evidence_map/final_mapping.json + theme_mappings_result.json + theme_gene_pairs.json
 ```
 
-**下游消费**：
+**Downstream consumers**:
 
-- `Thememiner.json` → GenePrioritizer step1（PPI 分组单元）、step2（theme_weight 锚点）、
-  Mechanism（payload 主题名/定义）、Traceviz（主题节点 + GO 聚合权威）；
-- `theme_mappings_result.json` → GenePrioritizer step1（每主题基因全对全 PPI）；
-- `final_mapping.json` → GenePrioritizer step2（证据映射）、Mechanism（mapped_themes）、Traceviz（gene↔theme 对）；
-- `1_Enrich/gokegg/*.json` + `rescue_filter/go_sig_merged.json` → GenePrioritizer step2（term 文件）、
-  Traceviz（GO/KEGG 条目统计索引）、Mechanism（证据图 GO/注释线索）；
-- `3_Gene_annotate/GeneProfiler.json` → Mechanism（节点注释 + regulator flag）、Traceviz（基因证据悬浮窗）；
-- `theme_gene_pairs.json` → GenePrioritizer step2（top-conf 主题标注）、Mechanism（主题置信度阈值建边）、
-  Traceviz（theme_confidence）。
+- `Thememiner.json` → GenePrioritizer step1 (PPI grouping units), step2 (theme_weight anchors),
+  Mechanism (payload theme names/definitions), Traceviz (theme nodes + GO aggregation authority);
+- `theme_mappings_result.json` → GenePrioritizer step1 (all-vs-all per-theme PPI);
+- `final_mapping.json` → GenePrioritizer step2 (evidence mapping), Mechanism (mapped_themes), Traceviz (gene↔theme pairs);
+- `1_Enrich/gokegg/*.json` + `rescue_filter/go_sig_merged.json` → GenePrioritizer step2 (term files),
+  Traceviz (GO/KEGG term statistics index), Mechanism (evidence graph GO/annotation clues);
+- `3_Gene_annotate/GeneProfiler.json` → Mechanism (node annotations + regulator flags), Traceviz (gene evidence tooltips);
+- `theme_gene_pairs.json` → GenePrioritizer step2 (top-conf theme annotations), Mechanism (theme confidence edge threshold),
+  Traceviz (theme_confidence).
 
-**降级链**：无 GO/KEGG 有效 term → `run_thememiner` 返回 `skipped_reason="no_terms"`；
-step1 聚类无有效模块 → 写 `_NO_THEMES` 哨兵、跳过 step2/3（无 `Thememiner.json`，下游依赖主题的
-阶段缺输入即失败/跳过）；无 Planteome → 注释表缺该字段（不报错）；无 LLM key → step3 只写
-prompt（主题名退化）。
+**Degradation chain**: no valid GO/KEGG terms → `run_thememiner` returns `skipped_reason="no_terms"`;
+step1 clustering yields no valid module → the `_NO_THEMES` sentinel is written and step2/3 are skipped (no `Thememiner.json`; downstream
+theme-dependent stages fail/skip for lack of input); no Planteome → the annotation table lacks those fields (no error); no LLM key → step3 writes
+only the prompt (theme names degrade).
 
-## 5. 外部依赖
+## 5. External Dependencies
 
-| 依赖 | 用途 |
+| Dependency | Purpose |
 |---|---|
-| **g:Profiler API**（`use_local_*=false` 时） | 在线 GO/KEGG 富集后端 |
-| **KEGG REST**（`rest.kegg.jp/get/`） | 把 ko id 解析成通路名（持久缓存，失败回退 id） |
-| **Planteome API** | `4_Evidence_map` 补表型注释（有本地 JSON 则跳过） |
-| **GLM LLM API**（`main/.env` 的 `GLM_*`） | step3 主题命名（无 key 时降级只写 prompt）+ step4 `context` 置信度模式的相关性评分（无 key 时退化为仅核心词相似度） |
-| **MedCPT 本地模型**（`main/embedding_model/medcpt`） | KEGG rescue 语义门控、stage1b/4 语义相似度与编码 |
-| **本地物种数据库** `main/species/` | gokegg、gene-info、id_xref、参考基因组表、`obo_cache/`、`evidence_embedding_cache/` |
-| **GO 本体** `main/go_graph/` | `go-basic.obo` / `go_graph.pkl`（GO DAG 与 Wang 相似度） |
-| **Python 库** | `numpy`/`scipy`（超几何）、`networkx` ≥2.8（内置 Louvain 聚类，无需 python-louvain）、`pandas`、`torch`+`transformers`（MedCPT）、`requests`、`python-dotenv` |
-
+| **g:Profiler API** (when `use_local_*=false`) | Online GO/KEGG enrichment backend |
+| **KEGG REST** (`rest.kegg.jp/get/`) | Resolves ko ids into pathway names (persistent cache, id fallback on failure) |
+| **Planteome API** | `4_Evidence_map` phenotype annotation backfill (skipped when a local JSON exists) |
+| **GLM LLM API** (`GLM_*` from `main/.env`) | step3 theme naming (degrades to prompt-only without a key) + step4 relevance scoring in the `context` confidence mode (degrades to core-term similarity only without a key) |
+| **Local MedCPT model** (`main/embedding_model/medcpt`) | KEGG rescue semantic gating, stage1b/4 semantic similarity and encoding |
+| **Local species database** `main/species/` | gokegg, gene-info, id_xref, reference genome table, `obo_cache/`, `evidence_embedding_cache/` |
+| **GO ontology** `main/go_graph/` | `go-basic.obo` / `go_graph.pkl` (GO DAG and Wang similarity) |
+| **Python libraries** | `numpy`/`scipy` (hypergeometric), `networkx` ≥2.8 (built-in Louvain clustering, no python-louvain needed), `pandas`, `torch`+`transformers` (MedCPT), `requests`, `python-dotenv` |

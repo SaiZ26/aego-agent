@@ -1,92 +1,92 @@
-# InputParse_Agent — 输入基因表识别与拆分提取
+# InputParse_Agent — Input Gene Table Detection and Split Extraction
 
-## 1. 整体职责
+## 1. Overall Responsibility
 
-位于流水线最前端（在 BioTheme 之前），解决"输入 CSV 格式各异"的问题：
+Sits at the very front of the pipeline (before BioTheme) and solves the "input CSVs come in many formats" problem:
 
-1. **识别**输入基因表类型：`gene_only` / `de`（含 logFC）/ `expression`（无 logFC 但有表达量列）；
-2. **拆分**出下游各自需要的表并**缓存**在输入文件同目录 `<stem>.parsed/`；
-3. 多列且有数值信号时，**代码检测 + LLM 判断融合**定案；快路径零 LLM 调用。
+1. **Detect** the input gene table type: `gene_only` / `de` (with logFC) / `expression` (no logFC but with expression columns);
+2. **Split** out the tables each downstream consumer needs and **cache** them in `<stem>.parsed/` next to the input file;
+3. When there are multiple columns with numeric signal, a **fused code-detection + LLM judgment** decides; the fast path makes zero LLM calls.
 
-## 2. 判定流程（快路径优先）
+## 2. Detection Flow (Fast Path First)
 
 ```
-读取文件 (utf-8-sig / gbk 回退, 嗅探逗号/制表, 表头判定)
+Read file (utf-8-sig / gbk fallback, sniff comma/tab, header detection)
 │
-├─ 单列 ───────────────────► gene_only (resolution=single_column, 零 LLM)
+├─ Single column ─────────────► gene_only (resolution=single_column, zero LLM)
 │
-├─ 多列但无 logFC / 表达量 ─► gene_only (resolution=no_signal, 零 LLM)
-│                            基因列按表头 gene/gene_id/id/locus 识别, 无命中取第一列
+├─ Multi-column but no logFC / expression ─► gene_only (resolution=no_signal, zero LLM)
+│                            gene column identified by header gene/gene_id/id/locus, first column if no match
 │
-└─ 多列且有数值信号 ───────► detect_by_code (列画像 + 角色识别)
-                            → judge_by_llm (表头 + 画像 + 前 5 行 → 严格 JSON)
-                            → fuse (手动覆盖 > LLM[须过代码校验] > 代码)
+└─ Multi-column with numeric signal ───────► detect_by_code (column profiling + role identification)
+                            → judge_by_llm (header + profile + first 5 rows → strict JSON)
+                            → fuse (manual override > LLM[must pass code validation] > code)
                             → extract
 ```
 
-**融合规则**：LLM 给出的每个列名必须通过代码校验（列存在 + 数字可解析率 ≥ 0.8），非法字段回退代码结果；最终 `input_type` 由融合后的列角色推导（有 logFC → `de`；无 logFC 有表达量 → `expression`；否则 `gene_only`），保证类型与列永远一致。`resolution` 记录：`manual / single_column / no_signal / agree / llm_override / code_only`（LLM 失败/超时/关闭时属于最后一种，**不阻断管线**）。
+**Fusion rules**: every column name proposed by the LLM must pass code validation (column exists + numeric parse rate ≥ 0.8); invalid fields fall back to the code result; the final `input_type` is derived from the fused column roles (has logFC → `de`; no logFC but expression columns → `expression`; otherwise `gene_only`), guaranteeing the type and columns are always consistent. `resolution` records one of: `manual / single_column / no_signal / agree / llm_override / code_only` (the last applies when the LLM fails/times out/is disabled, which **does not block the pipeline**).
 
-## 3. 产物（缓存于输入目录 `<stem>.parsed/`）
+## 3. Outputs (Cached in the Input Directory `<stem>.parsed/`)
 
-| 文件 | 条件 | 内容 |
+| File | Condition | Contents |
 |---|---|---|
-| `genes.csv` | 总是 | 单列 `gene`，去重保序 → BioTheme `--input_genes` |
-| `de_table.csv` | `de` | `gene, logFC, padj?, baseMean?` + 其余统计列原名保留 → GenePrioritizer expression 腿 / Mechanism 方向 |
-| `expression_table.csv` | `expression` | `gene, expression, <其余列原名保留>` → **仅** GenePrioritizer expression 腿（按 `expression` 值绝对大小排名） |
-| `input_profile.json` | 总是 | 源文件 sha256/大小/mtime、规则版本、LLM 模型、代码/LLM/最终三方结果、基因数、上/下调数、产物路径 |
+| `genes.csv` | Always | Single `gene` column, deduplicated preserving order → BioTheme `--input_genes` |
+| `de_table.csv` | `de` | `gene, logFC, padj?, baseMean?` + remaining statistical columns kept under original names → GenePrioritizer expression leg / Mechanism direction |
+| `expression_table.csv` | `expression` | `gene, expression, <remaining columns kept under original names>` → **only** the GenePrioritizer expression leg (ranked by absolute `expression` value) |
+| `input_profile.json` | Always | Source file sha256/size/mtime, rule version, LLM model, code/LLM/final three-way results, gene count, up/down counts, output paths |
 
-缓存键 = 源文件 sha256 + 规则版本 + LLM 模型名 + 手动覆盖参数；`--force` 强制重算。`run_pipeline.py` / runner 会把 manifest 副本发布到 `<output_name>/InputParse_Agent/input_profile.json`，供下游 runner 独立运行时自动发现派生表。
+Cache key = source file sha256 + rule version + LLM model name + manual override parameters; `--force` forces recomputation. `run_pipeline.py` / the runner publish a copy of the manifest to `<output_name>/InputParse_Agent/input_profile.json` so downstream runners can auto-discover the derived tables when run independently.
 
-## 4. 与下游的数据流
+## 4. Data Flow to Downstream Agents
 
 ```
-输入 CSV
+Input CSV
    │
    ▼
 InputParse_Agent ── genes.csv ─────────────────► BioTheme (1_Enrich)
    │
-   ├── de_table.csv ───┬──────────────────────► GenePrioritizer (3_Gene_Rank expression 腿: |logFC| 排名)
-   │                   └──────────────────────► Mechanism (方向判断: logFC 符号 + padj + baseMean 分桶)
+   ├── de_table.csv ───┬──────────────────────► GenePrioritizer (3_Gene_Rank expression leg: |logFC| ranking)
+   │                   └──────────────────────► Mechanism (direction calls: logFC sign + padj + baseMean binning)
    │
-   └── expression_table.csv ──────────────────► GenePrioritizer (3_Gene_Rank expression 腿: |expression| 排名)
-                                                (Mechanism 不消费此表)
+   └── expression_table.csv ──────────────────► GenePrioritizer (3_Gene_Rank expression leg: |expression| ranking)
+                                                (Mechanism does not consume this table)
 ```
 
-`3_Gene_Rank/utils.py` 与 `v2f_io.py` 的 `_fallback_logfc` 在无 logFC 列时回退读规范列 `expression`，`has_de` 标记与输出列名保持不变，下游无需改动。
+When there is no logFC column, `3_Gene_Rank/utils.py` and `_fallback_logfc` in `v2f_io.py` fall back to the canonical `expression` column; the `has_de` flag and output column names stay unchanged, so downstream code needs no modification.
 
-## 5. 入口脚本
+## 5. Entry Script
 
-根目录 `run_InputParse_Agent.py`（薄 CLI 入口，分析函数在同目录核心库）：
+Root-level `run_InputParse_Agent.py` (thin CLI entry; the analysis functions live in the core library in the same directory):
 
 ```bash
 python run_InputParse_Agent.py --input_genes case/data/erfVII_vs_WT_Hypo/erfVII_vs_WT_Hypo.csv
-python run_InputParse_Agent.py --input_genes a.csv --no_llm --force         # 关闭 LLM、强制重算
-python run_InputParse_Agent.py --input_genes a.csv --logfc_col 'xxx_FC'     # 手动覆盖
+python run_InputParse_Agent.py --input_genes a.csv --no_llm --force         # disable LLM, force recompute
+python run_InputParse_Agent.py --input_genes a.csv --logfc_col 'xxx_FC'     # manual override
 python run_InputParse_Agent.py --input_genes a.csv --input_type expression --expr_cols 'TPM,FPKM'
 ```
 
-| 参数 | 默认 | 用途 |
+| Parameter | Default | Purpose |
 |---|---|---|
-| `--input_genes` | 必填 | 输入基因 CSV/TSV |
-| `--out_dir` | `<输入目录>/<stem>.parsed/` | 产物目录 |
-| `--input_type` | 自动 | 手动指定类型 |
-| `--gene_col / --logfc_col / --padj_col / --expr_cols` | 自动 | 手动指定列名（逗号分隔多表达量列） |
-| `--no_llm` | 关 | 关闭 LLM 判断（仅代码规则；快路径本就不调用） |
-| `--api_url / --api_key / --llm_model` | `main/.env` 的 `GLM_*` | LLM 凭证覆盖 |
-| `--force` | 关 | 忽略缓存强制重算 |
-| `--output_name` | 无 | pipeline 传入，发布 manifest 副本 |
+| `--input_genes` | required | Input gene CSV/TSV |
+| `--out_dir` | `<input dir>/<stem>.parsed/` | Output directory |
+| `--input_type` | auto | Manually specify the type |
+| `--gene_col / --logfc_col / --padj_col / --expr_cols` | auto | Manually specify column names (comma-separated for multiple expression columns) |
+| `--no_llm` | off | Disable LLM judgment (code rules only; the fast path never calls it anyway) |
+| `--api_url / --api_key / --llm_model` | `GLM_*` from `main/.env` | LLM credential overrides |
+| `--force` | off | Ignore cache and force recomputation |
+| `--output_name` | none | Passed by the pipeline to publish a manifest copy |
 
-每步打印 `[timing] InputParse_Agent/1_Detect_extract <秒>` 供 pipeline 汇总。
+Each step prints `[timing] InputParse_Agent/1_Detect_extract <seconds>` for pipeline aggregation.
 
-## 6. LLM 与隐私
+## 6. LLM and Privacy
 
-- 凭证来自 `main/.env` 的 `GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME`（或进程环境变量 / CLI 覆盖），`temperature=0`、`response_format=json_object`、关闭 thinking 保证确定性；
-- 判定会向该服务发送：文件名、行数、表头、每列画像（数字率/唯一值数/最多 3 个示例，单元格截断 40 字符）、前 5 行样例、代码检测候选结果；
-- `--no_llm`（pipeline 中为 `--no_input_llm`）可完全关闭；单列/多列无信号两类快路径**从不**调用 LLM；
-- 请求超时 120 秒 × 2 次，任何失败自动降级为代码结果，不阻断分析。
+- Credentials come from `GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME` in `main/.env` (or process environment variables / CLI overrides); `temperature=0`, `response_format=json_object`, and thinking disabled guarantee determinism;
+- The judgment sends to that service: the file name, row count, header, per-column profiles (numeric rate / unique value count / up to 3 examples, cells truncated to 40 characters), the first 5 sample rows, and the code-detection candidate result;
+- `--no_llm` (`--no_input_llm` in the pipeline) can disable it entirely; the two fast paths (single column / multi-column without signal) **never** call the LLM;
+- Request timeout is 120 seconds × 2 attempts; any failure automatically degrades to the code result without blocking the analysis.
 
-## 7. 测试
+## 7. Tests
 
 ```bash
-python -m pytest main/agents/InputParse_Agent/tests -q   # 17 个用例, LLM 用 mock, 不联网
+python -m pytest main/agents/InputParse_Agent/tests -q   # 17 test cases, LLM mocked, no network
 ```

@@ -1,18 +1,20 @@
-"""GO 本体的 OBO 解析、关系表(rel_df)构建与信息量(IC)计算。
+"""OBO parsing, relation table (rel_df) construction, and information content (IC)
+computation for the GO ontology.
 
-对应 GOSemSim:
+Corresponds to GOSemSim:
   - R/utilities.R      (getParents / getAncestors / prepare_relation_df)
-  - R/WangMethod.R     (get_rel_df: 把本体转成 (id, relationship, parent, Ontology) 行表)
-  - R/computeIC.R      (computeIC: 原始 IC = -ln(p), p = cnt/total, cnt=直接+后代传播)
+  - R/WangMethod.R     (get_rel_df: turns the ontology into (id, relationship, parent, Ontology) rows)
+  - R/computeIC.R      (computeIC: raw IC = -ln(p), p = cnt/total, cnt = direct + descendant propagation)
 
-设计目标: 纯标准库, 不依赖 R/Bioconductor。既服务 Wang 法 (parents/rel_df),
-也服务 IC 法 (ancestors / offspring / compute_ic)。
+Design goal: pure standard library, no R/Bioconductor dependency. Serves both
+the Wang method (parents/rel_df) and the IC methods (ancestors / offspring /
+compute_ic).
 """
 
 import math
 from collections import defaultdict
 
-# GO 命名空间短名 -> OBO namespace 字符串
+# GO namespace short name -> OBO namespace string
 NAMESPACE_MAP = {
     "BP": "biological_process",
     "CC": "cellular_component",
@@ -20,7 +22,7 @@ NAMESPACE_MAP = {
 }
 NAMESPACE_REV = {v: k for k, v in NAMESPACE_MAP.items()}
 
-# 各命名空间的根节点 (IC 归一化后设为 0, 对应 C++ normIcMap[root]=0)
+# Root node of each namespace (set to 0 after IC normalization; corresponds to C++ normIcMap[root]=0)
 ROOT_TERM = {
     "BP": "GO:0008150",
     "CC": "GO:0005575",
@@ -29,7 +31,7 @@ ROOT_TERM = {
 
 
 class Ontology:
-    """GO 本体的轻量表示。
+    """Lightweight representation of the GO ontology.
 
     attributes
     ----------
@@ -44,7 +46,7 @@ class Ontology:
         self.parents = {}
         self.alt_ids = {}
 
-    # ---------------------------------------------------------------- 构建
+    # ---------------------------------------------------------------- build
     def add_term(self, term_id, namespace, name="", obsolete=False):
         self.terms.setdefault(
             term_id, {"namespace": namespace, "name": name, "obsolete": obsolete}
@@ -66,9 +68,9 @@ class Ontology:
             return canonical
         return None
 
-    # ------------------------------------------------- 闭包 (祖先/后代)
+    # ------------------------------------------------- Closures (ancestors/offspring)
     def ancestors(self, term_id):
-        """返回 term_id 的全部祖先(含自身)的集合。对应 GOMFANCESTOR 等。"""
+        """Return the set of all ancestors of term_id (including self). Corresponds to GOMFANCESTOR etc."""
         if term_id not in self.terms:
             return set()
         seen = set()
@@ -84,7 +86,7 @@ class Ontology:
         return seen
 
     def offspring(self, term_id):
-        """返回 term_id 的全部后代(含自身)的集合。对应 GOMFOFFSPRING 等。"""
+        """Return the set of all offspring of term_id (including self). Corresponds to GOMFOFFSPRING etc."""
         if not hasattr(self, "_children"):
             self._children = defaultdict(set)
             for child, pmap in self.parents.items():
@@ -103,20 +105,21 @@ class Ontology:
         return seen
 
     def terms_of(self, ont):
-        """返回指定命名空间下的全部 term id。对应 gotbl$Ontology == ont。"""
+        """Return all term ids in the given namespace. Corresponds to gotbl$Ontology == ont."""
         return [
             term_id
             for term_id, info in self.terms.items()
             if info["namespace"] == ont and not info.get("obsolete", False)
         ]
 
-    # ---------------------------------------------------- 关系表 (rel_df)
+    # ---------------------------------------------------- Relation table (rel_df)
     def relation_df(self, ont=None):
-        """构造 (id, relationship, parent, ontology) 行列表。
+        """Build a list of (id, relationship, parent, ontology) rows.
 
-        对应 R 的 get_rel_df(): 取每个 term 的直接 parent 关系。
-        relationship 统一规范为 is_a / part_of / other 三档
-        (其余如 regulates / negatively_regulates 等归为 other, 与 GOSemSim 行为一致)。
+        Corresponds to R's get_rel_df(): takes each term's direct parent relations.
+        Relationships are normalized into is_a / part_of / other
+        (everything else, e.g. regulates / negatively_regulates, becomes other,
+        matching GOSemSim behavior).
         """
         rows = []
         for term_id, pmap in self.parents.items():
@@ -131,14 +134,15 @@ class Ontology:
                 rows.append((term_id, rel_norm, parent_id, ns))
         return rows
 
-    # ---------------------------------------------------------- OBO 解析
-    _OBO_INPROC: dict = {}  # abspath -> Ontology; gosim.godata 按 ns 重复调用时进程内去重
+    # ---------------------------------------------------------- OBO parsing
+    _OBO_INPROC: dict = {}  # abspath -> Ontology; de-duplicates repeated per-ns calls of gosim.godata in-process
 
     @classmethod
     def from_obo(cls, path):
-        """解析标准 GO OBO 文件 (go-basic.obo 等)。
+        """Parse a standard GO OBO file (go-basic.obo etc.).
 
-        结果按 OBO sha256 磁盘缓存 + 进程内缓存 (gosim.godata 对 BP/MF/CC 重复调用只解析一次)。
+        Results are cached on disk by OBO sha256 + in-process (gosim.godata's
+        repeated calls for BP/MF/CC parse only once).
         """
         import os as _os
         apath = _os.path.abspath(str(path))
@@ -152,7 +156,7 @@ class Ontology:
 
     @classmethod
     def _parse_obo(cls, path):
-        """实际 OBO 解析 (原 from_obo 主体)。"""
+        """Actual OBO parsing (the original from_obo body)."""
         ont = cls()
         cur = None
         cur_id = None
@@ -191,12 +195,12 @@ class Ontology:
                 elif key == "namespace":
                     cur_ns = NAMESPACE_REV.get(val, val)
                 elif key == "is_a":
-                    # 形如: GO:0008150 ! biological_process
+                    # e.g.: GO:0008150 ! biological_process
                     pid = val.split(" ")[0].split("!")[0].strip()
                     if cur_id and pid:
                         ont.add_parent(cur_id, pid, "is_a")
                 elif key == "relationship":
-                    # 形如: part_of GO:0008150 ! biological_process
+                    # e.g.: part_of GO:0008150 ! biological_process
                     parts = val.split("!")
                     rel_and_pid = parts[0].strip().split()
                     if len(rel_and_pid) >= 2:
@@ -214,12 +218,12 @@ class Ontology:
 
 
 def _normalize_relation(rel):
-    """把 OBO 关系规范为 is_a / part_of / other 三档。
+    """Normalize an OBO relation into is_a / part_of / other.
 
-    对应 WangMethod.R getSV 内的关系名归一化:
+    Corresponds to the relation-name normalization inside WangMethod.R getSV:
       "isa" / "is a" -> "is_a"
       "part of"      -> "part_of"
-      其余           -> "other"
+      anything else  -> "other"
     """
     r = rel.strip().lower()
     if r in ("is_a", "isa", "is a"):
@@ -230,13 +234,13 @@ def _normalize_relation(rel):
 
 
 def build_rel_df(ontology, ont=None):
-    """构造 Wang 法所需的 rel_df (等价于 R 的 get_rel_df / ensure_gotbl_cached)。
+    """Build the rel_df required by the Wang method (equivalent to R's get_rel_df / ensure_gotbl_cached).
 
     Parameters
     ----------
     ontology : Ontology
     ont : str or None
-        命名空间 ("BP"/"CC"/"MF")。为 None 时包含全部命名空间。
+        Namespace ("BP"/"CC"/"MF"). None includes all namespaces.
 
     Returns
     -------
@@ -245,32 +249,36 @@ def build_rel_df(ontology, ont=None):
     return ontology.relation_df(ont=ont)
 
 
-# ----------------------------------------------------------- IC 计算
+# ----------------------------------------------------------- IC computation
 def compute_ic(ontology, annotations, ont):
-    """计算 GO 术语的信息量(Information Content)。
+    """Compute the information content (IC) of GO terms.
 
-    对应 GOSemSim computeIC():
-      - goAnno$GO 展开为频率表 gocount(直接注释数)
-      - 每个 term 的计数 = 直接计数 + 所有后代(descendants)直接计数之和 (后代传播)
+    Corresponds to GOSemSim computeIC():
+      - goAnno$GO is expanded into the frequency table gocount (direct annotation counts)
+      - each term's count = direct count + sum of direct counts over all descendants
+        (descendant propagation)
       - p = cnt / sum(gocount)
-      - IC = -log(p)   (自然对数)
+      - IC = -log(p)   (natural logarithm)
 
     Parameters
     ----------
     ontology : Ontology
     annotations : iterable of term_id
-        扁平的注释术语列表(每个基因-术语对一条, 与 R 的 goAnno$GO 一致)。
-        注意: 这里不做祖先传播, 传播由后代计数完成(与 GOSemSim 一致)。
+        Flat list of annotated terms (one entry per gene-term pair, matching
+        R's goAnno$GO).
+        Note: no ancestor propagation is done here; propagation is handled by
+        descendant counting (consistent with GOSemSim).
     ont : str
-        命名空间 "BP"/"CC"/"MF"
+        Namespace "BP"/"CC"/"MF"
 
     Returns
     -------
-    dict : term_id -> IC (float; 未注释/无后代传播计数的 term 为 math.inf)
+    dict : term_id -> IC (float; unannotated terms with no propagated descendant
+        counts are math.inf)
     """
     goids = set(ontology.terms_of(ont))
 
-    # 直接计数
+    # Direct counts
     gocount = defaultdict(int)
     for t in annotations:
         if t in goids:
@@ -278,10 +286,11 @@ def compute_ic(ontology, annotations, ont):
 
     total = sum(gocount.values())
     if total == 0:
-        # 没有任何注释, IC 无法定义 (对应 R 中的 Inf, C++ 中跳过)
+        # No annotations at all; IC is undefined (Inf in R, skipped in C++)
         return {t: math.inf for t in goids}
 
-    # 后代索引: term -> 后代中属于本命名空间的 term id 列表(不含自身)
+    # Offspring index: term -> list of term ids among its offspring that belong to
+    # this namespace (excluding self)
     offspring_idx = {}
     for t in goids:
         off = ontology.offspring(t) & goids

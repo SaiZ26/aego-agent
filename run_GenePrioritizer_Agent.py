@@ -2,37 +2,41 @@
 # -*- coding: utf-8 -*-
 r"""Run the GenePrioritizer Agent (3 ordered steps) independently.
 
-运行重组后的 main/agents/GenePrioritizer_Agent/ 下按序编号的 3 个步骤子目录
-（各步骤的编排驱动与分析函数同目录存放，如 1_Gene_PPI/run_theme_ppi.py +
-build_ppi_features.py；基因注释与证据映射两步已并入 BioTheme_Agent，由
-run_BioTheme_Agent.py 编排）：
+Runs the three sequentially numbered step subdirectories under the refactored
+main/agents/GenePrioritizer_Agent/ (each step's orchestration driver and analysis
+functions live in the same directory, e.g. 1_Gene_PPI/run_theme_ppi.py +
+build_ppi_features.py; gene annotation and evidence mapping were merged into
+BioTheme_Agent, orchestrated by run_BioTheme_Agent.py):
 
-    1_Gene_PPI        外部 PPI API 全对全预测 + 特征压缩
-    2_Gene_evidence   确定性两因子打分 (原 Geneprioritizer)
-    3_Gene_Rank       RRA 多信号排序 (DE 表/网络边表缺失时自动降级为可用信号子集)
+    1_Gene_PPI        external PPI API all-pairs prediction + feature compression
+    2_Gene_evidence   deterministic two-factor scoring (formerly Geneprioritizer)
+    3_Gene_Rank       RRA multi-signal ranking (degrades automatically to the available signal subset when DE/network edge tables are missing)
 
-用法（默认即本项目当前任务）:
+Usage (defaults match the current task of this project):
     python run_GenePrioritizer_Agent.py
-    # 等价于
+    # equivalent to
     python run_GenePrioritizer_Agent.py \
       --background input-clean-new/background.yaml \
       --output_name out/new \
       --species_id 3708 --genome_token ZS11.v0 --species bnapus
 
-输出布局 (镜像 main/agents/ 的 <Agent>/<步骤> 目录):
+Output layout (mirrors the <Agent>/<step> directories of main/agents/):
     <output_name>/BioTheme_Agent/{1_Enrich, 2_Themebuild, 3_Gene_annotate,
-        4_Evidence_map}/                              (run_BioTheme_Agent.py 产出)
+        4_Evidence_map}/                              (produced by run_BioTheme_Agent.py)
     <output_name>/GenePrioritizer_Agent/{1_Gene_PPI, 2_Gene_evidence,
         3_Gene_Rank}/
-agent 代码内部仍按旧目录名 (evidence_agent/ 等) 读写且互相衔接，故运行期
-先 _adopt_legacy_layout 搬回旧名落盘，结束后 _publish_agent_layout 统一发布。
+The agent code internally still reads/writes the old directory names (evidence_agent/
+etc.) and chains across steps by the old names, so at runtime _adopt_legacy_layout
+first moves results back to the old names, and after finishing _publish_agent_layout
+publishes everything uniformly.
 
-前置条件: <output_name> 下需已有 BioTheme_Agent 的输出 (新布局 BioTheme_Agent/
-或旧名 thememiner_agent/ + enrich_agent/ 皆可，运行前会自动归位)，可先运行
-run_BioTheme_Agent.py 生成。
+Prerequisites: BioTheme_Agent output must already exist under <output_name> (either
+the new BioTheme_Agent/ layout or the legacy thememiner_agent/ + enrich_agent/
+names; automatically relocated before running); run run_BioTheme_Agent.py first to
+produce it.
 
-LLM 配置从 main/.env 读取 (GLM_* / BASE_URL / API_KEY / MODEL)，
-可用 --api_url / --api_key / --model 覆盖。
+LLM configuration is read from main/.env (GLM_* / BASE_URL / API_KEY / MODEL),
+overridable via --api_url / --api_key / --model.
 """
 
 from __future__ import annotations
@@ -47,18 +51,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-# 避免 numpy(MKL)+torch 的 OpenMP duplicate-lib 崩溃；须在 import torch 之前设置。
+# Avoid the OpenMP duplicate-lib crash from numpy(MKL)+torch; must be set before importing torch.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 ROOT_DIR = Path(__file__).resolve().parent
 MAIN_DIR = ROOT_DIR / "main"
 AGENT_DIR = MAIN_DIR / "agents" / "GenePrioritizer_Agent"
-# 步骤模块依赖 main/ 下的 go_enrich 等;
-# genome_resolver.py 现位于 main/utils/ (顶层 `from genome_resolver import ...` 兼容)
+# step modules depend on go_enrich etc. under main/;
+# genome_resolver.py now lives in main/utils/ (top-level `from genome_resolver import ...` stays compatible)
 sys.path.insert(0, str(MAIN_DIR))
 sys.path.insert(0, str(MAIN_DIR / "utils"))
 
-# Windows 控制台默认 GBK，中文/emoji 打印会触发 UnicodeEncodeError；统一成 UTF-8。
+# Windows consoles default to GBK; printing Chinese/emoji triggers UnicodeEncodeError; force UTF-8.
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")
@@ -71,33 +75,36 @@ load_dotenv(MAIN_DIR / ".env")
 
 
 def _env(key: str, default: str = "") -> str:
-    """读取 main/.env 配置项（兼容带引号/首尾空白）。"""
+    """Read a main/.env config entry (tolerates surrounding quotes/whitespace)."""
     val = os.environ.get(key)
     return val.strip().strip('"').strip("'") if val else default
 
 
 def _load_step_module(step_dir: str, filename: str, module_name: str):
-    """按路径加载步骤模块（目录名以数字开头，无法用 import 语句书写）。"""
+    """Load a step module by path (directory names start with digits and cannot be written in import statements)."""
     path = AGENT_DIR / step_dir / filename
     if not path.exists():
-        raise FileNotFoundError(f"GenePrioritizer Agent 步骤模块不存在: {path}")
+        raise FileNotFoundError(f"GenePrioritizer Agent step module not found: {path}")
     spec = importlib.util.spec_from_file_location(module_name, path)
     module = importlib.util.module_from_spec(spec)
-    # 先注册再 exec: 模块体内 dataclass 等机制会经 sys.modules[__name__] 解析注解
+    # register before exec: mechanisms like dataclasses inside the module resolve annotations via sys.modules[__name__]
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
 
 
 # =========================================================
-# 输出目录布局: 旧目录名 <-> 镜像 main/agents/ 的 <Agent>/<步骤> 新布局
+# Output directory layout: old names <-> new <Agent>/<step> layout mirroring main/agents/
 # =========================================================
-# agent 代码内部写死旧目录名 (evidence_agent/ 等) 且跨步骤按旧名互相衔接读取，
-# 不改动它们: 运行期先用旧名落盘，结束后统一搬进新布局，下次运行前再搬回。
-# BioTheme 各步 (enrich/thememiner/geneprofiler/evidence) 的映射也列在此处:
-# 本 agent 读取其产物时需先收编回旧名。
+# The agent code hard-codes the old directory names (evidence_agent/ etc.)
+# internally and chains across steps reading by the old names; we do not modify
+# them: results are written under the old names at runtime, then moved into the
+# new layout after finishing, and moved back before the next run.
+# The BioTheme step mappings (enrich/thememiner/geneprofiler/evidence) are also
+# listed here: this agent must adopt them back to the old names before reading
+# their artifacts.
 _STEP_DIR_MAP: list[tuple[str, str]] = [
-    # (旧相对路径,                        新相对路径)
+    # (old relative path,                          new relative path)
     ("enrich_agent", "BioTheme_Agent/1_Enrich"),
     ("thememiner_agent", "BioTheme_Agent/2_Themebuild"),
     ("evidence_agent", "BioTheme_Agent/4_Evidence_map"),
@@ -108,7 +115,7 @@ _STEP_DIR_MAP: list[tuple[str, str]] = [
 
 
 def _move_merge(src: Path, dst: Path) -> None:
-    """把 src 移到 dst; dst 已存在则逐项合并, 同名以 src (新结果) 为准。"""
+    """Move src to dst; if dst already exists, merge item by item, with src (the newer result) winning on name clashes."""
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
@@ -123,34 +130,37 @@ def _move_merge(src: Path, dst: Path) -> None:
 
 
 def _adopt_legacy_layout(output_base: Path) -> None:
-    """运行前: 新布局已有结果而旧名缺失时搬回旧名 (agent 只认旧名, 供续跑/衔接)。
+    """Before running: when the new layout has results but the old names are missing, move them back (the agent only recognizes old names, enabling resume/chaining).
 
-    外层目录先恢复 (evidence_agent 先于其内的 ppi_api)，故按路径层数升序。"""
+    Outer directories are restored first (evidence_agent before its inner
+    ppi_api), hence sorted by path depth ascending."""
     for legacy_rel, new_rel in sorted(_STEP_DIR_MAP, key=lambda p: p[0].count("/")):
         legacy, new = output_base / legacy_rel, output_base / new_rel
         if new.is_dir() and not legacy.exists():
             _move_merge(new, legacy)
-            print(f"[layout] 收编 {new_rel} -> {legacy_rel} (运行期兼容旧目录名)")
+            print(f"[layout] adopted {new_rel} -> {legacy_rel} (old directory names during runtime)")
 
 
 def _publish_agent_layout(output_base: Path) -> None:
-    """运行后: 把旧名结果发布到镜像 main/agents/ 的 <Agent>/<步骤> 新布局。
+    """After running: publish old-name results to the new <Agent>/<step> layout mirroring main/agents/.
 
-    嵌套的 ppi_api 先移出再移外层 evidence_agent，故按路径层数降序。"""
+    The nested ppi_api is moved out first, then the outer evidence_agent, hence
+    sorted by path depth descending."""
     for legacy_rel, new_rel in sorted(_STEP_DIR_MAP, key=lambda p: -p[0].count("/")):
         legacy = output_base / legacy_rel
         if legacy.exists():
             _move_merge(legacy, output_base / new_rel)
-            print(f"[layout] 发布 {legacy_rel} -> {new_rel}")
+            print(f"[layout] published {legacy_rel} -> {new_rel}")
 
 
 # =========================================================
-# Step 1: 1_Gene_PPI — 外部 PPI API 预测 + 每基因特征压缩
+# Step 1: 1_Gene_PPI — external PPI API prediction + per-gene feature compression
 # =========================================================
 def step1_gene_ppi(config: dict[str, Any]) -> dict[str, Any]:
-    """run_theme_ppi.py 对每个主题的 mapped gene 全对全预测（脚本自带
-    checkpoint 续跑），build_ppi_features.py 把边表压缩为 ppi_gene_features.json。
-    走外部 PPI API，主题多时耗时以小时计，可用 --skip_ppi 跳过。"""
+    """run_theme_ppi.py runs all-pairs prediction over each theme's mapped genes (the script
+    supports checkpoint-based resume), and build_ppi_features.py compresses the edge table
+    into ppi_gene_features.json. Uses the external PPI API; with many themes this takes
+    hours — use --skip_ppi to skip."""
     output_base = config["output_name"]
     ppi_scripts = AGENT_DIR / "1_Gene_PPI"
 
@@ -184,25 +194,25 @@ def step1_gene_ppi(config: dict[str, Any]) -> dict[str, Any]:
 
 
 # =========================================================
-# Step 2: 2_Gene_evidence — 确定性两因子打分
+# Step 2: 2_Gene_evidence — deterministic two-factor scoring
 # =========================================================
 def _check_background(config: dict[str, Any]) -> Path | None:
-    """前置检查: 表型背景文件是否存在。
+    """Pre-check: whether the phenotype background file exists.
 
-    存在 → 两因子打分 (gene_relevance + theme_evidence);
-    缺失 → 不传 --background, agent 降级为只生成 theme_evidence 打分。"""
+    Present → two-factor scoring (gene_relevance + theme_evidence);
+    missing → --background is not passed, and the agent degrades to theme_evidence-only scoring."""
     background = config.get("background")
     if background and Path(background).is_file():
         return Path(background)
-    print(f"[2_Gene_evidence] 前置检查: 背景表型文件不存在 ({background or '未指定'})")
-    print("                   → 降级模式: 只生成 theme 打分 (theme_evidence), "
-          "gene_relevance 不参与")
+    print(f"[2_Gene_evidence] pre-check: background phenotype file does not exist ({background or 'not specified'})")
+    print("                   → degraded mode: only theme scoring is generated (theme_evidence), "
+          "gene_relevance is not included")
     return None
 
 
 def step2_gene_evidence(config: dict[str, Any]) -> dict[str, Any]:
-    """复用 agent 自身 argparse + run()（与原 run_geneprioritizer.py 同款）。
-    默认 --no_reason（纯确定性排名）；--reason 开启需 LLM 凭证。"""
+    """Reuse the agent's own argparse + run() (same as the original run_geneprioritizer.py).
+    Defaults to --no_reason (purely deterministic ranking); --reason requires LLM credentials."""
     output_base = config["output_name"]
     ag = _load_step_module("2_Gene_evidence", "evidence_score.py", "evidence_score_impl")
 
@@ -214,7 +224,7 @@ def step2_gene_evidence(config: dict[str, Any]) -> dict[str, Any]:
     background = _check_background(config)
     if background is not None:
         argv += ["--background", str(background)]
-    # 基因注释 embedding 缓存: 命中即跳过 MedCPT 编码 (不改打分)
+    # gene annotation embedding cache: a hit skips MedCPT encoding (scoring unchanged)
     cache_dir = MAIN_DIR / "species" / "gene_rank_embedding_cache"
     gene_emb_cache = config.get("gene_emb_cache")
     if not gene_emb_cache:
@@ -226,13 +236,13 @@ def step2_gene_evidence(config: dict[str, Any]) -> dict[str, Any]:
     if gene_emb_cache:
         argv += ["--gene_emb_cache", str(gene_emb_cache)]
 
-    # LLM 推荐理由: 默认跳过; --reason 开启时凭证走 CLI > main/.env 的 GLM_*
+    # LLM recommendation rationale: skipped by default; when --reason is on, credentials go CLI > GLM_* in main/.env
     if config.get("reason"):
         api_url = config.get("api_url") or _env("GLM_BASE_URL") or _env("BASE_URL")
         api_key = config.get("api_key") or _env("GLM_API_KEY") or _env("API_KEY")
         reason_model = config.get("reason_model") or _env("GLM_MODEL_NAME") or _env("MODEL")
         if not (api_url and api_key and reason_model):
-            raise RuntimeError("开启 --reason 需配置 LLM 凭证，请在 main/.env 设置 GLM_* 变量")
+            raise RuntimeError("--reason requires LLM credentials; set the GLM_* variables in main/.env")
         argv += ["--api_url", api_url, "--api_key", api_key, "--reason_model", reason_model]
     else:
         argv.append("--no_reason")
@@ -245,14 +255,15 @@ def step2_gene_evidence(config: dict[str, Any]) -> dict[str, Any]:
 
 
 # =========================================================
-# Step 3: 3_Gene_Rank — RRA 多信号排序 (scheme 3)
+# Step 3: 3_Gene_Rank — RRA multi-signal ranking (scheme 3)
 # =========================================================
 def _manifest_signal_tables(output_base: Path) -> tuple[Path | None, Path | None]:
-    """读取 InputParse_Agent manifest (新/旧布局), 返回 (de_table, expression_table)。
+    """Read the InputParse_Agent manifest (new/old layouts), returning (de_table, expression_table).
 
-    runner 独立运行时由 run_pipeline 把 manifest 副本发布到
-    <output_name>/InputParse_Agent/input_profile.json; 直接调用时也可指向
-    输入目录下的 <stem>.parsed/input_profile.json (从 manifest 的 genes_csv 定位)。
+    When the runner executes standalone, run_pipeline publishes a manifest copy to
+    <output_name>/InputParse_Agent/input_profile.json; on direct invocation it can
+    also point to <stem>.parsed/input_profile.json under the input directory
+    (located via the manifest's genes_csv).
     """
     candidates = [Path(output_base) / "InputParse_Agent" / "input_profile.json"]
     genes_csv = Path(output_base) / "InputParse_Agent" / "genes.csv"
@@ -274,22 +285,23 @@ def _manifest_signal_tables(output_base: Path) -> tuple[Path | None, Path | None
 
 
 def _resolve_de_table(config: dict[str, Any], output_base: Path) -> Path | None:
-    """前置检查: DE 差异基因分析结果 (含 logFC) / InputParse 表达量表。
+    """Pre-check: DE differential analysis results (with logFC) / InputParse expression table.
 
-    查找顺序: --de_table 显式指定 (不存在视同缺失) > InputParse_Agent manifest
-    的 de_table > 其 expression_table (无 logFC, 按 expression 列排名) >
-    项目默认 input-clean-new/merged_DE_results_final_DEG.csv > 旧布局候选。
-    缺失 → expression 腿不参与 RRA。"""
+    Search order: explicit --de_table (missing treated as absent) > the manifest's
+    de_table from InputParse_Agent > its expression_table (no logFC, ranked by the
+    expression column) > project default input-clean-new/merged_DE_results_final_DEG.csv >
+    legacy-layout candidates.
+    Missing → the expression leg does not participate in RRA."""
     if config.get("de_table") is not None:
-        # 显式指定: 非空用该路径; 空串 "" 表示显式禁用表达腿
+        # explicit: use the path when non-empty; an empty string "" means explicitly disabling the expression leg
         path = Path(config["de_table"])
         return path if path.is_file() else None
     de_from_manifest, expr_from_manifest = _manifest_signal_tables(output_base)
     if de_from_manifest is not None:
         return de_from_manifest
     if expr_from_manifest is not None:
-        print("[3_Gene_Rank] InputParse_Agent 提供表达量表 (无 logFC, "
-              "按 expression 列排名) → expression 腿参与 RRA")
+        print("[3_Gene_Rank] InputParse_Agent provides an expression table (no logFC, "
+              "ranked by the expression column) → the expression leg participates in RRA")
         return expr_from_manifest
     candidates = [ROOT_DIR / "input-clean-new" / "merged_DE_results_final_DEG.csv"]
     for rel in ("merged_DE_results_final_DEG.csv", "merged_M_N_vs_CK_final_DEG.csv"):
@@ -298,10 +310,10 @@ def _resolve_de_table(config: dict[str, Any], output_base: Path) -> Path | None:
 
 
 def _resolve_network(config: dict[str, Any], output_base: Path) -> Path | None:
-    """前置检查: 网络边表 (network 腿来源, 优先用 step1 的 PPI 边表)。
+    """Pre-check: network edge table (source of the network leg; prefers step1's PPI edge table).
 
-    查找顺序: --network 显式指定 > step1 PPI 聚合边表 (all_themes) >
-    旧布局 directed_network*.tsv 候选。缺失 → network 腿不参与 RRA。"""
+    Search order: explicit --network > step1 aggregated PPI edge table (all_themes) >
+    legacy-layout directed_network*.tsv candidates. Missing → the network leg does not participate in RRA."""
     if config.get("network"):
         path = Path(config["network"])
         return path if path.is_file() else None
@@ -322,37 +334,37 @@ def _resolve_network(config: dict[str, Any], output_base: Path) -> Path | None:
 
 
 def step3_gene_rank(config: dict[str, Any]) -> dict[str, Any]:
-    """网络度排序 + 证据/网络/表达 RRA 聚合 (可用腿动态组合)。
+    """Network-degree ranking + RRA aggregation of evidence/network/expression (legs combined dynamically).
 
-    前置检查: gene_rank.json (step2 产物) 必需; DE 差异表缺失 → 只用
-    ppi(network)+evidence 打分; 网络边表也缺失 → 仅 evidence 腿。"""
+    Pre-check: gene_rank.json (step2 output) is required; a missing DE table → only
+    ppi(network)+evidence scores are used; a missing network edge table → evidence leg only."""
     output_base = Path(config["output_name"])
     rank_json = output_base / "geneprioritizer_agent" / "gene_rank.json"
     if not rank_json.is_file():
-        # 直接调用 step3 (未经 main 的 _adopt_legacy_layout) 时从新布局取回
+        # step3 called directly (bypassing main's _adopt_legacy_layout): fetch from the new layout
         new_json = output_base / "GenePrioritizer_Agent" / "2_Gene_evidence" / "gene_rank.json"
         if new_json.is_file():
             rank_json.parent.mkdir(parents=True, exist_ok=True)
             new_json.rename(rank_json)
         else:
-            print(f"[3_Gene_Rank] 跳过 —— 缺少 {rank_json} (请先运行 step 2)")
+            print(f"[3_Gene_Rank] skipped — missing {rank_json} (run step 2 first)")
             return {"skipped_reason": "no_gene_rank"}
 
-    # --- 前置检查: DE 表与网络边表 ---
+    # --- pre-check: DE table and network edge table ---
     de_table = _resolve_de_table(config, output_base)
     network = _resolve_network(config, output_base)
     legs = ["evidence"] + (["ppi(network)"] if network else []) \
         + (["expression"] if de_table else [])
-    print(f"[3_Gene_Rank] 前置检查: 参与聚合的打分腿 -> {' + '.join(legs)}")
+    print(f"[3_Gene_Rank] pre-check: scoring legs participating in aggregation -> {' + '.join(legs)}")
     if de_table is None:
-        print("               DE 差异表 (含 logFC) 缺失 → 只用 ppi + evidence 打分, "
-              "expression 腿不参与 (rank_expression 列留空)")
+        print("               DE table (with logFC) missing → only ppi + evidence scores, "
+              "the expression leg does not participate (rank_expression column left empty)")
     if network is None:
-        print("               网络边表缺失 (未跑 PPI 且无 directed_network*.tsv) → "
-              "network 腿不参与; 可先运行 step1 或用 --network 指定")
+        print("               network edge table missing (PPI not run and no directed_network*.tsv) → "
+              "the network leg does not participate; run step1 first or specify with --network")
 
-    # gene_rank.py 仍按旧名 v2f_io 导入同目录工具模块（重组时已改名 utils.py），
-    # 先加载 utils.py 并注册为 v2f_io，使 import 命中 sys.modules 缓存。
+    # gene_rank.py still imports its sibling utility module under the old name v2f_io (renamed utils.py during
+    # refactoring); load utils.py first and register it as v2f_io so the import hits the sys.modules cache.
     utils_mod = _load_step_module("3_Gene_Rank", "utils.py", "v2f_io")
     sys.modules["v2f_io"] = utils_mod
     ag = _load_step_module("3_Gene_Rank", "gene_rank.py", "gene_rank_impl")
@@ -367,7 +379,7 @@ def step3_gene_rank(config: dict[str, Any]) -> dict[str, Any]:
     if config.get("gene_rank_top_n") is not None:
         argv += ["--top-n", str(config["gene_rank_top_n"])]
 
-    print(f"[3_Gene_Rank] 调用 gene_rank.main(): {' '.join(argv)}")
+    print(f"[3_Gene_Rank] calling gene_rank.main(): {' '.join(argv)}")
     old_argv = sys.argv
     sys.argv = argv
     try:
@@ -384,12 +396,12 @@ def step3_gene_rank(config: dict[str, Any]) -> dict[str, Any]:
 
 
 # =========================================================
-# 主流程
+# Main flow
 # =========================================================
 def run_geneprioritizer_agent(config: dict[str, Any]) -> dict[str, Any]:
-    """按子目录序号顺序执行 3 个步骤，返回各步结果合并。
+    """Run the 3 steps in subdirectory-number order, returning the merged results of each step.
 
-    每步打印 `[timing] <Agent>/<步骤> <秒>` 标记行, 供 run_pipeline.py 汇总。"""
+    Each step prints a `[timing] <Agent>/<step> <seconds>` marker line for run_pipeline.py to aggregate."""
     results: dict[str, Any] = {"output_base": config["output_name"]}
 
     def _timed(step_dir: str, fn, key: str):
@@ -399,7 +411,7 @@ def run_geneprioritizer_agent(config: dict[str, Any]) -> dict[str, Any]:
         print(f"[timing] GenePrioritizer_Agent/{step_dir}\t{time.perf_counter() - t0:.1f}")
 
     if config.get("skip_ppi"):
-        print("\n===== [1_Gene_PPI] 跳过 (--skip_ppi) =====")
+        print("\n===== [1_Gene_PPI] skipped (--skip_ppi) =====")
         results["step1"] = {"skipped_reason": "skip_ppi"}
     else:
         _timed("1_Gene_PPI", step1_gene_ppi, "step1")
@@ -411,100 +423,101 @@ def run_geneprioritizer_agent(config: dict[str, Any]) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="独立运行 GenePrioritizer Agent (1_PPI → 2_evidence → 3_rank)"
+        description="run the GenePrioritizer Agent independently (1_PPI → 2_evidence → 3_rank)"
     )
-    # --- 基本参数 (默认值即本项目当前任务) ---
+    # --- basic arguments (defaults match the current task of this project) ---
     parser.add_argument("--background", default="input-clean-new/background.yaml",
-                        help="背景表型 YAML/文本（step2 打分用; 缺失则降级为仅 theme_evidence）")
+                        help="background phenotype YAML/text (used by step2 scoring; degrades to theme_evidence-only when missing)")
     parser.add_argument("--output_name", default="out/new",
-                        help="输出根目录（需已含 BioTheme_Agent 的主题/注释/映射结果）")
-    parser.add_argument("--species", default="bnapus", help="物种名（PPI API 用）")
-    parser.add_argument("--species_id", default="3708", help="物种 NCBI Taxonomy ID")
+                        help="output root directory (must already contain BioTheme_Agent theme/annotation/mapping results)")
+    parser.add_argument("--species", default="bnapus", help="species name (used by the PPI API)")
+    parser.add_argument("--species_id", default="3708", help="species NCBI Taxonomy ID")
     parser.add_argument("--genome_token", default="ZS11.v0",
-                        help="参考基因组 token，例如 ZS11.v0 或 NCBI")
+                        help="reference genome token, e.g. ZS11.v0 or NCBI")
     parser.add_argument("--medcpt", default=str(MAIN_DIR / "embedding_model" / "medcpt"))
-    # --- 步骤选择 ---
+    # --- step selection ---
     parser.add_argument("--skip_ppi", action="store_true",
-                        help="跳过 step1 (外部 PPI API，主题多时耗时以小时计)")
-    # --- step1 PPI 参数 ---
-    parser.add_argument("--ppi_species", default=None, help="PPI API 物种（默认 --species）")
-    parser.add_argument("--ppi_version", default=None, help="PPI API 参考基因组版本（默认 --genome_token）")
+                        help="skip step1 (external PPI API; takes hours with many themes)")
+    # --- step1 PPI arguments ---
+    parser.add_argument("--ppi_species", default=None, help="PPI API species (defaults to --species)")
+    parser.add_argument("--ppi_version", default=None, help="PPI API reference genome version (defaults to --genome_token)")
     parser.add_argument("--ppi_large_request_mode", choices=["async", "batched"], default="async")
     parser.add_argument("--ppi_max_wait", type=float, default=7200,
-                        help="step1 每主题异步任务最长等待秒数 (默认 7200)")
+                        help="step1 maximum wait in seconds per theme async task (default 7200)")
     parser.add_argument("--ppi_dry_run", action="store_true",
-                        help="step1 只打印请求计划不调 API（也不写特征文件）")
-    # --- step2 打分参数 ---
-    parser.add_argument("--top_k", type=int, default=50, help="step2 Top-N 输出")
+                        help="step1 only prints the request plan without calling the API (also skips writing feature files)")
+    # --- step2 scoring arguments ---
+    parser.add_argument("--top_k", type=int, default=50, help="step2 Top-N output")
     parser.add_argument("--reason", action="store_true",
-                        help="step2 生成 LLM Top-50 推荐理由（默认跳过，纯确定性排名）")
-    parser.add_argument("--reason_model", default=None, help="覆盖 main/.env GLM_MODEL_NAME")
+                        help="step2 generates LLM Top-50 recommendation rationales (skipped by default, purely deterministic ranking)")
+    parser.add_argument("--reason_model", default=None, help="override main/.env GLM_MODEL_NAME")
     parser.add_argument("--gene_emb_cache", default=None,
-                        help="基因注释 embedding 缓存 npz（默认自动解析 main/species/gene_rank_embedding_cache/）")
-    # --- step3 参数 ---
+                        help="gene annotation embedding cache npz (defaults to auto-resolving main/species/gene_rank_embedding_cache/)")
+    # --- step3 arguments ---
     parser.add_argument("--de_table", default=None,
-                        help="DE 差异基因结果 CSV（含 logFC; 默认优先 InputParse_Agent "
-                             "派生的 DE/表达量表, 其次找 "
-                             "input-clean-new/merged_DE_results_final_DEG.csv, 缺失则 "
-                             "expression 腿不参与 RRA）")
+                        help="DE differential gene results CSV (with logFC; by default prefers the InputParse_Agent "
+                             "derived DE/expression tables, then looks for "
+                             "input-clean-new/merged_DE_results_final_DEG.csv; if missing the "
+                             "expression leg does not participate in RRA)")
     parser.add_argument("--network", default=None,
-                        help="网络边表 TSV（默认用 step1 的 PPI 聚合边表, 其次旧 "
-                             "directed_network*.tsv; 都缺失则 network 腿不参与）")
+                        help="network edge table TSV (by default uses step1's aggregated PPI edge table, then legacy "
+                             "directed_network*.tsv; if both missing the network leg does not participate)")
     parser.add_argument("--gene_rank_directed", action="store_true",
-                        help="step3 网络度只计出边（默认对称化总连接度）")
+                        help="step3 network degree counts only outgoing edges (by default symmetrized total degree)")
     parser.add_argument("--gene_rank_top_n", type=int, default=None,
-                        help="step3 截断候选池 (默认全部基因)")
-    # --- LLM 凭证覆盖 (step2 推荐理由) ---
-    parser.add_argument("--api_url", default=None, help="覆盖 main/.env BASE_URL")
-    parser.add_argument("--api_key", default=None, help="覆盖 main/.env API_KEY")
-    parser.add_argument("--model", default=None, help="覆盖 main/.env MODEL")
+                        help="step3 truncates the candidate pool (default all genes)")
+    # --- LLM credential overrides (step2 recommendation rationale) ---
+    parser.add_argument("--api_url", default=None, help="override main/.env BASE_URL")
+    parser.add_argument("--api_key", default=None, help="override main/.env API_KEY")
+    parser.add_argument("--model", default=None, help="override main/.env MODEL")
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
     config = vars(args)
-    # PPI 参数默认继承基本参数
+    # PPI arguments inherit the basic arguments by default
     config["ppi_species"] = config.get("ppi_species") or config["species"]
     config["ppi_version"] = config.get("ppi_version") or config["genome_token"]
 
     output_base = Path(config["output_name"])
 
-    # 运行期兼容: agent 内部只认旧目录名, 先把新布局结果搬回旧名
+    # runtime compatibility: the agent internally only recognizes the old directory names; move
+    # new-layout results back to the old names first
     _adopt_legacy_layout(output_base)
 
-    # 前置检查: 主题与基因-主题映射结果必须已在（否则 step1/step2 无输入）。
-    # term_table/Thememiner.json 由 BioTheme 2_Themebuild 产出,
-    # theme_mappings_result.json 由 BioTheme 4_Evidence_map 产出 (PPI 的直接输入)。
+    # pre-check: theme and gene-theme mapping results must already exist (otherwise step1/step2 have no input).
+    # term_table/Thememiner.json is produced by BioTheme 2_Themebuild,
+    # theme_mappings_result.json by BioTheme 4_Evidence_map (the direct input of PPI).
     themes_path = output_base / "thememiner_agent" / "Thememiner.json"
     alt_themes = output_base / "BioTheme_Agent" / "2_Themebuild" / "Thememiner.json"
     mapping_path = output_base / "evidence_agent" / "theme_mappings_result.json"
     alt_mapping = output_base / "BioTheme_Agent" / "4_Evidence_map" / "theme_mappings_result.json"
     for p, alt, hint in (
-        (themes_path, alt_themes, "run_BioTheme_Agent.py 生成主题"),
-        (mapping_path, alt_mapping, "run_BioTheme_Agent.py 生成基因-主题映射"),
+        (themes_path, alt_themes, "generate themes with run_BioTheme_Agent.py"),
+        (mapping_path, alt_mapping, "generate gene-theme mappings with run_BioTheme_Agent.py"),
     ):
         if not (p.is_file() or alt.is_file()):
             raise FileNotFoundError(
-                f"{p} 与 {alt} 均不存在 —— 请先{hint}后重试"
+                f"neither {p} nor {alt} exists — {hint} first and retry"
             )
 
     result = run_geneprioritizer_agent(config)
 
-    # 统一发布到镜像 main/agents/ 的新布局 (读取过的 BioTheme 结果一并归位)
+    # publish uniformly to the new layout mirroring main/agents/ (BioTheme results read earlier are relocated too)
     _publish_agent_layout(output_base)
 
-    print(f"\n[GenePrioritizer_Agent] 完成 (output_base={result['output_base']})")
+    print(f"\n[GenePrioritizer_Agent] done (output_base={result['output_base']})")
     agent_out = output_base / "GenePrioritizer_Agent"
     step1 = result["step1"]
-    ppi_note = "  (跳过 --skip_ppi)" if step1.get("skipped_reason") else ""
+    ppi_note = "  (skipped via --skip_ppi)" if step1.get("skipped_reason") else ""
     print(f"  1_Gene_PPI      : {agent_out / '1_Gene_PPI'}{ppi_note}")
     print(f"  2_Gene_evidence : {agent_out / '2_Gene_evidence'}")
     step3 = result["step3"]
     if step3.get("scheme3_dir"):
-        print(f"  3_Gene_Rank     : {agent_out / '3_Gene_Rank'}  (聚合腿: {' + '.join(step3['legs'])})")
+        print(f"  3_Gene_Rank     : {agent_out / '3_Gene_Rank'}  (aggregated legs: {' + '.join(step3['legs'])})")
     else:
-        print(f"  3_Gene_Rank     : 跳过 ({step3.get('skipped_reason', '')})")
+        print(f"  3_Gene_Rank     : skipped ({step3.get('skipped_reason', '')})")
 
 
 if __name__ == "__main__":

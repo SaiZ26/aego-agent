@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Phase 0：验证 ranking 基因名能否在富集条目的 genes 列表中命中。
+"""Phase 0: verify whether ranking gene names can hit the genes lists of enrichment terms.
 
-用法: python tools/audit_sanity_check.py <dataset_root>
+Usage: python tools/audit_sanity_check.py <dataset_root>
 
-判读规则（方案 A）:
-  norm match >= 90%  -> 直接进 Phase 1
-  70%–90%            -> 别名映射问题，需在 provenance.normalize_gene 加别名表
-  < 70%              -> 不要继续：unsupported 只反映 ID 体系不一致，不反映 LLM 质量
+Interpretation rules (Plan A):
+  norm match >= 90%  -> go straight to Phase 1
+  70%-90%            -> alias-mapping problem; add an alias table in provenance.normalize_gene
+  < 70%              -> do not continue: unsupported would only reflect ID-system mismatch,
+                        not LLM quality
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-# 数据集内输入文件的相对位置（与 data_loading._DIRS 一致，当前布局）
+# relative locations of input files inside the dataset (matching data_loading._DIRS, current layout)
 RANK_REL = "GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json"
 GO_DIR_REL = "BioTheme_Agent/1_Enrich"
 TERM_FILES = [

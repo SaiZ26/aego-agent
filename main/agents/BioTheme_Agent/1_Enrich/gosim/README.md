@@ -1,45 +1,45 @@
-# gosim — goSim + Wang 方法 + IC 方法(Resnik/Lin/Rel) 的独立 Python 移植
+# gosim — Standalone Python port of goSim + the Wang method + IC methods (Resnik/Lin/Rel)
 
-把 GOSemSim 的 `R/goSim.R`、`R/WangMethod.R`、`R/computeIC.R` + `src/ICmethod.cpp` 转换为自包含的 Python 代码。
+Converts GOSemSim's `R/goSim.R`, `R/WangMethod.R`, `R/computeIC.R` + `src/ICmethod.cpp` into self-contained Python code.
 
-## 文件与 R 源码对应
+## File-to-R-source Mapping
 
-| Python 文件 | 对应 R | 内容 |
+| Python file | Corresponding R | Content |
 |------|------|------|
-| `gosim.py` | `R/goSim.R` | `go_sim()`：两 GO 术语的语义相似度（调用 `term_sim` → 方法 → `round(3)`）；`godata()` 扩展支持 `annotations`/`compute_ic` |
-| `wang.py` | `R/WangMethod.R` | `get_sv()` / `wang_method()` / `wang_method_internal()`：Wang 法语义值与成对相似度 |
-| `ic.py` | `R/computeIC.R` + `src/ICmethod.cpp` | `resnik()` / `lin()` / `rel()`（Schlicker）：IC 法；`ic_method()` 矩阵；`ic_pair()` 单对 |
-| `ontology.py` | `R/utilities.R` | OBO 解析、`relation_df()`（rel_df）、`ancestors()`/`offspring()`、`compute_ic()` |
-| `example.py` | — | 内置小型 MF 本体的离线自测（Wang + IC） |
-| `__init__.py` | — | 包导出 |
+| `gosim.py` | `R/goSim.R` | `go_sim()`: semantic similarity of two GO terms (calls `term_sim` → method → `round(3)`); `godata()` extended with `annotations`/`compute_ic` |
+| `wang.py` | `R/WangMethod.R` | `get_sv()` / `wang_method()` / `wang_method_internal()`: Wang-method semantic values and pairwise similarity |
+| `ic.py` | `R/computeIC.R` + `src/ICmethod.cpp` | `resnik()` / `lin()` / `rel()` (Schlicker): IC methods; `ic_method()` matrix; `ic_pair()` single pair |
+| `ontology.py` | `R/utilities.R` | OBO parsing, `relation_df()` (rel_df), `ancestors()`/`offspring()`, `compute_ic()` |
+| `example.py` | — | Offline self-test with a built-in small MF ontology (Wang + IC) |
+| `__init__.py` | — | Package exports |
 
-## 算法要点
+## Algorithm Essentials
 
-### Wang 法（边权 `is_a=0.8 / part_of=0.6 / other=0.7`）
-- `sv[parent] = weight[rel(parent)] × sv[child]`（BFS 向上累加，同名仅保留首次出现）
-- `sim = Σ(sv_a ∩ sv_b) / (Σ sv_a + Σ sv_b)`，相同术语 = `1`
-- 虚拟根 `"all"` 的 SV 强制为 `0`
+### Wang method (edge weights `is_a=0.8 / part_of=0.6 / other=0.7`)
+- `sv[parent] = weight[rel(parent)] × sv[child]` (BFS upward accumulation; for duplicate names only the first occurrence is kept)
+- `sim = Σ(sv_a ∩ sv_b) / (Σ sv_a + Σ sv_b)`; identical terms = `1`
+- The SV of the virtual root `"all"` is forced to `0`
 
-### IC 法（信息量，严格复刻 `ICmethod.cpp`）
-- 原始 IC = `−ln(p)`，`p = cnt/total`；`cnt = 直接计数 + 全部后代的直接计数之和`（后代传播）
-- 归一化 IC = `原始 IC / mic`（mic = 最大原始 IC），根节点 IC 置 `0`，值落在 `[0,1]`
-- 对两个术语求共同祖先，取归一化 IC 最大者为 **MICA**：
+### IC methods (information content, strictly mirroring `ICmethod.cpp`)
+- Raw IC = `−ln(p)`, `p = cnt/total`; `cnt = direct count + sum of direct counts over all descendants` (descendant propagation)
+- Normalized IC = `raw IC / mic` (mic = maximum raw IC); root-node IC set to `0`; values fall in `[0,1]`
+- For two terms, take common ancestors and pick the one with the maximum normalized IC as the **MICA**:
   - **Resnik** = `MICA`
   - **Lin** = `2·MICA / (IC₁ + IC₂)`
   - **Schlicker (Rel)** = `2·MICA / (IC₁ + IC₂) · (1 − e^(−MICA·mic))`
-    （`MICA·mic` 即原始 IC，`e^(−原始IC)` 即术语出现概率，与 Schlicker 原论文一致）
-- 任一术语无有效 IC（根为 0 或未注释）则整体返回 `None`（对应 R 的 `NA`）
+    (`MICA·mic` is the raw IC; `e^(−raw IC)` is the term occurrence probability, consistent with Schlicker's original paper)
+- If either term has no valid IC (root = 0 or unannotated), the whole result is `None` (corresponding to R's `NA`)
 
-## 使用
+## Usage
 
 ```python
 from gosim import godata, go_sim
 
-# Wang (无需注释)
+# Wang (no annotations needed)
 sd_w = godata("go-basic.obo", ont="MF")
 go_sim("GO:0004022", "GO:0005515", sd_w, measure="Wang")        # 0.34
 
-# IC 法 (需要注释术语列表)
+# IC methods (needs a list of annotated terms)
 annotations = ["GO:0004022", "GO:0004024", "GO:0009055", ...]
 sd_i = godata("go-basic.obo", ont="MF", annotations=annotations, compute_ic=True)
 go_sim("GO:0004022", "GO:0004024", sd_i, measure="Resnik")      # 0.5
@@ -47,6 +47,6 @@ go_sim("GO:0004022", "GO:0004024", sd_i, measure="Lin")         # 0.667
 go_sim("GO:0004022", "GO:0004024", sd_i, measure="Rel")         # 0.333
 ```
 
-离线自测：`python -m gosim.example`（在 `gosemsim-py/` 目录下）
+Offline self-test: `python -m gosim.example` (run in the `gosemsim-py/` directory)
 
-> 本模块实现 **Wang / Resnik / Lin / Rel** 四种 method（依需求，IC 法额外包含 Jiang，同族可选）。`term_sim` 对其它 `method` 显式抛 `NotImplementedError`。
+> This module implements four methods: **Wang / Resnik / Lin / Rel** (per the requirements; the IC methods additionally include Jiang as an optional member of the same family). `term_sim` raises `NotImplementedError` explicitly for other `method` values.

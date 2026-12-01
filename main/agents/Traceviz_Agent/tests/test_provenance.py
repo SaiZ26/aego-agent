@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""provenance.py 单测（方案 A Phase 1 附带）。运行: python -m pytest tests/ 或 python tests/test_provenance.py"""
+"""provenance.py unit tests (bundled with Plan A Phase 1). Run: python -m pytest tests/ or python tests/test_provenance.py"""
 import sys
 from pathlib import Path
 
@@ -36,7 +36,7 @@ def test_dependency():
                        {"gene_relevance": 0.2, "theme_evidence": 0.5, "ppi_support": 0.3})
     # (0.2*0.5 + 0.5*1.0 + 0.3*0.0) / 1.0
     assert abs(d["dependency"] - 0.6) < 1e-9
-    # 该数据集无 ppi 权重时也能算（dependency 保留 4 位小数）
+    # computable even when the dataset has no ppi weight (dependency rounded to 4 decimals)
     d2 = llm_dependency({"gene_relevance": 0.8, "theme_evidence": 0.6, "ppi_support": None},
                         {"gene_relevance": 0.5, "theme_evidence": 0.5})
     assert abs(d2["dependency"] - (0.5 * 0.8 * 0.5 + 0.5 * 0.6 * 1.0) / (0.5 * 0.8 + 0.5 * 0.6)) < 1e-4

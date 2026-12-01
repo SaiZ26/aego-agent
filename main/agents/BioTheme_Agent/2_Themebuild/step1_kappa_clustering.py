@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Step 1 | GO + KEGG term 的 kappa 聚类（方案 1A）
-================================================
-输入：gprofiler2 风格 JSON（含 significant 与 rescued 两类 term）
-输出：
-    results/01_term_table.csv        每个 term 的元信息 + module 归属
-    results/01_module_summary.csv    module 级汇总
-    results/01_kappa_matrix.csv.gz   kappa 相似度矩阵（step2 复用）
-    results/01_not_clustered_terms.csv  未参与聚类、已归入 M00 的 term 及原因
-    results/01_resolution_scan.csv   Louvain 分辨率稳定性扫描
-    results/01_kappa_heatmap.png     按 module 排序的 kappa 热图
+Step 1 | Cohen's kappa clustering of GO + KEGG terms (scheme 1A)
+================================================================
+Input: gprofiler2-style JSON (containing both significant and rescued terms)
+Output:
+    results/01_term_table.csv        per-term metadata + module assignment
+    results/01_module_summary.csv    module-level summary
+    results/01_kappa_matrix.csv.gz   kappa similarity matrix (reused by step2)
+    results/01_not_clustered_terms.csv  terms not clustered, assigned to M00, with reasons
+    results/01_resolution_scan.csv   Louvain resolution stability scan
+    results/01_kappa_heatmap.png     kappa heatmap ordered by module
 
-设计要点
---------
-1. 显著与不显著（rescued）term 全部参与聚类。非显著 term 提供"桥接"，让本来
-   分散的显著 term 连成模块；但它们在 step2 不能当核心 term。
-2. kappa 只看基因重叠、不依赖 GO DAG，所以 GO 与 KEGG 能放进同一个矩阵直接
-   聚类——这是选 kappa 而非语义相似度的核心理由。
-3. 超宽泛 term（binding、cellular anatomical structure）与几乎所有 term 高重叠，
-   会把整张图连成一坨，必须在算 kappa 之前剔除。
-4. 定簇数用 Louvain 模块度优化，不用轮廓系数：在稀疏 kappa 图上 silhouette 随
-   k 单调递增（实测 k=80 仍在涨），给不出拐点。Louvain 由图结构自行决定粒度，
-   并用 RESOLUTION_SCAN 报告稳定性。
+Design notes
+------------
+1. Both significant and non-significant (rescued) terms participate in clustering.
+   Non-significant terms provide "bridges" that connect otherwise scattered
+   significant terms into modules; however, they cannot serve as core terms in step2.
+2. kappa only measures gene overlap and does not depend on the GO DAG, so GO and
+   KEGG can go into the same matrix and be clustered directly — the core reason for
+   choosing kappa over semantic similarity.
+3. Ultra-broad terms (binding, cellular anatomical structure) overlap heavily with
+   almost all terms and would glue the whole graph into one blob; they must be
+   excluded before computing kappa.
+4. The number of clusters is chosen by Louvain modularity optimization, not the
+   silhouette coefficient: on a sparse kappa graph silhouette increases monotonically
+   with k (measured: still rising at k=80), giving no elbow. Louvain lets the graph
+   structure decide the granularity, and RESOLUTION_SCAN reports stability.
 """
 
 import gzip
@@ -40,8 +44,9 @@ import pandas as pd
 warnings.filterwarnings("ignore")
 
 # ============================== CONFIG ==============================
-# 输入/输出锚定到 Evidencemap/res 工作区：读 enrich_agent/rescue_filter 的
-# sig+rescued 富集 term，结果写到 Evidencemap/res/thememiner_agent，供 Evidence Agent.py 消费。
+# Input/output anchored to the Evidencemap/res workspace: reads sig+rescued
+# enrichment terms from enrich_agent/rescue_filter, writes results to
+# Evidencemap/res/thememiner_agent for Evidence Agent.py to consume.
 _RES = Path(__file__).resolve().parent.parent / "Evidencemap" / "res"
 IN_FILES = {
     "GO":   _RES / "enrich_agent" / "rescue_filter" / "go_sig_merged.json",
@@ -49,25 +54,25 @@ IN_FILES = {
 }
 OUTDIR = _RES / "thememiner_agent"
 
-MIN_INTERSECTION = 3      # term 命中基因数下限，<3 统计上不可靠
-MAX_TERM_SIZE    = 2000   # term 背景大小上限，剔除 root 附近的超宽泛 term
-KAPPA_EDGE       = 0.30   # 建边阈值（DAVID 0.35 / Metascape 0.30 惯例）
-RESOLUTION       = 1.0    # Louvain 分辨率，越大簇越多
+MIN_INTERSECTION = 3      # minimum number of genes hit per term; <3 is statistically unreliable
+MAX_TERM_SIZE    = 2000   # cap on term background size, excludes ultra-broad terms near the root
+KAPPA_EDGE       = 0.30   # edge-building threshold (DAVID 0.35 / Metascape 0.30 convention)
+RESOLUTION       = 1.0    # Louvain resolution; higher gives more clusters
 RESOLUTION_SCAN  = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0]
-MIN_MODULE_SIZE  = 3      # 小于此值的簇并入未分配池 M00
+MIN_MODULE_SIZE  = 3      # clusters smaller than this are merged into the unassigned pool M00
 UNASSIGNED_LABEL = "M00_unassigned"
 SEED             = 0
 
-# --- 递归细分：只拆内部仍有显著子结构的模块 ---
+# --- Recursive refinement: only split modules that still have significant internal structure ---
 SPLIT_REFINE       = True
-MIN_SPLIT_SIZE     = 6     # 小于此规模的模块不再尝试拆分
-Q_SPLIT_THRESHOLD  = 0.35  # 子图模块度超过此值才认为"内部仍有结构"
-MAX_SPLIT_DEPTH    = 3     # 递归深度上限
+MIN_SPLIT_SIZE     = 6     # modules smaller than this are not split further
+Q_SPLIT_THRESHOLD  = 0.35  # a subgraph modularity above this means "internal structure remains"
+MAX_SPLIT_DEPTH    = 3     # recursion depth cap
 # ====================================================================
 
 
 def load_terms():
-    """读入 JSON，展平 rescue 字段，统一成一张表。"""
+    """Read the JSON files, flatten the rescue fields, and unify into one table."""
     rows = []
     for tag, path in IN_FILES.items():
         for r in json.load(open(path)):
@@ -88,9 +93,11 @@ def load_terms():
                 "genes":       sorted(set(r["genes"])),
             })
     df = pd.DataFrame(rows)
-    # 确定性平局裁决: p 值打平的 term 按 term_id 排序。上游 enrich 的行序受
-    # set/dict 迭代顺序 (PYTHONHASHSEED) 影响, 不稳定排序会把这种任意顺序带进
-    # kappa 矩阵列序; Louvain(seed 固定) 对节点顺序敏感 → 模块划分不可复现。
+    # Deterministic tie-breaking: terms with equal p-values are sorted by term_id. The
+    # row order from upstream enrich is affected by set/dict iteration order
+    # (PYTHONHASHSEED); unstable sorting would carry that arbitrary order into the
+    # kappa matrix column order. Louvain (fixed seed) is sensitive to node order →
+    # the module partition would not be reproducible.
     df = (df.sort_values(["p_adjusted", "term_id"], kind="mergesort")
             .drop_duplicates("term_id", keep="first"))
     return df.reset_index(drop=True)
@@ -98,14 +105,16 @@ def load_terms():
 
 def qc_filter(df):
     """
-    标注哪些 term 参与聚类。
+    Annotate which terms participate in clustering.
 
-    过宽泛（term_size 过大）与过小（n_gene 过少）的 term 不参与 kappa 聚类：
-    前者与几乎所有 term 高重叠、会把整张图连成一坨，后者 kappa 极不稳定。
-    但它们是真实的富集结果，**不丢弃**——聚类结束后统一归入 M00_unassigned，
-    只是不参与模块划分与主题命名。
+    Terms that are too broad (large term_size) or too small (too few genes) do not
+    participate in kappa clustering: the former overlap heavily with almost all terms
+    and would glue the whole graph into one blob, the latter yield extremely unstable
+    kappa. But they are real enrichment results and are **not discarded** — after
+    clustering they are uniformly assigned to M00_unassigned; they just do not
+    participate in module partitioning or theme naming.
 
-    返回 (参与聚类的, 不参与聚类的)。
+    Returns (clustered, not clustered).
     """
     reason = pd.Series("", index=df.index)
     reason[df["n_gene"] < MIN_INTERSECTION] = f"n_gene<{MIN_INTERSECTION}"
@@ -118,10 +127,11 @@ def qc_filter(df):
 
 def kappa_matrix(gene_lists):
     """
-    Cohen's kappa 相似度矩阵（全向量化）。
+    Cohen's kappa similarity matrix (fully vectorized).
 
-    背景 N 取所有保留 term 的基因并集，即"研究基因池"，与 DAVID 用用户基因
-    列表长度作背景的做法一致。
+    The background N is the gene union of all retained terms, i.e. the "studied gene
+    pool", consistent with DAVID's practice of using the user gene list length as the
+    background.
 
         a = |Gi n Gj|,  b = |Gi| - a,  c = |Gj| - a,  d = N - a - b - c
         Po    = (a + d) / N
@@ -146,22 +156,25 @@ def kappa_matrix(gene_lists):
     Pe = ((a + b) * (a + c) + (c + d) * (b + d)) / (N ** 2)
     with np.errstate(divide="ignore", invalid="ignore"):
         K = (Po - Pe) / (1 - Pe)
-    K[~np.isfinite(K)] = 0.0          # Pe==1 的退化情形
+    K[~np.isfinite(K)] = 0.0          # degenerate case Pe==1
     np.fill_diagonal(K, 1.0)
-    return (K + K.T) / 2              # 消除浮点不对称
+    return (K + K.T) / 2              # remove floating-point asymmetry
 
 
 def refine(nodes, G, Ksub, depth, log, root):
     """
-    递归细分：对一个社区重跑 Louvain，若子图模块度 Q_sub 仍高，说明内部是几股
-    独立信号被并在一起，接受拆分并继续递归。
+    Recursive refinement: re-run Louvain on a community; if the subgraph modularity
+    Q_sub is still high, the community bundles several independent signals, so accept
+    the split and recurse.
 
-    为什么不用全局提高 resolution：Louvain 用同一个分辨率对待所有社区，对密度
-    不同的模块并不公平。实测提高分辨率会先把已经紧实的模块（kappa≈0.9）切碎，
-    而大而稀疏的模块仍然拆不开。Q_sub 是针对每个模块自身的局部判据，能只动
-    该动的那几个。
+    Why not just raise the global resolution: Louvain applies the same resolution to
+    all communities, which is unfair to modules of different density. In practice,
+    raising the resolution first shatters already-compact modules (kappa≈0.9) while
+    large sparse modules still won't split. Q_sub is a per-module local criterion that
+    only moves the few modules that need it.
 
-    小于 MIN_MODULE_SIZE 的碎片不丢弃，按平均 kappa 归入最近的子簇。
+    Fragments smaller than MIN_MODULE_SIZE are not discarded; they are merged into the
+    nearest subcluster by mean kappa.
     """
     n = len(nodes)
     H = G.subgraph(nodes)
@@ -179,7 +192,7 @@ def refine(nodes, G, Ksub, depth, log, root):
     if not accept:
         return [nodes]
 
-    for f in set(nodes) - set().union(*big):          # 碎片就近归并
+    for f in set(nodes) - set().union(*big):          # merge fragments into the nearest cluster
         big[int(np.argmax([Ksub[f, list(b)].mean() for b in big]))].add(f)
 
     out = []
@@ -222,52 +235,54 @@ def run(outdir, go_path=None, kegg_path=None, resolution=None, kappa_edge=None,
 def main():
     OUTDIR.mkdir(parents=True, exist_ok=True)
 
-    # ---------- 1. 读入 + 标注 ----------
+    # ---------- 1. Load + annotate ----------
     raw = load_terms()
     df, excluded = qc_filter(raw)
-    # 防御: 参与聚类的 term 太少 (<2) 无法建 kappa 矩阵 -> 写 _NO_THEMES, 跳过 thememiner 及后续阶段
-    # (基因集太小 / 无显著 term; run_pipeline 与 rerun_stages 检测 _NO_THEMES 跳过 evidence 及之后)
+    # Guard: too few clustered terms (<2) cannot build a kappa matrix -> write _NO_THEMES
+    # and skip thememiner and downstream stages (gene set too small / no significant terms;
+    # run_pipeline and rerun_stages detect _NO_THEMES and skip evidence and beyond)
     if len(df) < 2:
         (OUTDIR / "_NO_THEMES").write_text(
-            f"kappa 聚类跳过: 仅 {len(df)} 个 term 参与聚类 (<2), 无法构建 kappa 矩阵; "
-            f"基因集太小或无显著 term。\n", encoding="utf-8")
-        print(f"[skip] 仅 {len(df)} 个 term 参与聚类 (<2), 无法 kappa 聚类 -> "
-              f"_NO_THEMES 已写, 跳过 thememiner 后续 + evidence/geneprioritizer/mechanism")
+            f"kappa clustering skipped: only {len(df)} terms eligible for clustering (<2), "
+            f"cannot build kappa matrix; gene set too small or no significant terms.\n", encoding="utf-8")
+        print(f"[skip] only {len(df)} terms eligible for clustering (<2), cannot run kappa clustering -> "
+              f"_NO_THEMES written; skipping the rest of thememiner + evidence/geneprioritizer/mechanism")
         return
-    print(f"[1] 读入 {len(raw)} term -> {len(df)} 个参与聚类，"
-          f"{len(excluded)} 个不参与（稍后归入 M00）")
-    print(f"    参与聚类的: 显著 {df['significant'].sum()} / rescued {df['rescued'].sum()}")
-    print("    不参与的原因: " + ", ".join(
-        f"{k} {v}个" for k, v in excluded["exclusion_reason"].value_counts().items()))
+    print(f"[1] read {len(raw)} terms -> {len(df)} eligible for clustering, "
+          f"{len(excluded)} excluded (assigned to M00 later)")
+    print(f"    clustered: significant {df['significant'].sum()} / rescued {df['rescued'].sum()}")
+    print("    exclusion reasons: " + ", ".join(
+        f"{k}: {v}" for k, v in excluded["exclusion_reason"].value_counts().items()))
 
     # ---------- 2. kappa ----------
     K = kappa_matrix(df["genes"].tolist())
     off = K[np.triu_indices_from(K, k=1)]
-    print(f"[2] kappa 矩阵 {K.shape}；kappa>={KAPPA_EDGE} 的 term 对占 "
+    print(f"[2] kappa matrix {K.shape}; term pairs with kappa>={KAPPA_EDGE}: "
           f"{np.mean(off >= KAPPA_EDGE):.2%}")
 
-    # ---------- 3. 建图（孤立点进 M00） ----------
+    # ---------- 3. Build graph (isolated nodes go to M00) ----------
     Koff = K.copy()
     np.fill_diagonal(Koff, -np.inf)
     conn = Koff.max(axis=1) >= KAPPA_EDGE
-    # 防御: 参与聚类的 term >=2 但两两 kappa 均低于建边阈值 -> 全部孤立,
-    # 建图后 0 节点会让 louvain 返回空社区 (sz[0] IndexError)。与 <2 term
-    # 同等对待: 写 _NO_THEMES 跳过 thememiner 及后续阶段。
+    # Guard: >=2 clustered terms but all pairwise kappa below the edge threshold -> all
+    # isolated; 0 nodes after graph building would make louvain return empty communities
+    # (sz[0] IndexError). Treated the same as the <2-term case: write _NO_THEMES and skip
+    # thememiner and downstream stages.
     if not conn.any():
         (OUTDIR / "_NO_THEMES").write_text(
-            f"kappa 聚类跳过: {len(df)} 个 term 两两 kappa 均低于 "
-            f"{KAPPA_EDGE}, 无可建边的模块。\n", encoding="utf-8")
-        print(f"[skip] {len(df)} 个 term 全部孤立 (kappa 建边阈值 {KAPPA_EDGE}) "
-              f"-> _NO_THEMES 已写, 跳过 thememiner 后续 + evidence/geneprioritizer/mechanism")
+            f"kappa clustering skipped: all {len(df)} terms pairwise kappa below "
+            f"{KAPPA_EDGE}, no edges to build.\n", encoding="utf-8")
+        print(f"[skip] all {len(df)} terms isolated (kappa edge threshold {KAPPA_EDGE}) "
+              f"-> _NO_THEMES written; skipping the rest of thememiner + evidence/geneprioritizer/mechanism")
         return
     Ksub = K[np.ix_(conn, conn)]
     A = np.where(Ksub >= KAPPA_EDGE, Ksub, 0.0)
     np.fill_diagonal(A, 0.0)
     G = nx.from_numpy_array(A)
-    print(f"[3] 图: {G.number_of_nodes()} 节点 / {G.number_of_edges()} 边；"
-          f"孤立 term {(~conn).sum()} 进入 M00")
+    print(f"[3] graph: {G.number_of_nodes()} nodes / {G.number_of_edges()} edges; "
+          f"{(~conn).sum()} isolated terms go to M00")
 
-    # ---------- 4. Louvain + 分辨率稳定性 ----------
+    # ---------- 4. Louvain + resolution stability ----------
     scan = []
     for res in RESOLUTION_SCAN:
         cs = nx.community.louvain_communities(G, weight="weight",
@@ -284,23 +299,23 @@ def main():
     comms = nx.community.louvain_communities(G, weight="weight",
                                              resolution=RESOLUTION, seed=SEED)
     Q = nx.community.modularity(G, comms, weight="weight", resolution=RESOLUTION)
-    print(f"[4] Louvain res={RESOLUTION}: {len(comms)} 簇, 模块度 Q={Q:.3f}")
-    print("    分辨率稳定性 " + " | ".join(
-        f"res{r['resolution']}:{r['n_cluster_ge3']}簇" for r in scan))
+    print(f"[4] Louvain res={RESOLUTION}: {len(comms)} clusters, modularity Q={Q:.3f}")
+    print("    resolution stability " + " | ".join(
+        f"res{r['resolution']}:{r['n_cluster_ge3']} clusters" for r in scan))
 
-    # ---------- 4b. 递归细分 ----------
+    # ---------- 4b. Recursive refinement ----------
     split_log = []
     if SPLIT_REFINE:
         final_comms = []
         for ri, c in enumerate(sorted(comms, key=len, reverse=True), start=1):
             final_comms += refine(sorted(c), G, Ksub, 0, split_log, f"L0_{ri}")
         n_split = sum(1 for r in split_log if r["accepted"])
-        print(f"[4b] 递归细分: {len(comms)} -> {len(final_comms)} 簇"
-              f"（接受 {n_split} 次拆分，Q_sub 阈值 {Q_SPLIT_THRESHOLD}）")
+        print(f"[4b] recursive refinement: {len(comms)} -> {len(final_comms)} clusters"
+              f" ({n_split} splits accepted, Q_sub threshold {Q_SPLIT_THRESHOLD})")
         for r in split_log:
             if r["accepted"]:
-                print(f"     拆分 {r['root_cluster']} depth{r['depth']} "
-                      f"n={r['n_term']} Q_sub={r['Q_sub']} -> {r['n_subcluster_ge3']} 子簇")
+                print(f"     split {r['root_cluster']} depth{r['depth']} "
+                      f"n={r['n_term']} Q_sub={r['Q_sub']} -> {r['n_subcluster_ge3']} subclusters")
         comms = final_comms
         pd.DataFrame(split_log).to_csv(OUTDIR / "01_split_log.csv", index=False)
 
@@ -313,35 +328,37 @@ def main():
     sizes = df["raw_cluster"].value_counts()
     small = sizes[(sizes.index != 0) & (sizes < MIN_MODULE_SIZE)].index
     df.loc[df["raw_cluster"].isin(small), "raw_cluster"] = 0
-    print(f"[5] {len(small)} 个 size<{MIN_MODULE_SIZE} 的小簇并入 M00")
+    print(f"[5] {len(small)} clusters with size<{MIN_MODULE_SIZE} merged into M00")
 
-    # ---------- 5. 按最显著 p 值排序命名 ----------
+    # ---------- 5. Name modules ordered by most significant p-value ----------
     order = (df[df["raw_cluster"] != 0].groupby("raw_cluster")["p_adjusted"]
              .min().sort_values().index.tolist())
-    # 防御: kappa 聚类后无有效 module (所有 term 并入 M00) -> 写 _NO_THEMES, 跳过后续
-    # (term 间 kappa 全 < 建边阈值, 聚不出连通社区; run_pipeline 检测 _NO_THEMES 跳过 evidence 及之后)
+    # Guard: no valid module after kappa clustering (all terms merged into M00) -> write
+    # _NO_THEMES and skip downstream (all pairwise kappa below the edge threshold, no
+    # connected communities; run_pipeline detects _NO_THEMES and skips evidence and beyond)
     if not order:
         (OUTDIR / "_NO_THEMES").write_text(
-            "kappa 聚类跳过: 聚类后无有效 module (term 间 kappa 全 < 阈值, 全并入 M00); "
-            "基因集 term 过泛/无显著聚类。\n", encoding="utf-8")
-        print("[skip] kappa 聚类无有效 module (全并入 M00) -> "
-              "_NO_THEMES 已写, 跳过 thememiner 后续 + evidence/geneprioritizer/mechanism")
+            "kappa clustering skipped: no valid module after clustering (all pairwise kappa "
+            "below the threshold, everything merged into M00); "
+            "gene set terms too broad / no significant clustering.\n", encoding="utf-8")
+        print("[skip] kappa clustering produced no valid module (all merged into M00) -> "
+              "_NO_THEMES written; skipping the rest of thememiner + evidence/geneprioritizer/mechanism")
         return
     mapping = {c: f"M{i + 1:02d}" for i, c in enumerate(order)}
     mapping[0] = UNASSIGNED_LABEL
     df["module"] = df["raw_cluster"].map(mapping)
 
-    # ---------- 6. 把不参与聚类的 term 并入 M00 ----------
+    # ---------- 6. Merge non-clustered terms into M00 ----------
     df["clustering_eligible"] = True
     df["exclusion_reason"] = ""
     excluded["module"] = "M00_unassigned"
     excluded["clustering_eligible"] = False
     full = pd.concat([df, excluded], ignore_index=True)
-    print(f"[6] {len(excluded)} 个未聚类 term 并入 M00 -> "
-          f"M00 共 {(full['module'] == 'M00_unassigned').sum()} 个 term "
-          f"（其中显著 {full[full['module'] == 'M00_unassigned']['significant'].sum()} 个）")
+    print(f"[6] {len(excluded)} non-clustered terms merged into M00 -> "
+          f"M00 has {(full['module'] == 'M00_unassigned').sum()} terms total "
+          f"(of which {full[full['module'] == 'M00_unassigned']['significant'].sum()} are significant)")
 
-    # ---------- 7. 输出 ----------
+    # ---------- 7. Output ----------
     with gzip.open(OUTDIR / "01_kappa_matrix.csv.gz", "wt") as fh:
         pd.DataFrame(K, index=df["term_id"], columns=df["term_id"]).to_csv(
             fh, float_format="%.4f")
@@ -387,7 +404,7 @@ def main():
             .sort_values("module", key=lambda s: s.replace(UNASSIGNED_LABEL, "M99")))
     summ.to_csv(OUTDIR / "01_module_summary.csv", index=False)
 
-    # ---------- 8. 热图（只画参与聚类的 272 个） ----------
+    # ---------- 8. Heatmap (only the clustered terms are plotted) ----------
     ordv = df.sort_values(["module", "p_adjusted"]).index.values
     fig, ax = plt.subplots(figsize=(9.5, 8.5))
     im = ax.imshow(K[np.ix_(ordv, ordv)], cmap="YlGnBu", vmin=0, vmax=1,
@@ -409,9 +426,9 @@ def main():
 
     n_mod = summ["module"].nunique() - 1
     m00 = full["module"] == UNASSIGNED_LABEL
-    print(f"\n[OK] {n_mod} 个模块 + M00({m00.sum()} term = "
-          f"{(m00 & full['clustering_eligible']).sum()} 孤立 + "
-          f"{(m00 & ~full['clustering_eligible']).sum()} 未聚类)")
+    print(f"\n[OK] {n_mod} modules + M00({m00.sum()} terms = "
+          f"{(m00 & full['clustering_eligible']).sum()} isolated + "
+          f"{(m00 & ~full['clustering_eligible']).sum()} not clustered)")
     print(summ.drop(columns=["n_rescued", "has_kegg"]).to_string(index=False, max_colwidth=38))
 
 

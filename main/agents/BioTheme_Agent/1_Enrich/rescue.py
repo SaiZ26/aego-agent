@@ -500,7 +500,8 @@ def run_go_rescue(
         ]
         return result
 
-    # 载入预计算的 Wang SV 缓存 (DAG-only, 数据集无关; 命中则 get_sv 直接复用, 不重算)。
+    # Load the precomputed Wang SV cache (DAG-only, dataset-independent; on a hit,
+    # get_sv reuses it directly without recomputing).
     ensure_sv_cache_loaded(obo_path)
 
     # E0 = union of significant-term genes (GO side, design §4.5).

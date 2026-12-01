@@ -1,27 +1,27 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-从 go-basic.obo 构建 GO 知识图谱，并提供：
+Build the GO knowledge graph from go-basic.obo, and provide:
 
-1. 全局 GO 图谱绘制（论文用 PNG/PDF）。
-2. 按 GO ID 查询邻接关系（文本）。
-3. 按 GO ID 绘制局部网络图（彩色关系边）。
+1. Global GO graph drawing (publication-grade PNG/PDF).
+2. Adjacency queries by GO ID (text).
+3. Local network drawing by GO ID (colored relation edges).
 
-依赖：
+Dependencies:
     - networkx
     - matplotlib
 
-使用示例：
-    # 仅构建图并缓存到本地 pickle（可选）
+Usage examples:
+    # Only build the graph and cache it to a local pickle (optional)
     python build_go_graph.py --build
 
-    # 构建 + 生成三大类全局图（BP/CC/MF）
+    # Build + generate the three namespace-wide global graphs (BP/CC/MF)
     python build_go_graph.py --build-global
 
-    # 查询某个 GO term 的所有相邻通路及关系类型
+    # Query all adjacent pathways and relation types of a GO term
     python build_go_graph.py --query GO:0008150
 
-    # 查询并绘制局部网络图
+    # Query and draw the local network
     python build_go_graph.py --query GO:0008150 --draw-local
 """
 
@@ -40,16 +40,16 @@ PICKLE_PATH = os.path.join(HERE, "go_graph.pkl")
 
 def parse_obo(obo_path: str) -> nx.DiGraph:
     """
-    解析 go-basic.obo，返回一个有向图 DiGraph。
+    Parse go-basic.obo, returning a directed DiGraph.
 
-    约定：
-        - 节点：GO term（id），属性包含：
+    Conventions:
+        - Nodes: GO terms (id), with attributes:
             * id: GO:xxxxxxx
-            * name: term 名称
+            * name: term name
             * namespace: biological_process / cellular_component / molecular_function
-        - 边方向：child -> parent（子 term 指向更上层 / 更一般的 term）
-        - 边属性：
-            * rel_type: 关系类型，例如 "is_a", "part_of", "regulates" 等
+        - Edge direction: child -> parent (child term points to the higher-level / more general term)
+        - Edge attributes:
+            * rel_type: relation type, e.g. "is_a", "part_of", "regulates", etc.
     """
     G = nx.DiGraph()
 
@@ -67,10 +67,10 @@ def parse_obo(obo_path: str) -> nx.DiGraph:
         name = current_term.get("name", "")
         namespace = current_term.get("namespace", "")
         G.add_node(go_id, id=go_id, name=name, namespace=namespace)
-        # 添加 is_a / relationship 关系
+        # add is_a / relationship relations
         for rel_type, targets in current_term.get("rels", []):
             for target_id in targets:
-                # 先在图中保证父节点存在（至少有 id）
+                # ensure the parent node exists in the graph first (at least with an id)
                 if not G.has_node(target_id):
                     G.add_node(target_id, id=target_id)
                 # child -> parent
@@ -84,13 +84,13 @@ def parse_obo(obo_path: str) -> nx.DiGraph:
             if not line:
                 continue
             if line == "[Term]":
-                # 进入新的 term block
+                # entering a new term block
                 flush_term()
                 in_term = True
                 current_term = {"rels": []}
                 continue
             if line.startswith("[") and line.endswith("]") and line != "[Term]":
-                # 其他 block（如 [Typedef]），忽略当前 term
+                # other blocks (e.g. [Typedef]); ignore the current term
                 flush_term()
                 in_term = False
                 continue
@@ -117,14 +117,14 @@ def parse_obo(obo_path: str) -> nx.DiGraph:
                     target_id = parts[1]
                     current_term.setdefault("rels", []).append((rel_type, [target_id]))
 
-        # 最后一个 term
+        # the last term
         flush_term()
 
     return G
 
 
 def build_go_graph(obo_path: str = DEFAULT_OBO, use_cache: bool = True) -> nx.DiGraph:
-    """构建（或从缓存加载）GO 图。"""
+    """Build (or load from cache) the GO graph."""
     if use_cache and os.path.exists(PICKLE_PATH):
         with open(PICKLE_PATH, "rb") as f:
             return pickle.load(f)
@@ -137,12 +137,12 @@ def build_go_graph(obo_path: str = DEFAULT_OBO, use_cache: bool = True) -> nx.Di
 
 def select_topk_per_namespace(G: nx.DiGraph, k: int = 1000) -> Dict[str, List[str]]:
     """
-    为全局网络图选择每个 namespace 的前 k 个代表性节点。
+    Select the top-k representative nodes per namespace for the global network graph.
 
-    简化策略（兼顾速度与可读性）：
-        - 按 namespace 划分为 BP/CC/MF 三类。
-        - 对每一类，按节点度数（无向度）从高到低排序，取前 k 个。
-    这样可以避免节点过多导致绘图卡死，同时尽量保留“枢纽”节点。
+    Simplified strategy (balancing speed and readability):
+        - Split into BP/CC/MF by namespace.
+        - For each class, sort nodes by degree (undirected) descending and take the top k.
+    This avoids plotting freezes from too many nodes while preserving "hub" nodes as much as possible.
     """
     result: Dict[str, List[str]] = {}
     for ns in ["biological_process", "cellular_component", "molecular_function"]:
@@ -150,7 +150,7 @@ def select_topk_per_namespace(G: nx.DiGraph, k: int = 1000) -> Dict[str, List[st
         if not nodes_ns:
             result[ns] = []
             continue
-        # 使用无向度衡量重要性
+        # use undirected degree as the importance measure
         undirected = G.to_undirected()
         degrees = {n: undirected.degree(n) for n in nodes_ns}
         top_nodes = sorted(nodes_ns, key=lambda n: degrees.get(n, 0), reverse=True)[:k]
@@ -171,16 +171,16 @@ def _get_namespace_label(ns: Optional[str]) -> str:
 
 def draw_go_graph(G: nx.DiGraph, out_prefix: str, title: Optional[str] = None, draw_labels: bool = True) -> None:
     """
-    绘制全局 / 较大子图。
+    Draw a global / larger subgraph.
 
-    - 节点按 namespace 着色。
-    - draw_labels=True 时显示节点名称（name），以减少拥挤；False 时不显示。
+    - Nodes colored by namespace.
+    - With draw_labels=True, node names are shown to reduce crowding; with False they are not.
     """
     if G.number_of_nodes() == 0:
-        print("子图为空，跳过绘制:", out_prefix)
+        print("Subgraph is empty, skipping drawing:", out_prefix)
         return
 
-    # 颜色映射
+    # color mapping
     ns_color = {
         "biological_process": "#1f77b4",
         "cellular_component": "#2ca02c",
@@ -193,7 +193,7 @@ def draw_go_graph(G: nx.DiGraph, out_prefix: str, title: Optional[str] = None, d
         node_colors.append(ns_color.get(ns, "#7f7f7f"))
         labels[n] = d.get("name", n)
 
-    # 使用 spring_layout 作为通用布局（层级布局对大图易过密）
+    # spring_layout as the generic layout (hierarchical layouts get too dense on large graphs)
     pos = nx.spring_layout(G, k=0.3, iterations=100)
 
     plt.figure(figsize=(18, 14))
@@ -204,7 +204,7 @@ def draw_go_graph(G: nx.DiGraph, out_prefix: str, title: Optional[str] = None, d
     if title:
         plt.title(title, fontsize=14)
 
-    # 为 BP/CC/MF 添加图例
+    # add a legend for BP/CC/MF
     from matplotlib.lines import Line2D
 
     legend_handles = []
@@ -226,25 +226,25 @@ def draw_go_graph(G: nx.DiGraph, out_prefix: str, title: Optional[str] = None, d
     plt.savefig(png_path, dpi=300)
     plt.savefig(pdf_path)
     plt.close()
-    print(f"全局图已保存: {png_path}, {pdf_path}")
+    print(f"Global graphs saved: {png_path}, {pdf_path}")
 
 
 def get_neighbors_with_relations(G: nx.DiGraph, go_id: str) -> List[Dict[str, str]]:
     """
-    返回与指定 GO term 直接相连的所有通路及关系类型。
+    Return all pathways directly connected to the specified GO term and their relation types.
 
-    返回列表，每个元素包含：
+    Returns a list where each element contains:
         - source_id, source_name
         - target_id, target_name
         - rel_type
-        - direction: 'out'（go_id -> other）或 'in'（other -> go_id）
+        - direction: 'out' (go_id -> other) or 'in' (other -> go_id)
     """
     if go_id not in G:
-        raise KeyError(f"GO term 不存在于图中: {go_id}")
+        raise KeyError(f"GO term not present in graph: {go_id}")
 
     results: List[Dict[str, str]] = []
 
-    # 出边：go_id -> other
+    # out-edges: go_id -> other
     for _, tgt, data in G.out_edges(go_id, data=True):
         tgt_data = G.nodes[tgt]
         results.append(
@@ -258,7 +258,7 @@ def get_neighbors_with_relations(G: nx.DiGraph, go_id: str) -> List[Dict[str, st
             }
         )
 
-    # 入边：other -> go_id
+    # in-edges: other -> go_id
     for src, _, data in G.in_edges(go_id, data=True):
         src_data = G.nodes[src]
         results.append(
@@ -277,14 +277,14 @@ def get_neighbors_with_relations(G: nx.DiGraph, go_id: str) -> List[Dict[str, st
 
 def build_local_subgraph(G: nx.DiGraph, center_go_id: str, radius: int = 1) -> nx.DiGraph:
     """
-    构建以 center_go_id 为中心、距离 <= radius 的局部子图。
-    距离定义为无向最短路径长度。
+    Build a local subgraph centered on center_go_id with distance <= radius.
+    Distance is defined as the undirected shortest-path length.
     """
     if center_go_id not in G:
-        raise KeyError(f"GO term 不存在于图中: {center_go_id}")
+        raise KeyError(f"GO term not present in graph: {center_go_id}")
     undirected = G.to_undirected()
     ego = nx.ego_graph(undirected, center_go_id, radius=radius)
-    # 保留原始方向和边属性
+    # keep the original directions and edge attributes
     nodes = list(ego.nodes())
     sub = G.subgraph(nodes).copy()
     return sub
@@ -301,30 +301,30 @@ RELATION_COLOR = {
 
 def draw_local_go_network(G_local: nx.DiGraph, center_go_id: str, out_prefix: str) -> None:
     """
-    绘制局部网络图：
-        - 节点：显示 name 和 id（\"name\\n(id)\"），中心节点高亮。
-        - 边：根据 rel_type 上色，不同关系类型使用不同颜色。
+    Draw a local network graph:
+        - Nodes: show name and id ("name\n(id)"); the center node is highlighted.
+        - Edges: colored by rel_type; different relation types use different colors.
     """
     if G_local.number_of_nodes() == 0:
-        print("局部子图为空，跳过绘制:", out_prefix)
+        print("Local subgraph is empty, skipping drawing:", out_prefix)
         return
 
-    # 节点标签
+    # node labels
     labels = {}
     node_colors = []
     for n, d in G_local.nodes(data=True):
         name = d.get("name", "")
         labels[n] = f"{name}\n({n})" if name else n
         if n == center_go_id:
-            node_colors.append("#ff7f0e")  # 橙色高亮中心节点
+            node_colors.append("#ff7f0e")  # highlight the center node in orange
         else:
-            node_colors.append("#1f77b4")  # 蓝色
+            node_colors.append("#1f77b4")  # blue
 
     pos = nx.spring_layout(G_local, k=0.8, iterations=200)
 
     plt.figure(figsize=(10, 8))
 
-    # 按关系类型分边，分别画线以控制颜色和图例
+    # split edges by relation type, drawing each separately to control color and legend
     handled_types = set()
     for u, v, data in G_local.edges(data=True):
         rel = data.get("rel_type", "other")
@@ -344,7 +344,7 @@ def draw_local_go_network(G_local: nx.DiGraph, center_go_id: str, out_prefix: st
     nx.draw_networkx_nodes(G_local, pos, node_color=node_colors, node_size=800, alpha=0.9)
     nx.draw_networkx_labels(G_local, pos, labels=labels, font_size=6)
 
-    # 构造图例
+    # build the legend
     from matplotlib.lines import Line2D
 
     legend_handles = []
@@ -368,54 +368,54 @@ def draw_local_go_network(G_local: nx.DiGraph, center_go_id: str, out_prefix: st
     plt.savefig(png_path, dpi=300)
     plt.savefig(pdf_path)
     plt.close()
-    print(f"局部图已保存: {png_path}, {pdf_path}")
+    print(f"Local graphs saved: {png_path}, {pdf_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="从 go-basic.obo 构建 GO 知识图谱并进行可视化与查询。")
-    parser.add_argument("--obo", type=str, default=DEFAULT_OBO, help="go-basic.obo 文件路径")
-    parser.add_argument("--no-cache", action="store_true", help="不使用/更新缓存 pickle")
-    parser.add_argument("--build", action="store_true", help="仅构建 GO 图（并写入缓存）")
-    parser.add_argument("--build-global", action="store_true", help="构建 GO 图并绘制全局图（按 namespace）")
-    parser.add_argument("--query", type=str, help="需要查询的 GO ID，例如 GO:0008150")
-    parser.add_argument("--draw-local", action="store_true", help="在查询时同时绘制局部网络图")
-    parser.add_argument("--radius", type=int, default=1, help="局部网络图的半径（默认 1，仅直接邻居）")
+    parser = argparse.ArgumentParser(description="Build a GO knowledge graph from go-basic.obo, with visualization and queries.")
+    parser.add_argument("--obo", type=str, default=DEFAULT_OBO, help="Path to the go-basic.obo file")
+    parser.add_argument("--no-cache", action="store_true", help="Do not use/update the cached pickle")
+    parser.add_argument("--build", action="store_true", help="Only build the GO graph (and write the cache)")
+    parser.add_argument("--build-global", action="store_true", help="Build the GO graph and draw global graphs (per namespace)")
+    parser.add_argument("--query", type=str, help="GO ID to query, e.g. GO:0008150")
+    parser.add_argument("--draw-local", action="store_true", help="Also draw the local network when querying")
+    parser.add_argument("--radius", type=int, default=1, help="Radius of the local network graph (default 1, direct neighbors only)")
 
     args = parser.parse_args()
 
     use_cache = not args.no_cache
     G = build_go_graph(args.obo, use_cache=use_cache)
-    print(f"GO 图构建完成：节点数={G.number_of_nodes()}, 边数={G.number_of_edges()}")
+    print(f"GO graph built: nodes={G.number_of_nodes()}, edges={G.number_of_edges()}")
 
     if args.build and not args.build_global and not args.query:
-        # 仅构建
+        # build only
         return
 
     if args.build_global:
-        # 为每个 namespace 分别选取前 1000 个节点，并分别绘制三张全局网络图
+        # select the top 1000 nodes per namespace and draw three separate global network graphs
         topk = select_topk_per_namespace(G, k=1000)
         for ns, nodes in topk.items():
             if not nodes:
-                print(f"跳过 namespace {ns}：无节点")
+                print(f"Skipping namespace {ns}: no nodes")
                 continue
             G_sub = G.subgraph(nodes).copy()
             label = _get_namespace_label(ns)
             out_prefix = os.path.join(HERE, f"global_{label}_top1000")
             title = f"GO {label} network (1000 nodes)"
-            # 全局图不显示节点名称，避免拥挤
+            # global graphs hide node names to avoid crowding
             draw_go_graph(G_sub, out_prefix=out_prefix, title=title, draw_labels=False)
 
     if args.query:
         go_id = args.query.strip()
         if go_id not in G:
-            print(f"指定 GO ID 不在图中：{go_id}")
+            print(f"The specified GO ID is not in the graph: {go_id}")
         else:
-            print(f"\n与 {go_id} ({G.nodes[go_id].get('name', '')}) 直接相连的通路及关系：")
+            print(f"\nPathways directly connected to {go_id} ({G.nodes[go_id].get('name', '')}) and their relations:")
             neighbors = get_neighbors_with_relations(G, go_id)
             if not neighbors:
-                print("  无直接相连的通路。")
+                print("  No directly connected pathways.")
             else:
-                print("  出边（该 term 指向上级/相关 term）:")
+                print("  Out-edges (this term pointing to higher-level/related terms):")
                 for row in neighbors:
                     if row["direction"] == "out":
                         print(
@@ -423,7 +423,7 @@ def main():
                             f"-[{row['rel_type']}]-> "
                             f"{row['target_id']} ({row['target_name']})"
                         )
-                print("  入边（下级/相关 term 指向该 term）:")
+                print("  In-edges (lower-level/related terms pointing to this term):")
                 for row in neighbors:
                     if row["direction"] == "in":
                         print(

@@ -2,9 +2,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-本地 KEGG 富集分析（薄封装），调用 enrich_core。
-KEGG 通路无本体层级 → 不做真实路径规则、不做 highlight。
-依赖：pandas, scipy, statsmodels
+Local KEGG enrichment analysis (thin wrapper), calling enrich_core.
+KEGG pathways have no ontology hierarchy → no true path rule, no highlight.
+Dependencies: pandas, scipy, statsmodels
 """
 
 import os
@@ -21,9 +21,9 @@ CACHE_DIR = os.path.join(HERE, "cache")
 
 def prepare_kegg_pathway_csv(go_kegg_csv: str, output_path: str) -> str:
     """
-    从 species/go-kegg/{species_id}.csv 提取 KEGG pathway 映射，
-    生成 (pathway_id, gene_id) 两列 CSV（按 ',' 拆 kegg_pathway，取 protein 列）。
-    保留以兼容旧调用方；推荐使用 gokegg_adapter.to_kegg_pathway_csv 产物。
+    Extract the KEGG pathway mapping from species/go-kegg/{species_id}.csv,
+    generating a two-column (pathway_id, gene_id) CSV (splitting kegg_pathway by ',' and taking the protein column).
+    Kept for backward compatibility with old callers; prefer the output of gokegg_adapter.to_kegg_pathway_csv.
     """
     df = pd.read_csv(go_kegg_csv, low_memory=False)
     records = []
@@ -47,16 +47,16 @@ def local_kegg_enrichment(
     significance_threshold_method: str = "fdr",
     correction_method: str = "fdr_bh",
     all_results: bool = False,
-    # —— 新增 ——
+    # —— new ——
     gscs_method: str = "analytical",
     gscs_num_simulations: int = 2000,
     gscs_seed: int = 0,
     use_cache: bool = True,
 ) -> pd.DataFrame:
     """
-    本地 KEGG 富集分析。significance_threshold_method ∈ {fdr, bonferroni, g_SCS}。
-    返回列：pathway_id, p_value, p_adjusted, term_size, query_size, intersection_size,
-           enrichment_ratio, intersections, significant。
+    Local KEGG enrichment analysis. significance_threshold_method ∈ {fdr, bonferroni, g_SCS}.
+    Returned columns: pathway_id, p_value, p_adjusted, term_size, query_size, intersection_size,
+           enrichment_ratio, intersections, significant.
     """
     pathway_df = pd.read_csv(kegg_pathway_csv)
     pathway_df.columns = ["pathway_id", "gene_id"]
@@ -67,13 +67,13 @@ def local_kegg_enrichment(
     background_genes = set(pathway_df["gene_id"].unique())
     query_genes = input_genes & background_genes
     if not query_genes:
-        print("[KEGG] 输入基因在背景中无匹配")
+        print("[KEGG] No input gene matched the background")
         return pd.DataFrame(columns=[
             "pathway_id", "p_value", "p_adjusted", "term_size", "query_size",
             "intersection_size", "enrichment_ratio", "intersections", "significant",
         ])
 
-    # pathway -> 直接注释基因（无本体，不做传播）
+    # pathway -> directly annotated genes (no ontology, no propagation)
     term_to_genes = defaultdict_set_from_df(pathway_df)
 
     method = significance_threshold_method

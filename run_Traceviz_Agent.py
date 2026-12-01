@@ -1,39 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""Run the Traceviz Agent (基因溯源可解释网络 HTML) independently.
+r"""Run the Traceviz Agent (gene provenance explainable network HTML) independently.
 
-调用重组后的 main/agents/Traceviz_Agent/build_trace_network.py，从一次 pipeline
-运行的产物构建单个自包含离线 HTML 的基因溯源网络 (Gene Provenance Network)：
-以 RRA 排名基因为起点，把 final_score 分量、主题 (theme)、GO/KEGG 条目组、
-GeneProfiler 证据、PPI 伙伴、Mechanism 机制边与 LLM 解释组织成可交互的
-ECharts 网络 (file:// 直接打开、无任何外链)。
+Calls the refactored main/agents/Traceviz_Agent/build_trace_network.py to build a
+single self-contained offline HTML gene provenance network from the artifacts of
+a pipeline run: starting from the RRA-ranked genes, it organizes final_score
+components, themes, GO/KEGG entry groups, GeneProfiler evidence, PPI partners,
+Mechanism edges, and LLM explanations into an interactive ECharts network
+(opens directly via file://, no external links).
 
-输入 (新布局优先, 旧编号/扁平旧名自动回退; 由 data_loading.resolve 处理):
+Inputs (new layout preferred, old numbering/flat legacy names as automatic
+fallback; handled by data_loading.resolve):
     <output>/BioTheme_Agent/{1_Enrich,2_Themebuild,3_Gene_annotate,4_Evidence_map}/
-    <output>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json    网络骨架起点
-    <output>/GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv  RRA 排名
-    <output>/GenePrioritizer_Agent/1_Gene_PPI/                       PPI 边 (可选)
-    <output>/Mechanism_Agent/03_final/                               机制边 (可选)
+    <output>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json    network skeleton starting point
+    <output>/GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv  RRA ranking
+    <output>/GenePrioritizer_Agent/1_Gene_PPI/                       PPI edges (optional)
+    <output>/Mechanism_Agent/03_final/                               mechanism edges (optional)
 
-输出:
+Outputs:
     <output>/Traceviz_Agent/
-        trace_network.html   数据 + ECharts + LLM 解释全内嵌 (典型 1~10 MB)
-        llm_cache.json       LLM 解释缓存 (内容哈希, 重跑只增量补算)
-        build_meta.json      构建元信息 (含 provenance 审计段)
+        trace_network.html   data + ECharts + LLM explanations fully embedded (typically 1~10 MB)
+        llm_cache.json       LLM explanation cache (content-hashed; reruns only compute increments)
+        build_meta.json      build metadata (includes a provenance audit section)
 
-用法 (默认即本项目当前任务):
-    python run_Traceviz_Agent.py                     # out/new, Top-20, LLM 解释前 20 基因
+Usage (defaults match the current task of this project):
+    python run_Traceviz_Agent.py                     # out/new, Top-20, LLM explanations for top 20 genes
     python run_Traceviz_Agent.py --top 50 --llm_genes 50
-    python run_Traceviz_Agent.py --no_llm            # 纯确定性构建 (0 LLM 调用)
-    python run_Traceviz_Agent.py --llm_cache_only    # 只回放已有缓存, 不发起调用
+    python run_Traceviz_Agent.py --no_llm            # purely deterministic build (0 LLM calls)
+    python run_Traceviz_Agent.py --llm_cache_only    # only replay existing cache, no calls made
 
-前置条件: <output_name> 下需已有 BioTheme_Agent 与 GenePrioritizer_Agent 的结果
-(可先运行 run_BioTheme_Agent.py + run_GenePrioritizer_Agent.py; Mechanism_Agent
-输出可选, 缺失时机制边不并入溯源网络)。
+Prerequisites: results of BioTheme_Agent and GenePrioritizer_Agent must already
+exist under <output_name> (run run_BioTheme_Agent.py +
+run_GenePrioritizer_Agent.py first; Mechanism_Agent output is optional — when
+missing, mechanism edges are not merged into the provenance network).
 
-LLM 配置从 main/.env 读取 (GLM_BASE_URL / GLM_API_KEY / GLM_MODEL_NAME;
-旧键 BASE_URL / API_KEY / MODEL 回退)，GLM_THINKING 控制思维链。缺 key 时
-LLM 阶段自动跳过 (不报错), 仍产出确定性网络。
+LLM configuration is read from main/.env (GLM_BASE_URL / GLM_API_KEY /
+GLM_MODEL_NAME; legacy keys BASE_URL / API_KEY / MODEL as fallback); GLM_THINKING
+controls the chain of thought. When the key is missing, the LLM stage is skipped
+automatically (no error) and the deterministic network is still produced.
 """
 
 from __future__ import annotations
@@ -45,7 +49,7 @@ import sys
 import time
 from pathlib import Path
 
-# 避免 numpy(MKL)+torch 的 OpenMP duplicate-lib 崩溃；须在 import torch 之前设置。
+# Avoid the OpenMP duplicate-lib crash from numpy(MKL)+torch; must be set before importing torch.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -53,11 +57,13 @@ MAIN_DIR = ROOT_DIR / "main"
 AGENT_DIR = MAIN_DIR / "agents" / "Traceviz_Agent"
 AGENT_SCRIPT = AGENT_DIR / "build_trace_network.py"
 
-# build_trace_network.py 以平级模块名导入同目录模块 (from data_loading import ...)，
-# 故须先把 agent 目录插入 sys.path 才能按路径加载。
+# build_trace_network.py imports sibling modules by plain module names
+# (from data_loading import ...), so the agent directory must be inserted into
+# sys.path before loading it by path.
 sys.path.insert(0, str(AGENT_DIR))
 
-# Windows 控制台默认 GBK，中文/emoji 打印会触发 UnicodeEncodeError；统一成 UTF-8。
+# Windows consoles default to GBK; printing Chinese/emoji triggers
+# UnicodeEncodeError; force UTF-8 instead.
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")
@@ -70,12 +76,12 @@ load_dotenv(MAIN_DIR / ".env")
 
 
 def _load_agent_module():
-    """按路径加载 agent 模块并注册进 sys.modules (agent 目录已在 sys.path 中)。"""
+    """Load the agent module by path and register it in sys.modules (the agent directory is already in sys.path)."""
     if not AGENT_SCRIPT.exists():
-        raise FileNotFoundError(f"Traceviz Agent 脚本不存在: {AGENT_SCRIPT}")
+        raise FileNotFoundError(f"Traceviz Agent script not found: {AGENT_SCRIPT}")
     spec = importlib.util.spec_from_file_location("build_trace_network", AGENT_SCRIPT)
     module = importlib.util.module_from_spec(spec)
-    # 先注册再 exec: 模块顶层即以平级模块名 import 同目录模块
+    # Register before exec: the module top level imports sibling modules by plain name
     sys.modules["build_trace_network"] = module
     spec.loader.exec_module(module)
     return module
@@ -83,38 +89,38 @@ def _load_agent_module():
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="独立运行 Traceviz Agent (基因溯源可解释网络 HTML)"
+        description="Run the Traceviz Agent (gene provenance explainable network HTML) independently"
     )
-    # --- 基本参数 (默认值即本项目当前任务) ---
+    # --- Basic arguments (defaults match the current task of this project) ---
     parser.add_argument("--output_name", default="out/new",
-                        help="分析输出根目录 (需已含 BioTheme/GenePrioritizer 结果)")
+                        help="analysis output root directory (must already contain BioTheme/GenePrioritizer results)")
     parser.add_argument("--top", type=int, default=20,
-                        help="HTML 默认 Top-N 基因数 (可选 10/20/50/-1 全部)")
-    # --- LLM 解释 (阶段 3) ---
+                        help="default number of Top-N genes in the HTML (10/20/50/-1 all)")
+    # --- LLM explanations (stage 3) ---
     parser.add_argument("--no_llm", action="store_true",
-                        help="跳过 LLM 解释阶段 (不动缓存)")
+                        help="skip the LLM explanation stage (does not touch the cache)")
     parser.add_argument("--llm_cache_only", action="store_true",
-                        help="只回放已有 llm_cache, 不发起任何 LLM 调用")
+                        help="only replay the existing llm_cache, no LLM calls are made")
     parser.add_argument("--llm_genes", type=int, default=20,
-                        help="基因级 LLM 解释数量 (按 RRA 排名, 默认 20)")
-    # --- 构建选项 ---
+                        help="number of gene-level LLM explanations (by RRA rank, default 20)")
+    # --- Build options ---
     parser.add_argument("--skip_checks", action="store_true",
-                        help="跳过 verify_bundle 自检")
+                        help="skip the verify_bundle self-check")
     parser.add_argument("--refresh_echarts", action="store_true",
-                        help="强制重新下载 echarts.min.js (默认用 vendor/ 缓存)")
+                        help="force re-downloading echarts.min.js (uses the vendor/ cache by default)")
     parser.add_argument("--open", action="store_true",
-                        help="构建完成后用浏览器打开 HTML")
+                        help="open the HTML in a browser after the build finishes")
     parser.add_argument("--mechanism_dir", default=None,
-                        help="机制结果目录名 (相对数据集根, 默认 Mechanism_Agent; "
-                             "可指向 mechanism_new 等另一份机制输出)")
+                        help="mechanism results directory name (relative to the dataset root, default Mechanism_Agent; "
+                             "may point to another mechanism output such as mechanism_new)")
     parser.add_argument("--out_dir", default=None,
-                        help="输出目录 (默认 <output_name>/Traceviz_Agent; "
-                             "可指向另一份结果目录)")
+                        help="output directory (default <output_name>/Traceviz_Agent; "
+                             "may point to another results directory)")
     return parser
 
 
 def build_agent_argv(args: argparse.Namespace) -> list[str]:
-    """把 runner 参数翻译成 build_trace_network.py 的 CLI argv。"""
+    """Translate runner arguments into the CLI argv for build_trace_network.py."""
     argv = [
         str(AGENT_SCRIPT),
         "--dataset", args.output_name,
@@ -139,28 +145,30 @@ def build_agent_argv(args: argparse.Namespace) -> list[str]:
 
 
 # =========================================================
-# 步骤级计时: 包装 stdout, 按 agent 的阶段标记行记录时间点
+# Stage-level timing: wrap stdout and record timestamps from the agent's stage marker lines
 # =========================================================
-# 行子串 -> 段起点名 (相邻时间点之差即该段耗时; --no_llm 等缺段自动跳过)
-# 说明: 标记行均在对应阶段「结束后」打印, 故值取下一段的起点名,
-# 使 0_load_dataset → 1_build_graph → 2_llm_explain → 3_checks_render 各自的
-# 时间窗正好覆盖对应工作。
+# Line substring -> segment start name (the difference between adjacent
+# timestamps is that segment's duration; missing segments like --no_llm are skipped)
+# Note: marker lines are printed only "after" the corresponding stage completes,
+# so each value uses the next segment's start name, making the time windows of
+# 0_load_dataset → 1_build_graph → 2_llm_explain → 3_checks_render each cover
+# exactly the corresponding work.
 _TRACE_MARKS = {
-    "加载完成": "1_build_graph",
-    "图构建": "2_llm_explain",
-    "LLM: ": "3_checks_render",       # 命中 "[traceviz] LLM: 新生成/缓存复用 ..."
-    "跳过 LLM 阶段": "3_checks_render",  # 命中 "--no-llm：跳过 LLM 阶段"
+    "loaded": "1_build_graph",
+    "graph built": "2_llm_explain",
+    "LLM: ": "3_checks_render",       # matches "[traceviz] LLM: <new/cache-hit counts> ..."
+    "LLM stage skipped": "3_checks_render",  # matches "--no-llm: LLM stage skipped"
 }
 
 
 class _StageTimingStdout:
-    """透传 stdout; 行级匹配阶段标记行, 记录各段起点时间 (perf_counter)。"""
+    """Pass-through stdout; matches stage marker lines per line and records each segment's start time (perf_counter)."""
 
     def __init__(self, wrapped, marks: dict[str, str]):
         self._wrapped = wrapped
         self._marks = marks
         self._buf = ""
-        self.events: dict[str, float] = {}  # 段名 -> 时间点
+        self.events: dict[str, float] = {}  # segment name -> timestamp
 
     def write(self, s):
         self._buf += s
@@ -174,12 +182,12 @@ class _StageTimingStdout:
     def flush(self):
         return self._wrapped.flush()
 
-    def __getattr__(self, item):  # encoding 等其余属性透传
+    def __getattr__(self, item):  # pass through other attributes such as encoding
         return getattr(self._wrapped, item)
 
 
 def _emit_stage_timings(agent_dir: str, points: list[tuple[str, float]]) -> None:
-    """points = [(段名, 段起点时间)] 按发生顺序; 相邻差为段时长, 末段到当前。"""
+    """points = [(segment name, segment start time)] in occurrence order; adjacent differences are durations, the last segment runs to now."""
     now = time.perf_counter()
     for i, (name, t0) in enumerate(points):
         t1 = points[i + 1][1] if i + 1 < len(points) else now
@@ -192,9 +200,10 @@ def main() -> None:
     ag = _load_agent_module()
 
     argv = build_agent_argv(args)
-    print(f"[Traceviz_Agent] 调用 build_trace_network.main(): {' '.join(argv)}")
+    print(f"[Traceviz_Agent] calling build_trace_network.main(): {' '.join(argv)}")
 
-    # agent 同进程运行, 其阶段行直接 print —— 换 stdout 收集时间点计各段耗时
+    # the agent runs in the same process and prints its stage lines directly —
+    # swap stdout to collect timestamps and time each segment
     t_start = time.perf_counter()
     marker = _StageTimingStdout(sys.stdout, _TRACE_MARKS)
     sys.stdout = marker
@@ -212,10 +221,10 @@ def main() -> None:
 
     out_dir = Path(args.out_dir) if args.out_dir else Path(args.output_name) / "Traceviz_Agent"
     html = out_dir / "trace_network.html"
-    print(f"\n[Traceviz_Agent] 完成 (output={args.output_name})")
-    print(f"  溯源网络 HTML : {html}")
+    print(f"\n[Traceviz_Agent] done (output={args.output_name})")
+    print(f"  provenance network HTML : {html}")
     if html.is_file():
-        print(f"  大小          : {html.stat().st_size / 1e6:.2f} MB")
+        print(f"  size                    : {html.stat().st_size / 1e6:.2f} MB")
     for extra in ("build_meta.json", "llm_cache.json"):
         p = out_dir / extra
         if p.is_file():

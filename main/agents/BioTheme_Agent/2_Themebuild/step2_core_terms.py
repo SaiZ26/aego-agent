@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Step 2 | 模块内去冗余，挑出核心 term（方案 2A：贪婪最大独立集）
-==============================================================
-输入：step1 的 results/01_term_table.csv + results/01_kappa_matrix.csv.gz
-输出：
-    results/02_core_terms.csv           每个模块保留的核心 term
-    results/02_module_core_summary.csv  模块 -> 核心 term 一行式汇总
-    results/02_redundancy_dropped.csv   被去掉的 term 及其代表（可追溯）
+Step 2 | Intra-module redundancy removal, selecting core terms (scheme 2A: greedy maximum independent set)
+=========================================================================================================
+Input: step1's results/01_term_table.csv + results/01_kappa_matrix.csv.gz
+Output:
+    results/02_core_terms.csv           core terms retained per module
+    results/02_module_core_summary.csv  module -> core terms one-line summary
+    results/02_redundancy_dropped.csv   dropped terms and their representatives (traceable)
 
-方法
-----
-按打分降序遍历模块内候选 term，逐个尝试加入核心集：
-若与已入选的任一核心 term kappa > KAPPA_REDUNDANT 则跳过，否则收入。
-这样可保证**核心集内两两 kappa 都低于阈值**——clusterProfiler::simplify()
-的局部邻居判定做不到这一点（链式 A-B-C 会同时留下 A 和 C）。
+Method
+------
+Traverse candidate terms within a module in descending score order, trying to add each to
+the core set: skip if kappa with any already-selected core term > KAPPA_REDUNDANT, otherwise
+keep it. This guarantees **all pairwise kappa within the core set are below the threshold** —
+which clusterProfiler::simplify()'s local-neighbor criterion cannot do (a chain A-B-C keeps
+both A and C).
 
-三条关键规则
-------------
-1. 核心 term 原则上必须是 significant。rescued（不显著）term 在 step1 用来支撑
-   模块结构，但不能代表模块去命名主题；否则会把统计上站不住的 term 写进结论。
-   仅当某模块一个显著 term 都没有时，才降级启用 rescued term 并打上标记。
-2. 打分用 -log10(padj) x log2(1+相对富集倍数) 的复合分数。只按 padj 排会一律
-   偏向基因多的宽泛 term，只按富集倍数排又会偏向 3 个基因的小 term。
-3. 阈值分两级：kappa>=0.30 才进同一模块（step1），kappa>0.50 才算"同一件事"
-   （本步）。两级阈值不同是有意的——同模块不等于同义。
+Three key rules
+---------------
+1. Core terms must in principle be significant. Rescued (non-significant) terms support the
+   module structure in step1, but must not represent the module when naming themes;
+   otherwise statistically unjustified terms would end up in conclusions. Only when a module
+   has no significant term at all, rescued terms are enabled with a downgrade flag.
+2. Scoring uses the composite score -log10(padj) x log2(1+relative fold enrichment). Sorting
+   by padj alone systematically favors broad terms with many genes; sorting by fold enrichment
+   alone favors small terms with 3 genes.
+3. Two-tier thresholds: kappa>=0.30 puts terms in the same module (step1); kappa>0.50 means
+   "the same thing" (this step). The two tiers differ intentionally — same module != synonym.
 """
 
 import gzip
@@ -34,16 +37,16 @@ import numpy as np
 import pandas as pd
 
 # ============================== CONFIG ==============================
-# 与 step1/step3 一致：锚定到 Evidencemap/res/thememiner_agent（供 Evidence Agent 消费）
+# Consistent with step1/step3: anchored to Evidencemap/res/thememiner_agent (consumed by the Evidence Agent)
 _RES = Path(__file__).resolve().parent.parent / "Evidencemap" / "res"
 OUTDIR = _RES / "thememiner_agent"
 TERM_TABLE   = OUTDIR / "01_term_table.csv"
 KAPPA_MATRIX = OUTDIR / "01_kappa_matrix.csv.gz"
 
-KAPPA_REDUNDANT = 0.50   # 模块内判定"同一件事"的 kappa 阈值
-N_CORE_MAX      = 5      # 每模块核心 term 上限（4-6 为宜，太多会稀释主题）
-CORE_MUST_BE_SIG = True  # 核心 term 必须显著；模块无显著 term 时自动降级
-ENSURE_KEGG     = True   # 模块含显著 KEGG 但核心集没选中时，补一个非冗余的
+KAPPA_REDUNDANT = 0.50   # kappa threshold for "the same thing" within a module
+N_CORE_MAX      = 5      # cap on core terms per module (4-6 is sensible; too many dilutes the theme)
+CORE_MUST_BE_SIG = True  # core terms must be significant; auto-downgrade when a module has none
+ENSURE_KEGG     = True   # when a module has significant KEGG but the core set missed it, add a non-redundant one
 SCORE_MODE      = "composite"   # composite | padj | fe
 UNASSIGNED      = "M00_unassigned"
 # ====================================================================
@@ -51,9 +54,10 @@ UNASSIGNED      = "M00_unassigned"
 
 def compute_score(df):
     """
-    复合打分。
-    相对富集倍数 relFE ∝ n_gene / term_size（查询基因数与背景基因组大小对所有
-    term 是同一个常数，比较排序时可以约掉），再除以中位数做无量纲化。
+    Composite score.
+    Relative fold enrichment relFE ∝ n_gene / term_size (the query gene count divided by
+    the background genome size is the same constant for all terms, so it cancels out when
+    comparing/ranking), then divided by the median for dimensionless scaling.
     """
     ratio = df["n_gene"] / df["term_size"]
     rel_fe = ratio / ratio.median()
@@ -68,7 +72,7 @@ def compute_score(df):
 
 
 def greedy_independent_set(sub, K, kappa_cut, n_max):
-    """按 score 降序贪婪选取两两 kappa <= kappa_cut 的 term。"""
+    """Greedy selection in descending score order of terms with pairwise kappa <= kappa_cut."""
     keep, dropped = [], []
     for tid in sub.sort_values("score", ascending=False)["term_id"]:
         if not keep:
@@ -112,18 +116,19 @@ def main():
 
     core_rows, drop_rows, notes = [], [], []
     for module, g in df.groupby("module"):
-        # 未参与聚类的 term 没有 kappa 值，不能进贪婪流程，直接记为非核心
+        # Terms that did not participate in clustering have no kappa values, cannot enter
+        # the greedy flow, and are recorded directly as non-core
         elig = g[g.get("clustering_eligible", True).astype(bool)]
         for r in g[~g["term_id"].isin(elig["term_id"])].itertuples():
             drop_rows.append({"module": module, "term_id": r.term_id,
                               "drop_reason": f"not_clustered({r.exclusion_reason})",
                               "represented_by": "", "kappa_with_rep": np.nan})
 
-        # --- 候选池：优先只用显著 term ---
+        # --- Candidate pool: prefer significant terms only ---
         cand = elig[elig["significant"]] if CORE_MUST_BE_SIG else elig
         degraded = False
         if len(cand) == 0:
-            cand, degraded = elig, True    # 无显著 term，降级启用 rescued
+            cand, degraded = elig, True    # no significant terms; downgrade to rescued
         if len(cand) == 0:
             notes.append({"module": module, "degraded_to_rescued": False,
                           "kegg_rule_applied": False})
@@ -131,7 +136,7 @@ def main():
 
         keep, dropped = greedy_independent_set(cand, K, KAPPA_REDUNDANT, N_CORE_MAX)
 
-        # --- 可选：保证 KEGG 证据不被丢掉 ---
+        # --- Optional: ensure KEGG evidence is not lost ---
         kegg_added = ""
         if ENSURE_KEGG:
             kegg = cand[(cand["source"] == "KEGG") & (~cand["term_id"].isin(keep))]
@@ -142,7 +147,7 @@ def main():
                     kegg_added = best["term_id"]
                     dropped = [d for d in dropped if d["term_id"] != best["term_id"]]
 
-        # 未进入候选池的 rescued term 一并记录为已丢弃
+        # Rescued terms excluded from the candidate pool are also recorded as dropped
         for tid in elig.loc[~elig["term_id"].isin(cand["term_id"]), "term_id"]:
             sims = K.loc[tid, keep]
             drop_rows.append({"module": module, "term_id": tid,
@@ -194,16 +199,16 @@ def main():
             .sort_values("module", key=lambda s: s.replace(UNASSIGNED, "M99")))
     summ.to_csv(OUTDIR / "02_module_core_summary.csv", index=False)
 
-    print(f"[OK] {len(df)} term -> {len(core)} 个核心 term，跨 {core['module'].nunique()} 个模块")
+    print(f"[OK] {len(df)} terms -> {len(core)} core terms across {core['module'].nunique()} modules")
     nc = dropped_df["drop_reason"].str.startswith("not_clustered").sum()
-    print(f"     压缩率 {len(core) / len(df):.1%}；"
-          f"冗余去除 {(dropped_df['drop_reason'] == 'redundant').sum()}，"
-          f"不显著剔除 {(dropped_df['drop_reason'] == 'not_significant').sum()}，"
-          f"超出上限 {(dropped_df['drop_reason'] == 'over_n_core_max').sum()}，"
-          f"未聚类({nc}, 全在 M00)")
+    print(f"     compression {len(core) / len(df):.1%}; "
+          f"redundancy removed {(dropped_df['drop_reason'] == 'redundant').sum()}, "
+          f"not significant {(dropped_df['drop_reason'] == 'not_significant').sum()}, "
+          f"over cap {(dropped_df['drop_reason'] == 'over_n_core_max').sum()}, "
+          f"not clustered ({nc}, all in M00)")
     if summ["degraded_to_rescued"].any():
         bad = summ.loc[summ["degraded_to_rescued"], "module"].tolist()
-        print(f"     [!] 无显著 term、已降级用 rescued 的模块: {bad}")
+        print(f"     [!] modules with no significant terms, downgraded to rescued: {bad}")
     print()
     print(summ[["module", "compression", "n_core", "core_sources", "core_terms"]]
           .to_string(index=False, max_colwidth=95))

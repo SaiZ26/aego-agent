@@ -1,38 +1,42 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Evidence Agent — 三阶段证据映射
-================================
+Evidence Agent — Three-stage evidence mapping
+=============================================
 
-  Stage1_core_term            确定性直接映射
-      读 01_term_table.csv，除 M00_unassigned 外各模块的 GO/KEGG term
-      所对应的基因，直接映射到该模块的主题。
-      基因置信度沿用原公式：0.75 + 0.25 * logistic(-log10 p) + 命中数加成。
+  Stage1_core_term            Deterministic direct mapping
+      For each module in 01_term_table.csv except M00_unassigned, the genes
+      of its GO/KEGG terms are mapped directly to that module's theme.
+      Gene confidence reuses the original formula: 0.75 + 0.25 * logistic(-log10 p) + hit-count bonus.
 
-  Stage1_unassigned_semantic  未分配池差异基因语义补位
-      M00_unassigned 的 term 基因并集 − 其余模块 term 基因并集 = 差异基因，
-      与各主题锚点算语义相似度，分配到最高的主题（不设阈值）。
-      按构造，这批基因与 Stage1_core_term 天然不重叠。
+  Stage1_unassigned_semantic  Semantic backfill of the unassigned-pool diff genes
+      Diff genes = (gene union of M00_unassigned terms) − (gene union of the
+      other modules' terms). Each diff gene is compared semantically to every
+      theme's anchors and assigned to the best-matching theme (no threshold).
+      By construction these genes never overlap with Stage1_core_term.
 
-  Stage2_semantic_best        其余输入基因语义映射
-      剩余基因与各主题算 MedCPT 语义相似度(weighted_sim)；与所有主题的最大相似度
-      < SIM_THRESHOLD(默认 0.60) 的基因直接丢弃，>= 0.60 的基因分配到相似度最高的主题。
+  Stage2_semantic_best        Semantic mapping of the remaining input genes
+      Remaining genes are scored against every theme with MedCPT semantic
+      similarity (weighted_sim). Genes whose best similarity across all themes
+      is < SIM_THRESHOLD (default 0.60) are discarded; those >= 0.60 are
+      assigned to the most similar theme.
 
-主题锚点文本 = 该主题下所有 GO/KEGG term 的功能名（THEME_TEXT_MODE="anchors"）。
-term 名来自本体，跨 run 不变，不受 LLM 改写主题名影响。
+Theme anchor text = the function names of all GO/KEGG terms under that theme
+(THEME_TEXT_MODE="anchors"). Term names come from the ontology, so they are
+stable across runs and unaffected by LLM-renamed themes.
 
-主题置信度两种算法（THEME_CONF_MODE）：
-  mean      主题内所有基因置信度的均值
-  context   0.5 * 基因置信度均值 + 0.5 * cos(主题锚点, EXPERIMENT_CONTEXT)
-            仅在提供 EXPERIMENT_CONTEXT 时可用
+Two theme-confidence algorithms (THEME_CONF_MODE):
+  mean      mean of all gene confidences within the theme
+  context   0.5 * mean gene confidence + 0.5 * cos(theme anchors, EXPERIMENT_CONTEXT)
+            only available when EXPERIMENT_CONTEXT is provided
 
-输入：
+Inputs:
   <term_table>                                     01_term_table.csv
-  enrich_agent/gokegg/*.json                       GO/KEGG term（含 genes）
-  thememiner_agent/Thememiner.json                 主题定义
+  enrich_agent/gokegg/*.json                       GO/KEGG terms (with genes)
+  thememiner_agent/Thememiner.json                 theme definitions
   evidence_agent/genes_with_planteome_annotations.json
 
-输出（evidence_agent/）：
+Outputs (evidence_agent/):
   stage1_core_mappings.json / stage1_mappings.json / stage2_mappings.json
   final_mapping.json / theme_mappings_result.json / theme_gene_pairs.json
 """
@@ -63,11 +67,12 @@ if _PROJECT_ROOT not in sys.path:
 
 
 def _main_dir() -> str:
-    """定位 main/ 目录（含 embedding_model/ 与 species/）。
+    """Locate the main/ directory (containing embedding_model/ and species/).
 
-    优先读环境变量 GENEAGENT_MAIN_DIR（geneagent.run_agent 启动时按快照根的
-    main_dir.txt 设置，使本包可从任意位置引用仓库级 MedCPT 模型与缓存）；
-    未设置时沿父目录向上探测。"""
+    Prefers the GENEAGENT_MAIN_DIR environment variable (set by geneagent.run_agent
+    at startup from main_dir.txt in the snapshot root, so this package can reference
+    the repo-level MedCPT model and cache from anywhere); otherwise walks up parent
+    directories to detect it."""
     env_main = os.environ.get("GENEAGENT_MAIN_DIR")
     if env_main and os.path.isdir(os.path.join(env_main, "embedding_model")) \
             and os.path.isdir(os.path.join(env_main, "species")):
@@ -78,34 +83,34 @@ def _main_dir() -> str:
                 and os.path.isdir(os.path.join(cur, "species"))):
             return cur
         cur = os.path.dirname(cur)
-    return os.path.dirname(_PROJECT_ROOT)  # 兜底: 保持旧行为
+    return os.path.dirname(_PROJECT_ROOT)  # fallback: keep the old behavior
 
 
 # =========================================================
-# 全局配置
+# Global configuration
 # =========================================================
 
-SIM_THRESHOLD = 0.60          # Stage2 保留阈值：与所有主题的最大语义相似度 < 此值则丢弃
-THRESHOLD_ON = "weighted_sim"  # 阈值作用于 MedCPT 语义相似度(weighted_sim)，不再用注释完整度折算的 final_score
+SIM_THRESHOLD = 0.60          # Stage2 retention threshold: genes whose max similarity across all themes is below this are discarded
+THRESHOLD_ON = "weighted_sim"  # the threshold applies to MedCPT semantic similarity (weighted_sim), no longer to the annotation-completeness-derived final_score
 
-# 主题锚点文本来源：
-#   "anchors" = 该主题下 GO/KEGG term 的功能名（默认，跨 run 稳定）
-#   "name"    = 仅主题名称
-#   "both"    = 主题名 + term 功能名
+# Source of the theme anchor text:
+#   "anchors" = function names of the theme's GO/KEGG terms (default, stable across runs)
+#   "name"    = theme name only
+#   "both"    = theme name + term function names
 THEME_TEXT_MODE = "anchors"
 
-# 主题置信度算法："mean" 或 "context"
+# Theme confidence algorithm: "mean" or "context"
 THEME_CONF_MODE = "mean"
-# 实验背景描述；提供后可用 THEME_CONF_MODE="context"
+# Experiment context description; enables THEME_CONF_MODE="context" when provided
 EXPERIMENT_CONTEXT = ""
-CONTEXT_WEIGHT = 0.7          # context 模式下语义相似度(背景)权重；基因置信度权重 = 1 - 此值 = 0.3
-# context 模式（新版）：主题置信度 = CORE_TERM_SIM_WEIGHT * (核心term↔背景语义相似度, min-max)
-#                                    + LLM_SCORE_WEIGHT * (LLM 对「核心term 与 背景」相关性评分)
+CONTEXT_WEIGHT = 0.7          # weight of semantic similarity (context) in context mode; gene-confidence weight = 1 - this = 0.3
+# context mode (new): theme confidence = CORE_TERM_SIM_WEIGHT * (core-term<->context semantic similarity, min-max)
+#                                    + LLM_SCORE_WEIGHT * (LLM relevance score of "core terms vs context")
 CORE_TERM_SIM_WEIGHT = 0.1
 LLM_SCORE_WEIGHT = 0.9
-LLM_REL_MODEL = ""            # LLM 相关性评分模型；空 -> 读 .env 的 GLM_MODEL_NAME/MODEL
+LLM_REL_MODEL = ""            # LLM relevance-scoring model; empty -> read GLM_MODEL_NAME/MODEL from .env
 
-# Stage1_core_term 置信度公式的半饱和常数
+# Half-saturation constant in the Stage1_core_term confidence formula
 CONF_HALF_SAT = 10.0
 
 UNASSIGNED_PATTERNS = ("m00", "unassigned")
@@ -123,7 +128,7 @@ def log(msg: str):
 
 
 # =========================================================
-# 数据加载
+# Data loading
 # =========================================================
 
 def load_json(path: str):
@@ -138,7 +143,7 @@ def load_annotations(output_base: str) -> list:
                os.path.join(profiler_dir, "genes_with_planteome_annotations.json")):
         if os.path.exists(ap):
             return load_json(ap)
-    raise FileNotFoundError("genes_with_planteome_annotations.json 未找到")
+    raise FileNotFoundError("genes_with_planteome_annotations.json not found")
 
 
 def is_unassigned_theme(t: dict) -> bool:
@@ -164,11 +169,12 @@ def theme_term_ids(t: dict) -> List[str]:
 
 def load_term_gene_index(output_base: str) -> Dict[str, dict]:
     """
-    term_id -> {"name": 功能名, "genes": set(基因)}。
+    term_id -> {"name": function name, "genes": set(genes)}.
 
-    显著与不显著 term 都读入：Stage1_unassigned 要算的是"M00 的 term 基因"减去
-    "其余模块 term 基因"，两边必须用同一套完整的 term-基因对应关系，
-    只读显著 term 会让差集虚高。
+    Both significant and non-significant terms are loaded: Stage1_unassigned needs
+    "gene union of M00 terms" minus "gene union of other modules' terms", and both
+    sides must use the same complete term-gene mapping. Loading only significant
+    terms would inflate the difference set.
     """
     enrich_dir = os.path.join(output_base, "enrich_agent")
     idx: Dict[str, dict] = {}
@@ -189,14 +195,14 @@ def load_term_gene_index(output_base: str) -> Dict[str, dict]:
                     idx[tid] = {"name": nm, "genes": genes}
             loaded.append(fn)
             break
-    log(f"   term 索引: {len(idx)} 个 term（来自 {len(loaded)} 个文件）")
+    log(f"   term index: {len(idx)} terms (from {len(loaded)} files)")
     return idx
 
 
 def load_term_table(path: str) -> List[dict]:
     """
-    读 Step1 产出的 01_term_table.csv。
-    需要的列：module, term_id, description, source, p_value, genes(以 / 分隔)。
+    Read the 01_term_table.csv produced by Step 1.
+    Required columns: module, term_id, description, source, p_value, genes (separated by /).
     """
     rows = []
     with open(path, newline="", encoding="utf-8") as f:
@@ -214,36 +220,37 @@ def load_term_table(path: str) -> List[dict]:
                 "p_value": pv,
                 "genes": genes,
             })
-    log(f"   term_table: {len(rows)} 行, "
-        f"{len({r['module'] for r in rows})} 个模块")
+    log(f"   term_table: {len(rows)} rows, "
+        f"{len({r['module'] for r in rows})} modules")
     return rows
 
 
 def _theme_sort_key(tid: str):
-    """theme_id 可能是 '3' 也可能是 'M03'，统一抽数字排序。"""
+    """theme_id may be '3' or 'M03'; extract the number for consistent sorting."""
     m = re.search(r"\d+", str(tid))
     return (0, int(m.group())) if m else (1, str(tid))
 
 
 # =========================================================
-# 文本编码器
+# Text encoders
 # =========================================================
 
-# ---- evidence_embedding_cache 命中（文本哈希跳过 MedCPT）----
-# 缓存由 main/species/build_evidence_embeddings.py 预生成（mean/512/L2），存于
-# main/species/evidence_embedding_cache/*.npz，key = sha256(clean_text(text))[:16]。
-# 命中即跳过 MedCPT 编码，大幅加速 Stage1_unassigned / Stage2 的基因与主题锚点编码。
+# ---- evidence_embedding_cache hits (text-hash bypasses MedCPT) ----
+# The cache is pre-generated by main/species/build_evidence_embeddings.py (mean/512/L2),
+# stored in main/species/evidence_embedding_cache/*.npz, key = sha256(clean_text(text))[:16].
+# A cache hit skips MedCPT encoding, greatly speeding up gene and theme-anchor encoding
+# in Stage1_unassigned / Stage2.
 _EMBED_CACHE: Optional[dict] = None
 
 
 def _embed_cache_dir() -> str:
-    # 缓存在 main/species/evidence_embedding_cache。
+    # Cache lives in main/species/evidence_embedding_cache.
     return os.path.join(_main_dir(), "species", "evidence_embedding_cache")
 
 
 def _load_embed_cache() -> dict:
-    """加载 evidence_embedding_cache 下所有 *.npz，合并为 {text_hash: np.float32[768]}。
-    与 build_evidence_embeddings.py 的 key (sha256(clean_text(text))[:16]) 一致。"""
+    """Load all *.npz under evidence_embedding_cache, merged into {text_hash: np.float32[768]}.
+    Keys match build_evidence_embeddings.py (sha256(clean_text(text))[:16])."""
     global _EMBED_CACHE
     if _EMBED_CACHE is not None:
         return _EMBED_CACHE
@@ -260,8 +267,8 @@ def _load_embed_cache() -> dict:
                 for k, v in zip(keys, vecs):
                     cache[k] = v
             except Exception as e:
-                log(f"  [embed-cache] 跳过 {fn}: {e}")
-    log(f"  [embed-cache] 加载 {len(cache)} 条预计算向量 (来自 {cdir})")
+                log(f"  [embed-cache] skipping {fn}: {e}")
+    log(f"  [embed-cache] loaded {len(cache)} precomputed vectors (from {cdir})")
     _EMBED_CACHE = cache
     return cache
 
@@ -272,7 +279,7 @@ def _text_hash(text: str) -> str:
 
 
 class MedCPTEncoder:
-    """MedCPT 句向量。"""
+    """MedCPT sentence embeddings."""
 
     name = "medcpt"
 
@@ -280,7 +287,7 @@ class MedCPTEncoder:
         from transformers import AutoTokenizer, AutoModel
         if model_dir is None:
             model_dir = os.path.join(_main_dir(), "embedding_model", "medcpt")
-        log(f"\n🧠 加载 MedCPT 模型: {model_dir}")
+        log(f"\n🧠 Loading MedCPT model: {model_dir}")
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
         self.model = AutoModel.from_pretrained(model_dir).to(self.device)
@@ -292,9 +299,10 @@ class MedCPTEncoder:
         texts = [t for t in texts if t and t.strip()]
         if not texts:
             return None
-        # 1) evidence_embedding_cache 命中（按 clean_text 哈希）：命中直接用预计算向量，
-        #    未命中的才送 MedCPT 批量编码。编码方式与 build_evidence_embeddings.py 一致，
-        #    故命中向量与实时编码可混用。
+        # 1) evidence_embedding_cache hits (by clean_text hash): hit texts reuse the
+        #    precomputed vectors; only misses are batch-encoded by MedCPT. Encoding is
+        #    identical to build_evidence_embeddings.py, so cached and fresh vectors are
+        #    interchangeable.
         cache = _load_embed_cache()
         vecs: list = [None] * len(texts)
         miss_idx: list = []
@@ -323,18 +331,21 @@ class MedCPTEncoder:
 
 class LexicalEncoder:
     """
-    离线回退编码器：HashingVectorizer 词袋 + L2 归一化，无状态、无需下载权重。
+    Offline fallback encoder: HashingVectorizer bag-of-words + L2 normalization;
+    stateless, no weights to download.
 
-    只做词面重叠，不理解同义词（"jasmonate" 与 "JA signalling" 相似度会偏低），
-    结果与 MedCPT 不可直接比较。仅用于无法加载 MedCPT 时跑通流程。
+    It only measures lexical overlap and does not understand synonyms
+    ("jasmonate" vs "JA signalling" scores lower); results are not directly
+    comparable to MedCPT. Used only to keep the pipeline running when MedCPT
+    cannot be loaded.
     """
 
     name = "lexical"
 
     def __init__(self, n_features: int = 2 ** 14):
         from sklearn.feature_extraction.text import HashingVectorizer
-        log(f"\n🔤 使用词面回退编码器 LexicalEncoder (dim={n_features})")
-        log("   ⚠️ 非语义模型，相似度数值与 MedCPT 不可比")
+        log(f"\n🔤 Using lexical fallback encoder LexicalEncoder (dim={n_features})")
+        log("   ⚠️ Non-semantic model; similarity values are not comparable to MedCPT")
         self.vec = HashingVectorizer(n_features=n_features, alternate_sign=False,
                                      ngram_range=(1, 2), lowercase=True,
                                      norm=None, stop_words="english")
@@ -348,7 +359,7 @@ class LexicalEncoder:
 
 
 def build_encoder(kind: str, model_dir: Optional[str] = None):
-    """kind: medcpt | lexical | auto（auto 优先 MedCPT，失败回退词面）。"""
+    """kind: medcpt | lexical | auto (auto prefers MedCPT and falls back to lexical on failure)."""
     if kind == "lexical":
         return LexicalEncoder()
     try:
@@ -356,13 +367,13 @@ def build_encoder(kind: str, model_dir: Optional[str] = None):
     except Exception as e:
         if kind == "medcpt":
             raise
-        log(f"   ⚠️ MedCPT 不可用（{type(e).__name__}: {e}），回退词面编码器")
+        log(f"   ⚠️ MedCPT unavailable ({type(e).__name__}: {e}); falling back to lexical encoder")
         return LexicalEncoder()
 
 
 def build_theme_embeddings(encoder, themes: List[dict],
                            term_index: Dict[str, dict]) -> Dict[str, torch.Tensor]:
-    """每个主题的锚点向量集合，tid -> [n_anchors, dim]。"""
+    """Anchor-vector set per theme, tid -> [n_anchors, dim]."""
     embs: Dict[str, torch.Tensor] = {}
     for t in themes:
         tid = str(t["module_id"])
@@ -382,14 +393,14 @@ def build_theme_embeddings(encoder, themes: List[dict],
         if e is not None:
             embs[tid] = e
     n_anchor = sum(v.shape[0] for v in embs.values())
-    log(f"   主题锚点向量: {len(embs)} 个主题 / {n_anchor} 条锚点 "
+    log(f"   theme anchor vectors: {len(embs)} themes / {n_anchor} anchors "
         f"(mode={THEME_TEXT_MODE})")
     return embs
 
 
 def build_gene_embeddings(encoder, annotations: list,
                           gene_ids: List[str]) -> Tuple[dict, dict, dict]:
-    """一批基因的 function / go 两视角向量。"""
+    """Function / GO two-view vectors for a batch of genes."""
     func_embs, go_embs, info_map = {}, {}, {}
     func_ids, func_texts, go_ids, go_texts = [], [], [], []
 
@@ -421,7 +432,8 @@ def build_gene_embeddings(encoder, annotations: list,
 @torch.no_grad()
 def score_gene_vs_themes(gid: str, info: dict, func_embs: dict, go_embs: dict,
                          theme_embs: Dict[str, torch.Tensor]) -> List[dict]:
-    """基因 vs 各主题：每视角对该主题全部锚点取平均余弦，两视角再平均，乘完整度系数。"""
+    """Gene vs each theme: per view, average cosine over all the theme's anchors; then
+    average the two views and multiply by the completeness coefficient."""
     func_emb = func_embs.get(gid)
     go_emb = go_embs.get(gid)
     has_func = func_emb is not None
@@ -473,11 +485,11 @@ def _fields_str(sim_details: dict) -> str:
 
 
 # =========================================================
-# 文本清洗 / Planteome 注释 / 基因文本提取（沿用原实现）
+# Text cleaning / Planteome annotations / gene text extraction (reuses original implementation)
 # =========================================================
 
 def clean_text(text: str) -> str:
-    """清洗文本：替换 | 为逗号，去除多余空白。"""
+    """Clean text: replace | with commas and collapse extra whitespace."""
     if not text or text == "None":
         return ""
     text = re.sub(r"\s*\|\s*", ", ", str(text))
@@ -486,7 +498,7 @@ def clean_text(text: str) -> str:
 
 
 # =========================================================
-# Planteome API（补充 Function+GO 都空的基因）
+# Planteome API (for genes with both Function and GO empty)
 # =========================================================
 
 def ensure_parent_dir(p: str) -> None:
@@ -623,8 +635,8 @@ def inject_planteome_annotations(
     progress_every: int = 50,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    对每个基因补充 Planteome 注释。
-    仅当 Function 和 Gene Ontology 都为空时才查询 Planteome API。
+    Fill in Planteome annotations for each gene.
+    Only queries the Planteome API when both Function and Gene Ontology are empty.
     """
     cache = {}
     if cache_path:
@@ -642,7 +654,7 @@ def inject_planteome_annotations(
         func_v = row.get("Function", None)
         go_v = row.get("Gene Ontology", None)
 
-        # 仅当 Function 和 GO 都缺失时，才查 Planteome
+        # Only query Planteome when both Function and GO are missing
         if not (_is_nullish(func_v) and _is_nullish(go_v)):
             if "Planteome_Annotations" not in row:
                 row["Planteome_Annotations"] = ""
@@ -694,13 +706,13 @@ def inject_planteome_annotations(
 
 
 # =========================================================
-# 基因文本提取
+# Gene text extraction
 # =========================================================
 
 
 def get_gene_text(annotations: dict, gene_id: str, view: str) -> str:
     """
-    获取基因的指定视角文本。
+    Get a gene's text for the given view.
     view: 'function' | 'go' | 'planteome' | 'other'
     """
     ann = next((g for g in annotations if g["Gene ID"] == gene_id), {})
@@ -723,7 +735,7 @@ def get_gene_text(annotations: dict, gene_id: str, view: str) -> str:
 
 
 def get_gene_info(annotations: list, gene_id: str) -> dict:
-    """返回基因的注释质量分类。"""
+    """Return the gene's annotation-quality category."""
     func = get_gene_text(annotations, gene_id, "function")
     go = get_gene_text(annotations, gene_id, "go")
     pla = get_gene_text(annotations, gene_id, "planteome")
@@ -749,10 +761,11 @@ def get_gene_info(annotations: list, gene_id: str) -> dict:
 
 
 def get_theme_text(themes: list, theme_id: str) -> str:
-    """生成 Theme 的嵌入文本：仅主题名称（不再拼 description）。
+    """Build the embedding text for a theme: theme name only (no longer concatenates description).
 
-    Stage2 语义相似度用 MedCPT 对基因注释 vs 主题文本算余弦；
-    主题文本这里只取 theme_name（description 跨 run 被 LLM 重写会导致向量漂移）。
+    Stage2 semantic similarity uses MedCPT cosine between gene annotations and theme text;
+    here the theme text is only theme_name (descriptions get rewritten by the LLM across runs,
+    which would make the vectors drift).
     """
     for t in themes:
         if str(t["module_id"]) == theme_id:
@@ -760,7 +773,8 @@ def get_theme_text(themes: list, theme_id: str) -> str:
     return ""
 
 def get_gene_info_fast(ann_index: dict, gene_id: str) -> dict:
-    """get_gene_info 的索引版：注释表预先转成 dict，避免每个基因线性扫描。"""
+    """Indexed version of get_gene_info: converts the annotation table to a dict up front,
+    avoiding a linear scan per gene."""
     ann = ann_index.get(gene_id, {})
     func = clean_text(ann.get("Function", ""))
     go = clean_text(ann.get("Gene Ontology", ""))
@@ -781,17 +795,18 @@ def get_gene_info_fast(ann_index: dict, gene_id: str) -> dict:
 
 
 # =========================================================
-# Stage1_core_term：term_table 中非 M00 模块的 term 基因直接映射
+# Stage1_core_term: genes of non-M00 terms in term_table mapped directly
 # =========================================================
 
 def run_stage1_core_term(output_base: str, term_rows: List[dict],
                          themes: List[dict]) -> dict:
     """
-    01_term_table.csv 中，除 M00_unassigned 外各模块的 GO/KEGG term 所对应的基因，
-    直接映射到该模块对应的主题。这是最强的证据——基因确实出现在该模块某个
-    富集 term 的命中列表里，不需要语义推断。
+    For each module in 01_term_table.csv except M00_unassigned, the genes of its
+    GO/KEGG terms are mapped directly to that module's theme. This is the strongest
+    evidence — the gene actually appears in the hit list of one of the module's
+    enriched terms — no semantic inference needed.
 
-    基因置信度沿用原公式（半饱和 logistic + 命中 term 数加成）：
+    Gene confidence reuses the original formula (half-saturation logistic + hit-term bonus):
         raw       = -log10(p_value)
         log_score = raw / (raw + C)          C = CONF_HALF_SAT
         bonus     = min((hit_term_count - 1) * 0.02, 0.10)
@@ -801,15 +816,15 @@ def run_stage1_core_term(output_base: str, term_rows: List[dict],
     os.makedirs(evidence_dir, exist_ok=True)
 
     log(f"\n{'=' * 60}")
-    log("🔹 Stage1_core_term：模块 term 基因直接映射")
+    log("🔹 Stage1_core_term: direct mapping of module term genes")
     log(f"{'=' * 60}")
 
     theme_name = {str(t["module_id"]): t.get("theme_name", "") for t in themes}
     rows = [r for r in term_rows if not is_unassigned_module(r["module"])]
     skipped_m00 = len(term_rows) - len(rows)
-    log(f"   参与直接映射的 term: {len(rows)}（跳过 M00 的 {skipped_m00} 个）")
+    log(f"   terms used for direct mapping: {len(rows)} (skipped {skipped_m00} from M00)")
 
-    # gene -> module -> 证据聚合
+    # gene -> module -> evidence aggregation
     agg: Dict[str, Dict[str, dict]] = defaultdict(dict)
     for r in rows:
         mod = r["module"]
@@ -859,9 +874,9 @@ def run_stage1_core_term(output_base: str, term_rows: List[dict],
             })
         gene_first.append({"Gene ID": gid, "matches": matches})
 
-    log(f"   映射基因: {len(gene_first)}   gene-theme pairs: {len(mappings)}")
+    log(f"   mapped genes: {len(gene_first)}   gene-theme pairs: {len(mappings)}")
     multi = sum(1 for gf in gene_first if len(gf["matches"]) > 1)
-    log(f"   命中多个主题的基因: {multi}")
+    log(f"   genes hitting multiple themes: {multi}")
 
     out = {
         "stage1_core_mappings": mappings,
@@ -875,30 +890,31 @@ def run_stage1_core_term(output_base: str, term_rows: List[dict],
     out_path = os.path.join(evidence_dir, "stage1_core_mappings.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
-    log(f"✅ 已保存: {out_path}")
+    log(f"✅ Saved: {out_path}")
 
     if mappings:
         per = defaultdict(int)
         for m in mappings:
             per[m["theme_id"]] += 1
-        log("\n📊 Stage1_core_term 主题分布 (top 10):")
+        log("\n📊 Stage1_core_term theme distribution (top 10):")
         for tid, n in sorted(per.items(), key=lambda x: -x[1])[:10]:
-            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} 基因")
+            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} genes")
         cs = [m["confidence"] for m in mappings]
-        log(f"   置信度: 最小 {min(cs):.4f}  最大 {max(cs):.4f}  平均 {sum(cs)/len(cs):.4f}")
+        log(f"   confidence: min {min(cs):.4f}  max {max(cs):.4f}  mean {sum(cs)/len(cs):.4f}")
 
     return out
 
 
 # =========================================================
-# Stage1_unassigned_semantic：M00 差异基因语义补位
+# Stage1_unassigned_semantic: semantic backfill of M00 diff genes
 # =========================================================
 
 def load_core_terms(output_base: str) -> Dict[str, list]:
-    """02_core_terms.csv -> {module_id: [核心 term_id, ...]}（每主题的核心 term）。
+    """02_core_terms.csv -> {module_id: [core term_id, ...]} (each theme's core terms).
 
-    返回 term_id（而非 description），供 run_stage1_unassigned 经 term_index
-    解析核心 term 功能名作为锚点；description 视角见 load_core_term_descriptions。
+    Returns term_ids (not descriptions) so run_stage1_unassigned can resolve the core
+    terms' function names as anchors via term_index; see load_core_term_descriptions
+    for the description view.
     """
     p = os.path.join(output_base, "thememiner_agent", "02_core_terms.csv")
     core: Dict[str, list] = {}
@@ -915,14 +931,16 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
                           annotations: list,
                           already_mapped: Set[str]) -> dict:
     """
-    Stage1 第二步：M00-only 差异基因按「核心 term」语义补位到最高相似主题。
+    Stage1 second step: M00-only diff genes are semantically backfilled to the
+    most similar theme based on "core terms".
 
-    差异基因 = (01_term_table.csv 中 M00_unassigned 各 term 的基因并集)
-               − (Thememiner.json 所有主题 term 的基因并集)
-    锚点 = 每个主题「核心 term」(02_core_terms.csv) 名称的 MedCPT 向量；
-           某主题无核心 term 时退回该主题全部 term 名。
-    分配 = argmax 语义相似度，不设阈值（把 M00 残留基因都补进主题）。
-    无注释文本的基因跳过（留给 Stage2 处理）。
+    Diff genes = (gene union of each M00_unassigned term in 01_term_table.csv)
+                 − (gene union of all themes' terms in Thememiner.json)
+    Anchors = MedCPT vectors of each theme's "core term" (02_core_terms.csv) names;
+              when a theme has no core terms, fall back to all of its term names.
+    Assignment = argmax semantic similarity, no threshold (backfill all residual
+    M00 genes into themes).
+    Genes without annotation text are skipped (left for Stage2).
     """
     evidence_dir = os.path.join(output_base, "evidence_agent")
     real_themes = [t for t in themes if not is_unassigned_theme(t)]
@@ -930,10 +948,10 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
     theme_name = {str(t["module_id"]): t.get("theme_name", "") for t in themes}
 
     log(f"\n{'=' * 60}")
-    log("🔹 Stage1_unassigned_semantic：M00 差异基因按核心 term 语义补位")
+    log("🔹 Stage1_unassigned_semantic: semantic backfill of M00 diff genes by core term")
     log(f"{'=' * 60}")
 
-    # ---- M00 基因 vs 所有真实主题 term 基因（均来自 01_term_table.csv）----
+    # ---- M00 genes vs all real themes' term genes (both from 01_term_table.csv) ----
     m00_genes, theme_genes = set(), set()
     for r in term_rows:
         gs = set(r.get("genes", []))
@@ -942,24 +960,24 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
         elif r["module"] in real_ids:
             theme_genes |= gs
     diff_genes = m00_genes - theme_genes - already_mapped
-    log(f"   M00 term 基因并集:        {len(m00_genes)}")
-    log(f"   真实主题 term 基因并集:   {len(theme_genes)}")
-    log(f"   差异基因(仅 M00,未映射):  {len(diff_genes)}")
+    log(f"   M00 term gene union:          {len(m00_genes)}")
+    log(f"   real-theme term gene union:   {len(theme_genes)}")
+    log(f"   diff genes (M00-only, unmapped): {len(diff_genes)}")
 
     empty = {"stage1_mappings": [], "gene_first_mapping": [],
              "summary": {"diff_genes": 0, "mapped_genes": 0}}
     annotated = set(g["Gene ID"] for g in annotations)
     target = sorted(diff_genes & annotated)
     if len(diff_genes) - len(target):
-        log(f"   ⚠️ {len(diff_genes) - len(target)} 个差异基因不在注释文件中，交给 Stage2")
-    log(f"   待分配(有注释): {len(target)}")
+        log(f"   ⚠️ {len(diff_genes) - len(target)} diff genes are missing from the annotation file; left to Stage2")
+    log(f"   to assign (annotated): {len(target)}")
     if not target:
         with open(os.path.join(evidence_dir, "stage1_mappings.json"), "w",
                   encoding="utf-8") as f:
             json.dump(empty, f, ensure_ascii=False, indent=2)
         return empty
 
-    # ---- 每主题「核心 term」锚点向量 ----
+    # ---- per-theme "core term" anchor vectors ----
     core_terms = load_core_terms(output_base)
     core_anchors: Dict[str, torch.Tensor] = {}
     miss = 0
@@ -968,18 +986,18 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
         cids = core_terms.get(tid, [])
         names = [term_index[c]["name"] for c in cids if c in term_index]
         miss += len(cids) - len(names)
-        if not names:                       # 退回该主题全部 term 名
+        if not names:                       # fall back to all of the theme's term names
             names = [term_index[i]["name"] for i in theme_term_ids(t) if i in term_index]
         if not names:
             names = [t.get("theme_name", "") or tid]
         e = encoder.encode(names)
         if e is not None:
             core_anchors[tid] = e
-    log(f"   核心锚点: {len(core_anchors)} 主题 / "
-        f"{sum(v.shape[0] for v in core_anchors.values())} 条锚点"
-        + (f" (核心 term 缺索引 {miss})" if miss else ""))
+    log(f"   core anchors: {len(core_anchors)} themes / "
+        f"{sum(v.shape[0] for v in core_anchors.values())} anchors"
+        + (f" (core terms missing from index: {miss})" if miss else ""))
 
-    log(f"   计算 {len(target)} 个基因的嵌入...")
+    log(f"   computing embeddings for {len(target)} genes...")
     func_embs, go_embs, info_map = build_gene_embeddings(encoder, annotations, target)
 
     mappings, gene_first, no_text = [], [], []
@@ -1008,7 +1026,7 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
             "mapping_source": "Stage1_unassigned_semantic",
         }]})
     if no_text:
-        log(f"   ⚠️ {len(no_text)} 个基因无可用注释文本，未分配")
+        log(f"   ⚠️ {len(no_text)} genes have no usable annotation text and were not assigned")
 
     out = {
         "stage1_mappings": mappings, "gene_first_mapping": gene_first,
@@ -1023,21 +1041,21 @@ def run_stage1_unassigned(output_base: str, encoder, themes: List[dict],
     out_path = os.path.join(evidence_dir, "stage1_mappings.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
-    log(f"✅ 已保存: {out_path}  ({len(mappings)} 基因)")
+    log(f"✅ Saved: {out_path}  ({len(mappings)} genes)")
     if mappings:
         per = defaultdict(int)
         for m in mappings:
             per[m["theme_id"]] += 1
-        log("\n📊 Stage1_unassigned 主题分布 (top 10):")
+        log("\n📊 Stage1_unassigned theme distribution (top 10):")
         for tid, n in sorted(per.items(), key=lambda x: -x[1])[:10]:
-            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} 基因")
+            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} genes")
         sc = [m["weighted_sim"] for m in mappings]
-        log(f"   语义相似度: 最小 {min(sc):.4f}  最大 {max(sc):.4f}  平均 {sum(sc)/len(sc):.4f}")
+        log(f"   semantic similarity: min {min(sc):.4f}  max {max(sc):.4f}  mean {sum(sc)/len(sc):.4f}")
     return out
 
 
 # =========================================================
-# Stage2：其余输入基因语义映射（阈值）
+# Stage2: semantic mapping of the remaining input genes (with threshold)
 # =========================================================
 
 def run_stage2_semantic(output_base: str, encoder, themes: List[dict],
@@ -1045,14 +1063,14 @@ def run_stage2_semantic(output_base: str, encoder, themes: List[dict],
                         already_mapped: Set[str]) -> dict:
     evidence_dir = os.path.join(output_base, "evidence_agent")
     log(f"\n{'=' * 60}")
-    log(f"🔹 Stage2_semantic_best（阈值 {THRESHOLD_ON} > {SIM_THRESHOLD}）")
+    log(f"🔹 Stage2_semantic_best (threshold {THRESHOLD_ON} > {SIM_THRESHOLD})")
     log(f"{'=' * 60}")
 
     all_genes = set(g["Gene ID"] for g in annotations)
     target = sorted(all_genes - already_mapped)
-    log(f"   输入基因总数: {len(all_genes)}")
-    log(f"   前序已映射:   {len(all_genes & already_mapped)}")
-    log(f"   进入 Stage2:  {len(target)}")
+    log(f"   total input genes: {len(all_genes)}")
+    log(f"   mapped earlier:    {len(all_genes & already_mapped)}")
+    log(f"   entering Stage2:   {len(target)}")
 
     empty = {"mappings": [], "gene_first_mapping": [], "rejected": [],
              "summary": {"candidates": 0}}
@@ -1062,7 +1080,7 @@ def run_stage2_semantic(output_base: str, encoder, themes: List[dict],
             json.dump(empty, f, ensure_ascii=False, indent=2)
         return empty
 
-    log(f"   计算 {len(target)} 个基因的嵌入...")
+    log(f"   computing embeddings for {len(target)} genes...")
     func_embs, go_embs, info_map = build_gene_embeddings(encoder, annotations, target)
     real_ids = {str(t["module_id"]) for t in themes if not is_unassigned_theme(t)}
     cand_embs = {k: v for k, v in theme_embs.items() if k in real_ids}
@@ -1098,8 +1116,8 @@ def run_stage2_semantic(output_base: str, encoder, themes: List[dict],
             "mapping_source": "Stage2_semantic_best",
         }]})
 
-    log(f"   ✅ 接受 {len(mappings)}   ❌ 低于阈值 {len(rejected)}   "
-        f"⚠️ 无注释 {len(no_text)}")
+    log(f"   ✅ accepted {len(mappings)}   ❌ below threshold {len(rejected)}   "
+        f"⚠️ no annotation {len(no_text)}")
 
     out = {
         "mappings": mappings, "gene_first_mapping": gene_first, "rejected": rejected,
@@ -1113,31 +1131,33 @@ def run_stage2_semantic(output_base: str, encoder, themes: List[dict],
     out_path = os.path.join(evidence_dir, "stage2_mappings.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
-    log(f"✅ 已保存: {out_path}")
+    log(f"✅ Saved: {out_path}")
 
     if mappings:
         per = defaultdict(int)
         for m in mappings:
             per[m["theme_id"]] += 1
-        log("\n📊 Stage2 主题分布 (top 10):")
+        log("\n📊 Stage2 theme distribution (top 10):")
         for tid, n in sorted(per.items(), key=lambda x: -x[1])[:10]:
-            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} 基因")
+            log(f"   {tid:<6} {theme_name.get(tid, '')[:44]:<46} {n:>4} genes")
     return out
 
 
 # =========================================================
-# 主题置信度
+# Theme confidence
 # =========================================================
 
 def compute_theme_context_similarity(encoder, themes: List[dict],
                                      context: str) -> Dict[str, float]:
-    """cos(主题名称, EXPERIMENT_CONTEXT)。
+    """cos(theme name, EXPERIMENT_CONTEXT).
 
-    改用 LLM 归纳的 theme_name（而非 term 锚点）作为每个主题的代表文本，
-    与背景串做余弦相似度。theme_embs（term 锚点向量）仍由 build_theme_embeddings
-    产出，专供 Stage1_unassigned / Stage2 的基因-主题匹配使用，这里不再参与背景相似度，
-    从而让分数取决于"主题被起的名字"对背景的语义贴近度。
-    encode 已对向量 L2 归一化 -> 点积即余弦。
+    Uses the LLM-summarized theme_name (rather than term anchors) as each theme's
+    representative text and computes cosine similarity against the context string.
+    theme_embs (term anchor vectors) are still produced by build_theme_embeddings,
+    but are used only for gene-theme matching in Stage1_unassigned / Stage2 and no
+    longer participate in context similarity, so the score reflects how semantically
+    close the "name the theme was given" is to the context.
+    encode L2-normalizes vectors -> dot product is cosine.
     """
     if not context or not context.strip():
         return {}
@@ -1149,8 +1169,8 @@ def compute_theme_context_similarity(encoder, themes: List[dict],
             tids.append(str(t["module_id"]))
     if not name_texts:
         return {}
-    name_embs = encoder.encode(name_texts)        # [n_themes, dim], 已归一化
-    ctx = encoder.encode([context])               # [1, dim], 已归一化
+    name_embs = encoder.encode(name_texts)        # [n_themes, dim], normalized
+    ctx = encoder.encode([context])               # [1, dim], normalized
     if name_embs is None or ctx is None:
         return {}
     sims = {}
@@ -1165,14 +1185,16 @@ def load_core_term_descriptions(output_base: str) -> Dict[str, List[str]]:
     """thememiner_agent/02_core_terms.csv -> {module_id: [term_description, ...]}.
 
     These are the core (redundancy-filtered) GO/KEGG terms per theme — the same
-    terms Thememiner fed to the LLM when naming the theme. 仅供 context 置信度
-    (核心 term 描述 ↔ 实验背景) 与 LLM 相关性评分使用；Stage1_unassigned 的
-    锚点解析请用 load_core_terms()（返回 term_id，可索引 term_index）。
+    terms Thememiner fed to the LLM when naming the theme. Used only for context
+    confidence (core term descriptions <-> experiment context) and LLM relevance
+    scoring; for Stage1_unassigned anchor resolution use load_core_terms()
+    (returns term_ids that can index term_index).
 
-    历史缺陷修复（readme/GenePrioritizer_Agent.md 第 6 节）：本函数此前与
-    load_core_terms 同名，且定义在后、覆盖了前者，导致
-    run_stage1_unassigned 拿到的是 description 列表而无法命中 term_index
-    （按 term_id 索引），"核心 term 锚点"几乎总是退化成该主题全部 term 名。
+    Historical bug fix (readme/GenePrioritizer_Agent.md section 6): this function
+    previously shared the name load_core_terms and, being defined later, shadowed
+    it, so run_stage1_unassigned received a list of descriptions and could not hit
+    term_index (keyed by term_id); the "core term anchors" almost always degenerated
+    to all of the theme's term names.
     """
     path = os.path.join(output_base, "thememiner_agent", "02_core_terms.csv")
     core = defaultdict(list)
@@ -1219,7 +1241,7 @@ def compute_theme_coreterm_similarity(encoder, themes, context, output_base):
             raw[tid] = float((te @ ctx_v).mean())
     if not raw:
         return {}, {}
-    return raw, raw      # 直接用原始余弦相似度，不再做 min-max 归一化
+    return raw, raw      # use the raw cosine directly, no min-max normalization
 
 
 _LLM_REL_SYSTEM = (
@@ -1277,11 +1299,11 @@ def compute_theme_llm_relevance(themes, context, output_base,
     core-term similarity only).
     """
     if not (api_url and api_key and model and context and context.strip()):
-        log("   [LLM relevance] 缺凭证/背景，跳过 LLM 评分（仅用 core-term 相似度）")
+        log("   [LLM relevance] missing credentials/context; skipping LLM scoring (core-term similarity only)")
         return {}
     core = load_core_term_descriptions(output_base)
     out = {}
-    log(f"\n   LLM 相关性评分: {sum(1 for t in themes if core.get(str(t.get('module_id'))))} 主题 (model={model})")
+    log(f"\n   LLM relevance scoring: {sum(1 for t in themes if core.get(str(t.get('module_id'))))} themes (model={model})")
     for t in themes:
         tid = str(t.get("module_id"))
         terms = core.get(tid)
@@ -1297,15 +1319,16 @@ def compute_theme_confidence(mean_gene_conf: float, tid: str,
                              ctx_sims: Dict[str, float],
                              llm_sims: Optional[Dict[str, float]] = None) -> Tuple[float, dict]:
     """
-    context 模式（新版）: conf = CORE_TERM_SIM_WEIGHT * core_sim + LLM_SCORE_WEIGHT * llm_score
-      ctx_sims  现携带 min-max 归一化的「核心term↔背景语义相似度」(无则回退 mean)
-      llm_sims  携带 LLM 相关性评分(0-1)；缺失则仅用 core_sim
-    mean 模式不变：主题内基因置信度均值。
+    context mode (new): conf = CORE_TERM_SIM_WEIGHT * core_sim + LLM_SCORE_WEIGHT * llm_score
+      ctx_sims  now carries the min-max-normalized "core-term<->context semantic similarity"
+                (falls back to mean if absent)
+      llm_sims  carries the LLM relevance score (0-1); if missing, only core_sim is used
+    mean mode unchanged: mean of gene confidences within the theme.
     """
     detail = {"mode": THEME_CONF_MODE, "mean_gene_confidence": round(mean_gene_conf, 4)}
     if THEME_CONF_MODE != "context" or tid not in ctx_sims:
         if THEME_CONF_MODE == "context":
-            detail["note"] = "无 core-term 相似度，回退 mean"
+            detail["note"] = "no core-term similarity; falling back to mean"
             detail["mode"] = "mean(fallback)"
         return mean_gene_conf, detail
     core_sim = ctx_sims[tid]
@@ -1318,18 +1341,18 @@ def compute_theme_confidence(mean_gene_conf: float, tid: str,
         detail["mode"] = "coreterm+llm"
         return conf, detail
     detail["mode"] = "coreterm(no_llm)"
-    detail["note"] = "无 LLM 评分，仅 core-term 相似度"
+    detail["note"] = "no LLM score; core-term similarity only"
     return core_sim, detail
 
 
 # =========================================================
-# 汇总 → final_mapping.json
+# Aggregate -> final_mapping.json
 # =========================================================
 
 def build_final_mapping(output_base: str):
     evidence_dir = os.path.join(output_base, "evidence_agent")
     log(f"\n{'=' * 60}")
-    log("🔹 汇总 final_mapping")
+    log("🔹 Aggregating final_mapping")
     log(f"{'=' * 60}")
 
     def _load(name, key):
@@ -1369,22 +1392,22 @@ def build_final_mapping(output_base: str):
         for m in g["matches"]:
             cnt[m["mapping_source"]] += 1
     log(f"   unique gene: {len(genes_output)}")
-    log(f"   总 pairs:    {sum(cnt.values())}")
+    log(f"   total pairs: {sum(cnt.values())}")
     for k in ("Stage1_core_term", "Stage1_unassigned_semantic", "Stage2_semantic_best"):
         log(f"   {k:<28} {cnt.get(k, 0)} pairs")
-    log(f"✅ 已保存: {out_path}")
+    log(f"✅ Saved: {out_path}")
     return output
 
 
 # =========================================================
-# 确保 Planteome 注释文件存在
+# Ensure the Planteome annotation file exists
 # =========================================================
 
 def ensure_planteome_annotations(output_base: str, skip: bool = False):
     """
-    在流水线最前面确保 genes_with_planteome_annotations.json 存在。
-    如果不存在，从 geneprofiler_agent/gene_profiles.json 读取基因列表，
-    对 Function 和 GO 都缺失的基因查询 Planteome API 补充注释。
+    At the front of the pipeline, ensure genes_with_planteome_annotations.json exists.
+    If it does not, read the gene list from geneprofiler_agent/gene_profiles.json and
+    query the Planteome API for genes missing both Function and GO annotations.
     """
     evidence_dir = os.path.join(output_base, "evidence_agent")
     profiler_dir = os.path.join(output_base, "geneprofiler_agent")
@@ -1397,7 +1420,7 @@ def ensure_planteome_annotations(output_base: str, skip: bool = False):
     if planteome_found or skip:
         return
 
-    # 兼容两种文件名：GeneProfiler.json（原版）或 gene_profiles.json
+    # Support both file names: GeneProfiler.json (original) or gene_profiles.json
     profiler_candidates = [
         os.path.join(profiler_dir, "GeneProfiler.json"),
         os.path.join(profiler_dir, "gene_profiles.json"),
@@ -1408,14 +1431,14 @@ def ensure_planteome_annotations(output_base: str, skip: bool = False):
             profiler_path = cp
             break
     if not profiler_path:
-        log(f"  ⚠️ geneprofiler_agent/ 下 GeneProfiler.json / gene_profiles.json 均不存在，无法补充 Planteome 注释")
+        log(f"  ⚠️ neither GeneProfiler.json nor gene_profiles.json exists under geneprofiler_agent/; cannot add Planteome annotations")
         return
 
-    log(f"🌐 查询 Planteome API 补充基因注释（输入: {os.path.basename(profiler_path)}）...")
+    log(f"🌐 Querying Planteome API to add gene annotations (input: {os.path.basename(profiler_path)})...")
     profiler_data = load_json(profiler_path)
-    # GeneProfiler.json 是列式字典结构 {row: value}，提取 Gene ID 列转为行列表
+    # GeneProfiler.json is a column-oriented dict {row: value}; extract the Gene ID column into row dicts
     if isinstance(profiler_data, dict):
-        # 列式格式：{ "Gene ID": {"0": "Bna...", ...}, "Function": {...} }
+        # column format: { "Gene ID": {"0": "Bna...", ...}, "Function": {...} }
         gene_id_col = profiler_data.get("Gene ID", {})
         keys = sorted(gene_id_col.keys(), key=lambda k: int(k) if k.isdigit() else 9999)
         genes_rows = []
@@ -1429,31 +1452,31 @@ def ensure_planteome_annotations(output_base: str, skip: bool = False):
     else:
         genes_rows = []
     if not genes_rows:
-        log(f"  ⚠️ {os.path.basename(profiler_path)} 格式不支持或为空，跳过 Planteome 查询")
+        log(f"  ⚠️ {os.path.basename(profiler_path)} has an unsupported format or is empty; skipping Planteome queries")
         return
 
     cache_path = os.path.join(evidence_dir, "planteome_cache.json")
     os.makedirs(evidence_dir, exist_ok=True)
     genes_rows, fetched = inject_planteome_annotations(genes_rows, cache_path=cache_path)
-    log(f"    Planteome API 查询完成: 新获取 {fetched} 个基因的注释")
+    log(f"    Planteome API queries done: fetched annotations for {fetched} new genes")
 
     planteome_out_path = os.path.join(evidence_dir, "genes_with_planteome_annotations.json")
     with open(planteome_out_path, "w", encoding="utf-8") as f:
         json.dump(genes_rows, f, ensure_ascii=False, indent=2)
-    log(f"    ✅ 已保存: {planteome_out_path}")
+    log(f"    ✅ Saved: {planteome_out_path}")
 
 
 # =========================================================
-# 从 final_mapping.json 生成 theme_mappings_result.json + theme_gene_pairs.json
+# Generate theme_mappings_result.json + theme_gene_pairs.json from final_mapping.json
 # =========================================================
 
 def generate_theme_outputs_from_final_mapping(output_base: str,
                                               ctx_sims: Optional[dict] = None,
                                               llm_sims: Optional[dict] = None):
     """
-    theme-first 汇总。主题置信度按 THEME_CONF_MODE 计算：
-      mean    —— 主题内基因置信度均值
-      context —— CORE_TERM_SIM_WEIGHT*核心term相似度 + LLM_SCORE_WEIGHT*LLM评分
+    Theme-first aggregation. Theme confidence is computed per THEME_CONF_MODE:
+      mean    -- mean of gene confidences within the theme
+      context -- CORE_TERM_SIM_WEIGHT*core-term similarity + LLM_SCORE_WEIGHT*LLM score
     """
     evidence_dir = os.path.join(output_base, "evidence_agent")
     theme_dir = os.path.join(output_base, "thememiner_agent")
@@ -1462,7 +1485,7 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
     final_path = os.path.join(evidence_dir, "final_mapping.json")
     thememiner_path = os.path.join(theme_dir, "Thememiner.json")
     if not os.path.exists(final_path) or not os.path.exists(thememiner_path):
-        log("  ⚠️ 输入文件缺失，跳过 theme 输出生成")
+        log("  ⚠️ input files missing; skipping theme output generation")
         return
 
     final_data = load_json(final_path)
@@ -1478,7 +1501,7 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
         gid = g["Gene ID"]
         for m in g.get("matches", []):
             tid = m["theme_id"]
-            if is_unassigned_module(tid):     # 未分配池不是真实主题
+            if is_unassigned_module(tid):     # the unassigned pool is not a real theme
                 continue
             theme_genes_map[tid].append({
                 "Gene ID": gid,
@@ -1495,7 +1518,7 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
 
     for tid in sorted_tids:
         rows = theme_genes_map[tid]
-        # 同一基因可能由多个 term 支撑，取最高置信度去重
+        # a gene may be supported by multiple terms; keep the highest confidence per gene
         gene_conf = {}
         for r in rows:
             gid, c = r["Gene ID"], r["confidence"]
@@ -1551,7 +1574,7 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
     p1 = os.path.join(evidence_dir, "theme_mappings_result.json")
     with open(p1, "w", encoding="utf-8") as f:
         json.dump(theme_result, f, ensure_ascii=False, indent=2)
-    log(f"  ✅ 已保存: {p1}  ({len(theme_mappings)} themes, {total_pairs} pairs)")
+    log(f"  ✅ Saved: {p1}  ({len(theme_mappings)} themes, {total_pairs} pairs)")
 
     theme_gene_list = []
     for tid in sorted_tids:
@@ -1568,7 +1591,7 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
         }
         if "core_term_similarity" in detail:
             entry["core_term_similarity"] = f"{detail['core_term_similarity']:.3f}"
-            entry["context_similarity"] = entry["core_term_similarity"]   # 向后兼容别名
+            entry["context_similarity"] = entry["core_term_similarity"]   # backward-compatibility alias
         if "llm_relevance_score" in detail:
             entry["llm_relevance_score"] = f"{detail['llm_relevance_score']:.3f}"
         theme_gene_list.append(entry)
@@ -1576,39 +1599,39 @@ def generate_theme_outputs_from_final_mapping(output_base: str,
     p2 = os.path.join(evidence_dir, "theme_gene_pairs.json")
     with open(p2, "w", encoding="utf-8") as f:
         json.dump(theme_gene_list, f, ensure_ascii=False, indent=2)
-    log(f"  ✅ 已保存: {p2}  ({len(theme_gene_list)} themes)")
+    log(f"  ✅ Saved: {p2}  ({len(theme_gene_list)} themes)")
 
 
 # =========================================================
-# 主入口
+# Main entry
 # =========================================================
 
 def main():
     global SIM_THRESHOLD, THEME_TEXT_MODE, THEME_CONF_MODE
     global EXPERIMENT_CONTEXT, CONTEXT_WEIGHT
 
-    parser = argparse.ArgumentParser(description="Evidence Agent — 三阶段证据映射")
+    parser = argparse.ArgumentParser(description="Evidence Agent — three-stage evidence mapping")
     parser.add_argument("--output_dir", required=True,
-                        help="结果根目录（含 enrich_agent/thememiner_agent/）")
+                        help="results root directory (containing enrich_agent/thememiner_agent/)")
     parser.add_argument("--term_table", default=None,
-                        help="01_term_table.csv 路径（默认 <output_dir>/enrich_agent/01_term_table.csv）")
+                        help="path to 01_term_table.csv (default <output_dir>/enrich_agent/01_term_table.csv)")
     parser.add_argument("--skip_planteome", action="store_true")
     parser.add_argument("--sim_threshold", type=float, default=None)
     parser.add_argument("--theme_text_mode", choices=["name", "anchors", "both"],
-                        default=None, help="主题锚点文本来源（默认 anchors）")
+                        default=None, help="source of theme anchor text (default anchors)")
     parser.add_argument("--theme_conf_mode", choices=["mean", "context"],
-                        default=None, help="主题置信度算法（默认 mean）")
+                        default=None, help="theme confidence algorithm (default mean)")
     parser.add_argument("--experiment_context", default=None,
-                        help="实验背景描述；提供后可用 --theme_conf_mode context")
+                        help="experiment context description; enables --theme_conf_mode context when provided")
     parser.add_argument("--context_weight", type=float, default=None,
-                        help=f"context 模式下语义相似度权重（默认 {CONTEXT_WEIGHT}）")
+                        help=f"weight of semantic similarity in context mode (default {CONTEXT_WEIGHT})")
     parser.add_argument("--encoder", choices=["auto", "medcpt", "lexical"],
                         default="auto")
     parser.add_argument("--api_url", default=None,
-                        help="LLM base URL（主题相关性评分；默认读 .env 的 GLM_BASE_URL/BASE_URL）")
-    parser.add_argument("--api_key", default=None, help="LLM API key（默认读 .env）")
+                        help="LLM base URL (theme relevance scoring; default reads GLM_BASE_URL/BASE_URL from .env)")
+    parser.add_argument("--api_key", default=None, help="LLM API key (default reads .env)")
     parser.add_argument("--model", default=None,
-                        help="LLM 模型名（默认 .env 的 GLM_MODEL_NAME/MODEL）")
+                        help="LLM model name (default GLM_MODEL_NAME/MODEL from .env)")
     args = parser.parse_args()
 
     if args.sim_threshold is not None:
@@ -1622,37 +1645,37 @@ def main():
     if args.theme_conf_mode is not None:
         THEME_CONF_MODE = args.theme_conf_mode
     elif EXPERIMENT_CONTEXT.strip():
-        THEME_CONF_MODE = "context"     # 提供了背景就默认启用第二种算法
+        THEME_CONF_MODE = "context"     # context provided -> default to the second algorithm
 
     output_base = args.output_dir
     term_table = args.term_table or os.path.join(
         output_base, "enrich_agent", "01_term_table.csv")
 
-    log("🧬 Evidence Agent — 三阶段证据映射")
-    log(f"   输出根目录:   {output_base}")
-    log(f"   term_table:   {term_table}")
-    log(f"   Stage2 阈值:  {THRESHOLD_ON} > {SIM_THRESHOLD}")
-    log(f"   主题锚点文本: {THEME_TEXT_MODE}")
-    log(f"   主题置信度:   {THEME_CONF_MODE}"
+    log("🧬 Evidence Agent — three-stage evidence mapping")
+    log(f"   output root:      {output_base}")
+    log(f"   term_table:       {term_table}")
+    log(f"   Stage2 threshold: {THRESHOLD_ON} > {SIM_THRESHOLD}")
+    log(f"   theme anchor text: {THEME_TEXT_MODE}")
+    log(f"   theme confidence: {THEME_CONF_MODE}"
         + (f" (context_weight={CONTEXT_WEIGHT})" if THEME_CONF_MODE == "context" else ""))
     if EXPERIMENT_CONTEXT.strip():
-        log(f"   实验背景:     {EXPERIMENT_CONTEXT[:80]}")
+        log(f"   experiment context: {EXPERIMENT_CONTEXT[:80]}")
 
     ensure_planteome_annotations(output_base, skip=args.skip_planteome)
 
-    log("\n📥 加载主题定义与 term 索引...")
+    log("\n📥 Loading theme definitions and term index...")
     themes = load_json(os.path.join(output_base, "thememiner_agent", "Thememiner.json"))
     log(f"   Themes: {len(themes)}")
     term_index = load_term_gene_index(output_base)
     term_rows = load_term_table(term_table)
     annotations = load_annotations(output_base)
-    log(f"   注释基因: {len(annotations)}")
+    log(f"   annotated genes: {len(annotations)}")
 
-    # ---- Stage1_core_term：不需要嵌入 ----
+    # ---- Stage1_core_term: no embeddings needed ----
     s1c = run_stage1_core_term(output_base, term_rows, themes)
     mapped = set(m["gene_id"] for m in s1c["stage1_core_mappings"])
 
-    # ---- 编码器 + 主题锚点（后两阶段与 context 相似度共用）----
+    # ---- encoder + theme anchors (shared by the last two stages and context similarity) ----
     encoder = build_encoder(args.encoder)
     theme_embs = build_theme_embeddings(encoder, themes, term_index)
 
@@ -1665,28 +1688,28 @@ def main():
 
     ctx_sims, llm_sims = {}, {}
     if THEME_CONF_MODE == "context":
-        # LLM 凭证 (CLI > .env)，用于主题相关性评分
+        # LLM credentials (CLI > .env), used for theme relevance scoring
         llm_url = args.api_url or os.environ.get("GLM_BASE_URL") or os.environ.get("BASE_URL") or ""
         llm_key = args.api_key or os.environ.get("GLM_API_KEY") or os.environ.get("API_KEY") or ""
         llm_model = args.model or LLM_REL_MODEL or os.environ.get("GLM_MODEL_NAME") or os.environ.get("MODEL") or ""
-        # 核心 term↔背景语义相似度 (min-max 归一化)，替代旧 cos(theme_name, context)
+        # core-term<->context semantic similarity (min-max normalized), replacing the old cos(theme_name, context)
         ctx_sims, _core_raw = compute_theme_coreterm_similarity(
             encoder, themes, EXPERIMENT_CONTEXT, output_base)
-        log(f"\n   核心 term-背景相似度: {len(ctx_sims)} 主题")
+        log(f"\n   core-term context similarity: {len(ctx_sims)} themes")
         llm_sims = compute_theme_llm_relevance(
             themes, EXPERIMENT_CONTEXT, output_base, llm_url, llm_key, llm_model)
-        log(f"   LLM 相关性评分: {len(llm_sims)} 主题")
+        log(f"   LLM relevance scores: {len(llm_sims)} themes")
 
     try:
         build_final_mapping(output_base)
     except Exception as e:
-        log(f"  ⚠️ 汇总映射文件生成失败: {e}")
+        log(f"  ⚠️ failed to generate the aggregated mapping file: {e}")
     try:
         generate_theme_outputs_from_final_mapping(output_base, ctx_sims, llm_sims)
     except Exception as e:
-        log(f"  ⚠️ Theme 输出文件生成失败: {e}")
+        log(f"  ⚠️ failed to generate theme output files: {e}")
 
-    log("\n✅ Evidence Agent 完成。")
+    log("\n✅ Evidence Agent done.")
     return {"stage1_core": s1c, "stage1_unassigned": s1u, "stage2": s2}
 
 

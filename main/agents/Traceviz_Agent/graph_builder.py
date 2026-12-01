@@ -1,36 +1,41 @@
 # -*- coding: utf-8 -*-
 """graph_builder.py — build the provenance network (nodes / edges / info payloads).
 
-Graph shape (展示层合并后):
+Graph shape (after display-layer merging):
   n nodes = gene + 2 component (Score + PPI degree) per gene + theme + GO/KEGG agg
   edges   = 2 score_component + gene_theme + theme_terms
-  (+ LLM 阶段后 attach_card_nodes 为带解释的基因补挂 lit/mech 卡片节点与 card_link 边)
+  (+ after the LLM stage, attach_card_nodes hangs lit/mech card nodes and card_link
+  edges off genes that carry explanations)
 
-新连线设计 (用户指定, 2026-10 更新):
-  gene -> Score(绿三角) / PPI degree(黄菱形); Score -> theme(#E77BA3 正方形);
-  theme -> GO/KEGG(绿正方形, 单节点合并); mech(红三角) -> gene, mech -> lit(灰正方形),
-  lit -> gene。此外 Mechanism_Agent top-N 基因互作边 (gene<->gene) 重新上画布:
-  证据边实线 (携带 relation/tier/evidence_types), rank_boost 引导边虚线浅灰
-  (零证据, 仅维持 top 基因中心性, 不作机制归因)。
+New edge design (user-specified, 2026-10 update):
+  gene -> Score(green triangle) / PPI degree(yellow diamond); Score -> theme(#E77BA3 square);
+  theme -> GO/KEGG(green square, merged into a single node); mech(red triangle) -> gene,
+  mech -> lit(gray square), lit -> gene. In addition, Mechanism_Agent top-N gene
+  interaction edges (gene<->gene) are drawn back on the canvas:
+  evidence edges are solid (carrying relation/tier/evidence_types); rank_boost guidance
+  edges are dashed light gray (zero evidence, only keeps top genes central, no mechanism attribution).
 
 Node id scheme:
   gene:<GENE>                comp:<GENE>:score | comp:<GENE>:ppi
-  theme:<M01>                gokegg:<M01>（GO + KEGG 合并节点）
-  lit:<GENE> (文献卡片)      mech:<GENE> (机制卡片)
- = 'Phenotype relevance' 与 'Theme evidence' 合并为单个 Score 节点：
-   每个基因只连 2 个点（Score + PPI support）；两分量在 Score 节点内部并列展示。
+  theme:<M01>                gokegg:<M01> (merged GO + KEGG node)
+  lit:<GENE> (literature card)   mech:<GENE> (mechanism card)
+ 'Phenotype relevance' and 'Theme evidence' are merged into a single Score node:
+   each gene connects to only 2 points (Score + PPI support); the two components are
+   shown side by side inside the Score node.
 
 GO aggregate term lists come from Thememiner.json term_ids ONLY (GO-only, 104 total);
 01_term_table rows in M06/M09 that are ko:* belong to the KEGG side, never GO.
 
-排序感知同步 (2026-10, 与 Mechanism_Agent/GenePrioritizer_Agent 更新对齐):
-  - 基因排名统一用 RRA 排名 (stage2_final_ranking.csv, payload.rank == rra_rank),
-    已删除「各打分相加后排序」(final_score) 的名次来源; RRA 未覆盖的基因按
-    genes_order 顺序垫底仅作回退。genes_order 亦按 rra_rank 排序——Top-N 视图
-    与 Mechanism 的 top-N 锚定基因一致; 无 RRA 数据时才回退 final_score 序。
-  - 基因 payload 携带 rank/rra_rank / display_id / mech(度数, hub, module)。
-  - 机制网络数据加载 (伙伴计分/度数), 且 top-N 基因互作边 (gene<->gene)
-    绘制上画布: 证据边实线, rank_boost 引导边虚线浅灰 (零证据)。
+Rank-aware sync (2026-10, aligned with the Mechanism_Agent/GenePrioritizer_Agent updates):
+  - Gene ranking uniformly uses the RRA rank (stage2_final_ranking.csv, payload.rank == rra_rank);
+    the "sum scores then sort" (final_score) rank source has been removed; genes not
+    covered by RRA fall to the bottom in genes_order order as a fallback only.
+    genes_order is also sorted by rra_rank — the Top-N view matches Mechanism's
+    top-N anchored genes; the final_score order is used only when RRA data is absent.
+  - Gene payload carries rank/rra_rank / display_id / mech (degree, hub, module).
+  - Mechanism network data is loaded (partner scoring/degree), and top-N gene
+    interaction edges (gene<->gene) are drawn on the canvas: evidence edges solid,
+    rank_boost guidance edges dashed light gray (zero evidence).
 """
 from __future__ import annotations
 
@@ -54,32 +59,35 @@ CAT_GENE, CAT_SCORE, CAT_PPI, CAT_THEME, CAT_GOKEGG, CAT_LIT, CAT_MECH = range(7
 
 NODE_SIZE = 22  # uniform size for every node shape (user requirement)
 
-# 新排序算法（同步自 GenePrioritizer_Agent, SCORE_VERSION=deterministic-medcpt-
-# twofactor-v3）：双因子融合 final = 0.50×gene_relevance + 0.50×theme_evidence，
-# 排序键 (-final_score, -gene_relevance, -theme_evidence, gene_id)；PPI 已抽离到
-# Gene_PPI_net，不再参与评分（数据集 fusion_weights 仍含 ppi_support 时按数据展示）。
-# 公式全部逐字取自 GenePrioritizer_Agent/2_Gene_evidence/evidence_score.py 与
-# 1_Gene_PPI/build_ppi_features.py（本可视化须与产分代码完全一致）：
+# New scoring algorithm (synced from GenePrioritizer_Agent, SCORE_VERSION=deterministic-
+# medcpt-twofactor-v3): two-factor fusion final = 0.50×gene_relevance + 0.50×theme_evidence,
+# sort key (-final_score, -gene_relevance, -theme_evidence, gene_id); PPI has been split
+# out into Gene_PPI_net and no longer participates in scoring (when the dataset's
+# fusion_weights still contains ppi_support, it is displayed as-is from the data).
+# All formulas are taken verbatim from GenePrioritizer_Agent/2_Gene_evidence/evidence_score.py
+# and 1_Gene_PPI/build_ppi_features.py (this visualization must match the scoring code exactly):
 #   gene_relevance  = mean(view_similarities) × evidence_coefficient
 #   theme_weight    = 0.70 × semantic_similarity + 0.30 × mean_mapping_confidence
 #   theme_evidence  = 0.70 × max(confidence_i × theme_weight_i) + 0.30 × mean(…)
-#   final_score     = w_rel×gene_relevance + w_evi×theme_evidence  （权重见 fusion_weights）
-#   ppi_core_score  = percentile_rank_T(weighted_degree(g,T))；weighted_degree=Σ score(g,h)
+#   final_score     = w_rel×gene_relevance + w_evi×theme_evidence  (weights in fusion_weights)
+#   ppi_core_score  = percentile_rank_T(weighted_degree(g,T)); weighted_degree=Σ score(g,h)
 #   ppi_support     = max_T(ppi_core_score(g,T))
-# 展示层把 gene_relevance 与 theme_evidence 合并为「Score」节点（基因只连 2 个点：
-# Score + PPI support）；两个分量在 Score 节点内分别列出。
+# The display layer merges gene_relevance and theme_evidence into a single "Score" node
+# (each gene connects to only 2 points: Score + PPI support); the two components are
+# listed separately inside the Score node.
 REL_FORMULA = "gene_relevance = mean(view_similarities) × evidence_coefficient"
 TW_FORMULA = "theme_weight = 0.70 × semantic_similarity + 0.30 × mean_mapping_confidence"
 EVI_FORMULA = "theme_evidence = 0.70 × max(confidence_i × theme_weight_i) + 0.30 × mean(…)"
 FINAL_FORMULA = "final_score = w_relevance × gene_relevance + w_theme_evidence × theme_evidence"
 PPI_FORMULA = ("ppi_core_score(g,T) = percentile_rank_T(weighted_degree(g,T)); "
                "weighted_degree(g,T) = Σ_h score(g,h); ppi_support(g) = max_T(ppi_core_score(g,T))")
-# 基因位次统一用 RRA 排名 (stage2_final_ranking.csv)；不再有「各打分相加后排序」
-# 的 sort key（final_score 仍作为分值展示，但不决定基因排名）。
+# Gene rank uniformly uses the RRA rank (stage2_final_ranking.csv); there is no longer
+# a "sum scores then sort" sort key (final_score is still shown as a score, but does not
+# determine gene rank).
 
 
 def _score_formula(fw: dict) -> str:
-    """final 公式按数据集 params.fusion_weights 生成（缺省 = 双因子 0.5/0.5）。"""
+    """Build the final formula from the dataset's params.fusion_weights (default = two-factor 0.5/0.5)."""
     parts = []
     for k in ("gene_relevance", "theme_evidence", "ppi_support"):
         w = to_float(fw.get(k))
@@ -110,14 +118,16 @@ def _gene_payload(gene: dict, rank: int, profiler_row: dict | None,
         "mapping_source": t.get("mapping_source", ""),
     } for t in gene.get("themes", [])]
     rra = rra or {}
-    # 基因位次统一用 RRA 排名：RRA 覆盖时取 rra_rank，未覆盖时回退为传入的
-    # genes_order 顺序位次（rank 参数已由 build_graph 统一为 RRA 语义）。
+    # Gene rank uniformly uses the RRA rank: when RRA covers the gene take rra_rank,
+    # otherwise fall back to the genes_order position passed in (the rank parameter has
+    # already been normalized to RRA semantics by build_graph).
     rra_rank = rra.get("rra_rank") or rank
-    # ---- 基因悬浮窗 Overview 卡片（mockup 样式）的新增三块 ---------------------
-    # rra: 三腿（Evidence / PPI network / Expression）逐腿位次 + used 标记。
-    # used 判定：把各腿归一化位次 rank/n 升序取前 rra_best_k 个（Kolde RRA 的
-    # 最小次序统计量），只有这些腿驱动了该基因的 RRA p 值，其余可用腿标
-    # "not used"；in_network/has_de 为 0 的腿根本没参与该腿排名（"no data"）。
+    # ---- three new blocks for the gene hover Overview card (mockup style) -----
+    # rra: per-leg rank (Evidence / PPI network / Expression) + used flags.
+    # used determination: take the top rra_best_k legs by ascending normalized rank
+    # rank/n (the minimum order statistics of Kolde's RRA); only these legs drive the
+    # gene's RRA p-value, the other available legs are marked "not used"; legs with
+    # in_network/has_de == 0 never joined that leg's ranking ("no data").
     rra_block = None
     if rra:
         legs_def = [
@@ -144,10 +154,12 @@ def _gene_payload(gene: dict, rank: int, profiler_row: dict | None,
             "n_total": rra_n_total or None,
             "legs": legs,
         }
-    # partners: 悬浮窗 PPI 行 top-4（机制网络真实证据边伙伴按逐对最优 ESMAraPPI
-    # 分排序；无机制伙伴时回退全库 PPI top-4），display 用展示名映射。
-    # literature: Mechanism_Agent 检索文献（v6：全部论文 + abstract，供 LLM 总结
-    # Reported evidence；abstract 在渲染 HTML 前由 _strip_lit_abstracts 剥掉）。
+    # partners: hover PPI row top-4 (mechanism network real evidence-edge partners sorted
+    # by per-pair best ESMAraPPI score; falls back to genome-wide PPI top-4 when there
+    # are no mechanism partners), display mapped through display names.
+    # literature: literature retrieved by Mechanism_Agent (v6: all papers + abstract, for
+    # the LLM to summarize Reported evidence; abstracts are stripped by
+    # _strip_lit_abstracts before HTML rendering).
     lit_slim = None
     if literature and (literature.get("papers") or literature.get("summary_text")):
         lit_slim = {
@@ -157,16 +169,17 @@ def _gene_payload(gene: dict, rank: int, profiler_row: dict | None,
     return {
         "gene_id": gid,
         "rank": rra_rank,
-        # 排序感知同步：RRA 排名（全管线统一优先级）+ 展示名（可为空）
+        # rank-aware sync: RRA rank (unified pipeline priority) + display name (may be empty)
         "rra_rank": rra_rank,
-        # display_id: 用户映射表（top20_gene_symbols.csv）优先，回退 stage2 CSV 的显示名；
-        # 用作基因节点标签与前端搜索/表格展示名（Top-N 基因 id 以 display_id 代替）。
+        # display_id: user mapping table (top20_gene_symbols.csv) first, falling back to
+        # the stage2 CSV display name; used as the gene node label and the front-end
+        # search/table display name (Top-N gene ids replaced by display_id).
         "display_id": (gene_meta or {}).get("display_id") or rra.get("display_id") or "",
-        # symbol: 映射表提供的额外符号列（如 WRKY40 / NBS）
+        # symbol: extra symbol column provided by the mapping table (e.g. WRKY40 / NBS)
         "symbol": (gene_meta or {}).get("symbol") or "",
         "chromosome": (gene_meta or {}).get("chromosome") or "",
         "rra_p": rra.get("rra_p"),
-        "mech": mech,   # {degree, hub_rank, module} | None（Mechanism 阶段未跑时）
+        "mech": mech,   # {degree, hub_rank, module} | None (when the Mechanism stage did not run)
         "go_count": gene.get("go_count"),
         "kegg_term_count": len((profiler_row or {}).get("kegg_pathway") or []),
         "unique_theme_count": gene.get("unique_theme_count"),
@@ -196,7 +209,7 @@ def _gene_payload(gene: dict, rank: int, profiler_row: dict | None,
         "go_best": (best_terms.get(gid) or {}).get("go"),
         "kegg_best": (best_terms.get(gid) or {}).get("kegg"),
         "function": gene.get("function", ""),
-        # 基因悬浮窗 Overview 卡片（mockup 样式）：RRA 三腿块 / PPI 伙伴 top-4 / 检索文献
+        # gene hover Overview card (mockup style): RRA three-leg block / PPI partners top-4 / retrieved literature
         "rra": rra_block,
         "partners": partners_panel or [],
         "literature": lit_slim,
@@ -205,7 +218,7 @@ def _gene_payload(gene: dict, rank: int, profiler_row: dict | None,
 
 
 def _conf_level(v) -> str:
-    """置信度分档（展示标签，不改变任何数值）。"""
+    """Confidence banding (display label only, changes no values)."""
     v = to_float(v)
     if v is None:
         return "—"
@@ -217,8 +230,8 @@ def _conf_level(v) -> str:
 
 
 def _format_rows(gene: dict, theme_weights: dict) -> list[dict]:
-    """theme_evidence 的计算数据记录（每主题一行）：confidence、theme_weight、
-    theme_confidence_score = confidence × theme_weight，并标注 max 行。"""
+    """Data records for the theme_evidence computation (one row per theme): confidence,
+    theme_weight, theme_confidence_score = confidence × theme_weight, with the max row flagged."""
     rows = []
     for t in gene.get("themes", []):
         conf = to_float(t.get("confidence")) or 0.0
@@ -228,7 +241,7 @@ def _format_rows(gene: dict, theme_weights: dict) -> list[dict]:
             "theme_name": t.get("theme_name"),
             "confidence": conf,
             "theme_weight": tw,
-            # 每主题置信贡献（与 GenePrioritizer 新算法同名同值）
+            # per-theme confidence contribution (same name and value as the GenePrioritizer new algorithm)
             "theme_confidence_score": round(conf * tw, 6),
             "is_max": False,
         })
@@ -239,7 +252,7 @@ def _format_rows(gene: dict, theme_weights: dict) -> list[dict]:
 
 
 def _analysis_result(rel, evi, final, w_rel, w_evi, rows) -> dict:
-    """Score 节点的分析结果：分量贡献、主导项、主题数、置信分布。"""
+    """Score node's analysis result: component contributions, dominant term, theme count, confidence distribution."""
     contrib_rel = round((w_rel or 0.0) * (rel or 0.0), 6)
     contrib_evi = round((w_evi or 0.0) * (evi or 0.0), 6)
     total = contrib_rel + contrib_evi
@@ -265,8 +278,8 @@ def _analysis_result(rel, evi, final, w_rel, w_evi, rows) -> dict:
 
 
 def _score_payload(gene: dict, theme_weights: dict, fusion_weights: dict) -> dict:
-    """合并节点 payload：完整公式 + 数据记录 + 分析结果（gene_relevance 与
-    theme_evidence 两个分量都给出各自的公式/数值/记录）。"""
+    """Merged node payload: full formulas + data records + analysis result (both the
+    gene_relevance and theme_evidence components get their own formulas/values/records)."""
     rel = to_float(gene.get("relevance_score"))
     evi = to_float(gene.get("theme_evidence_score"))
     final = to_float(gene.get("final_score"))
@@ -278,7 +291,7 @@ def _score_payload(gene: dict, theme_weights: dict, fusion_weights: dict) -> dic
     mean_sim = round(sum(v for v in views.values() if v is not None) / len(views), 6) if views else 0.0
     return {
         "gene_id": gene["gene_id"],
-        "score": evi,                       # 节点值 = theme_evidence（分量之一，保留旧语义）
+        "score": evi,                       # node value = theme_evidence (one component, keeps old semantics)
         "formula": EVI_FORMULA,
         "formulas": {
             "final": FINAL_FORMULA,
@@ -287,7 +300,7 @@ def _score_payload(gene: dict, theme_weights: dict, fusion_weights: dict) -> dic
             "theme_evidence": EVI_FORMULA,
         },
         "fusion_weights": {"gene_relevance": w_rel, "theme_evidence": w_evi},
-        # 数据记录
+        # data records
         "gene_relevance": {
             "score": rel,
             "evidence_coefficient": coef,
@@ -295,25 +308,25 @@ def _score_payload(gene: dict, theme_weights: dict, fusion_weights: dict) -> dic
             "view_similarities": views,
             "mean_similarity": mean_sim,
         },
-        "terms": rows,                      # theme_evidence 的逐主题数据记录（保留键名）
-        # 分析结果
+        "terms": rows,                      # per-theme data records for theme_evidence (key names kept)
+        # analysis result
         "analysis": _analysis_result(rel, evi, final, w_rel, w_evi, rows),
     }
 
 
 def _ppi_payload(gene: dict, ppi_partners: dict, rra: dict | None = None) -> dict:
-    """PPI degree 节点 payload：Degree of <gene> = RRA network 腿连接度打分
-    （stage2_final_ranking.csv 的 network_degree），外加迷你 PPI 网络伙伴（top-8）。"""
+    """PPI degree node payload: Degree of <gene> = connection score of the RRA network leg
+    (network_degree from stage2_final_ranking.csv), plus mini PPI network partners (top-8)."""
     gid = gene["gene_id"]
     degree = to_float((rra or {}).get("network_degree"))
     return {
         "gene_id": gid,
-        # PPI degree = RRA 排序 network 腿的原始连接度（用户指定的「连接度打分」）
+        # PPI degree = raw connection degree of the RRA-ranking network leg (the user-specified "connection score")
         "degree": degree,
         "degree_source": "rra_ranking.network_degree" if degree is not None else "unavailable",
-        # ppi_support（STRING/ESMAraPPI 分数）保留作回退展示（无 RRA 数据的旧数据集）
+        # ppi_support (STRING/ESMAraPPI score) kept as fallback display (older datasets without RRA data)
         "score": to_float(gene.get("ppi_support")),
-        # 迷你 PPI 网络：以该基因为中心，其余伙伴仅画节点（不显示标签）
+        # mini PPI network: centered on this gene, the other partners are drawn as nodes only (no labels)
         "partners": ppi_partners.get(gid, []),
     }
 
@@ -377,7 +390,7 @@ def _kegg_terms_payload(theme: dict, kegg_stats: dict) -> dict:
 
 
 def _gokegg_payload(theme: dict, go_stats: dict, term_table: dict, kegg_stats: dict) -> dict:
-    """GO/KEGG 合并节点 payload（单节点承载原 go:/kegg: 两个节点的全部内容）。"""
+    """Merged GO/KEGG node payload (a single node carrying all content of the former go:/kegg: nodes)."""
     return {
         "theme_id": theme["theme_id"],
         "theme_name": theme["name_en"],
@@ -394,7 +407,7 @@ def _theme_payload(theme: dict, genes_by_id: dict, mapping: dict,
         g = genes_by_id.get(gid)
         members.append({
             "gene_id": gid,
-            # display_id 供主题成员表展示；未映射时回退 gene_id
+            # display_id for the theme member table display; falls back to gene_id when unmapped
             "display_id": (gm.get(gid) or {}).get("display_id") or gid,
             "rank": (g or {}).get("_rank"),
             "final_score": to_float((g or {}).get("final_score")),
@@ -411,7 +424,7 @@ def _theme_payload(theme: dict, genes_by_id: dict, mapping: dict,
         "gene_count": theme["gene_count_scores"] or len(theme["member_gene_ids"]),
         "coherent": theme["coherent"],
         "n_core": theme["n_core"],
-        "rationale": theme["rationale"],  # thememiner 原始依据
+        "rationale": theme["rationale"],  # original thememiner rationale
         "member_genes": members,
         "llm": None,  # filled by llm_explain.run_llm_stage
     }
@@ -420,29 +433,32 @@ def _theme_payload(theme: dict, genes_by_id: dict, mapping: dict,
 def build_graph(data: dict) -> dict:
     ranking = data["ranking"]
     fusion_weights = data["fusion_weights"]
-    # 双因子缺省 0.5/0.5（与 deterministic-medcpt-twofactor-v3 一致）
+    # default two-factor weights 0.5/0.5 (consistent with deterministic-medcpt-twofactor-v3)
     w_rel = to_float(fusion_weights.get("gene_relevance"), 0.5)
     w_evi = to_float(fusion_weights.get("theme_evidence"), 0.5)
-    # PPI 腿缺省权重 0.0：fusion_weights 无 ppi_support 即表示该次 ranking 运行
-    # 未融合 PPI（如 out/bnapus），不得虚构 0.2 —— PPI 分数仍展示（回填自
-    # ppi_gene_features.json），但如实标注其未参与 final_score。
+    # default PPI-leg weight 0.0: absence of ppi_support in fusion_weights means this
+    # ranking run did not fuse PPI (e.g. out/bnapus); do not fabricate 0.2 — the PPI
+    # score is still displayed (backfilled from ppi_gene_features.json) but honestly
+    # flagged as not participating in final_score.
     w_ppi = to_float(fusion_weights.get("ppi_support"), 0.0)
 
     genes_by_id = data["genes_by_id"]
-    # 展示名/符号映射表（用户提供, 见 data_loading.load_gene_symbol_map）
+    # display-name/symbol mapping table (user-provided, see data_loading.load_gene_symbol_map)
     gene_meta_by_gene = data.get("gene_meta") or {}
 
     def _gene_display(gid: str) -> str:
-        """基因展示名：映射表 display_id 优先，回退 gene_id。"""
+        """Gene display name: mapping-table display_id first, falling back to gene_id."""
         return (gene_meta_by_gene.get(gid) or {}).get("display_id") or gid
 
-    # --- 排序感知同步：RRA 作为唯一位次来源 ------------------------------------
-    # 基因排名统一使用 RRA 排名 (stage2_final_ranking.csv, 1 = 最高), 与其他
-    # agent (Mechanism/GenePrioritizer) 的基因优先级一致。这里不再保留
-    # 「各打分相加后排序」(final_score) 的名次逻辑: 位次只来自 RRA。
-    # genes_order 决定 Top-N 视图取哪些基因（以及基因环的排布顺序）: RRA 排名
-    # 可用时按 rra_rank 升序（与 Mechanism_Agent 的 top-N 锚定集合一致），
-    # RRA 未覆盖的基因按 final_score 名次垫底（仅作回退，不改其位次语义）。
+    # --- rank-aware sync: RRA as the sole rank source ---------------------------
+    # Gene ranking uniformly uses the RRA rank (stage2_final_ranking.csv, 1 = highest),
+    # consistent with the gene priority of other agents (Mechanism/GenePrioritizer).
+    # The "sum scores then sort" (final_score) rank logic is no longer kept:
+    # ranks come only from RRA.
+    # genes_order decides which genes enter the Top-N view (and the ring layout order):
+    # by ascending rra_rank when RRA is available (matching Mechanism_Agent's top-N
+    # anchored set); genes not covered by RRA sink to the bottom by final_score rank
+    # (fallback only, without changing their rank semantics).
     rra_by_gene: dict = data.get("rra_by_gene") or {}
     score_order = {g["gene_id"]: i for i, g in enumerate(ranking)}
     genes_order = sorted(
@@ -450,7 +466,7 @@ def build_graph(data: dict) -> dict:
         key=lambda g: (rra_by_gene.get(g, {}).get("rra_rank") or len(ranking) + 1,
                        score_order[g]),
     ) if rra_by_gene else list(score_order)
-    # rank_of: 统一基因位次（RRA 排名; 未被 RRA 覆盖者按 genes_order 顺序垫底）。
+    # rank_of: unified gene rank (RRA rank; genes not covered by RRA sink to the bottom in genes_order order).
     rank_of: dict[str, int] = {
         gid: (rra_by_gene.get(gid, {}).get("rra_rank") or (i + 1))
         for i, gid in enumerate(genes_order)
@@ -460,7 +476,7 @@ def build_graph(data: dict) -> dict:
 
     themes = data["themes"]
 
-    # --- 排序感知同步：Mechanism_Agent 网络索引 --------------------------------
+    # --- rank-aware sync: Mechanism_Agent network index -------------------------
     mech_data: dict = data.get("mechanism") or {}
     mech_available = bool(mech_data.get("available"))
     mech_edges: list[dict] = []
@@ -477,7 +493,7 @@ def build_graph(data: dict) -> dict:
         for e in mech_data.get("edges") or []:
             s, t = e["source"], e["target"]
             if s not in genes_by_id or t not in genes_by_id:
-                mech_skipped += 1     # 端点基因不在 ranking（如扩展的低分基因）
+                mech_skipped += 1     # endpoint gene not in ranking (e.g. expanded low-score genes)
                 continue
             mech_edges.append(e)
             mech_degree[s] = mech_degree.get(s, 0) + 1
@@ -486,23 +502,26 @@ def build_graph(data: dict) -> dict:
             mech_partners.setdefault(t, []).append({"gene": s, **{k: e[k] for k in ("relation", "tier", "evidence_types", "rank_boost")}})
     else:
         hub_rank, mech_module = {}, {}
-    # 机制网络数据加载（伙伴计分/度数），top-N 基因互作边在下方绘制上画布；
-    # 此处统计加载量供 rank_aware 快照与构建期自检核对。
+    # mechanism network data loaded (partner scoring/degree); top-N gene interaction edges
+    # are drawn on the canvas below; counts here are logged for the rank_aware snapshot
+    # and build-time self-checks.
     mech_rank_boost_loaded = sum(1 for e in mech_edges if e.get("rank_boost"))
 
-    # --- 基因悬浮窗 PPI 行伙伴表（mockup 样式）---------------------------------
-    # 规则：机制网络「真实证据边」伙伴（rank_boost 引导边除外）按逐对最优
-    # ESMAraPPI 分（跨主题最大值）降序；同一染色体只保留得分最高的一个
-    # （甘蓝型油菜 AACC 多倍体，按染色体去重让每条目提供独立的基因组背景，
-    # 与 mockup 的选取一致），再取 top-4；不在机制网络或无可分伙伴时回退
-    # 全库 PPI top-4。分数仅来自 all_themes_ppi_edges，不虚构。
+    # --- gene hover PPI row partner table (mockup style) ------------------------
+    # Rule: mechanism-network "real evidence edge" partners (excluding rank_boost guidance
+    # edges) sorted descending by per-pair best ESMAraPPI score (max across themes); keep
+    # only the best-scoring partner per chromosome (Brassica napus AACC polyploid;
+    # dedup by chromosome gives each entry an independent genomic background, matching
+    # the mockup selection), then take top-4; when the gene is not in the mechanism
+    # network or no scoreable partners exist, fall back to genome-wide PPI top-4.
+    # Scores come only from all_themes_ppi_edges, never fabricated.
     pair_best: dict[str, float] = data.get("ppi_pair_best") or {}
     ppi_partners_all: dict = data.get("ppi_partners") or {}
     lit_by_gene: dict = data.get("literature_by_gene") or {}
     rra_n_total: int = data.get("rra_n_total") or 0
 
     def _chrom_key(display: str, gene_id: str) -> str:
-        """展示名染色体后缀（BnaWRKY40.C06 → C06）；解析不出时以基因自身为键（不去重）。"""
+        """Chromosome suffix of the display name (BnaWRKY40.C06 → C06); falls back to the gene itself as key (no dedup) when unparseable."""
         m = re.search(r"\.([AC]\d{1,2})$", display or "")
         return m.group(1) if m else f"@{gene_id}"
 
@@ -514,7 +533,7 @@ def build_graph(data: dict) -> dict:
             sc = pair_best.get("|".join(sorted((gid, p["gene"]))))
             if sc is not None:
                 scored.append((float(sc), p["gene"]))
-        if not scored:  # 回退：全库 PPI top 伙伴
+        if not scored:  # fallback: genome-wide PPI top partners
             scored = [(float(p.get("score") or 0.0), p["gene"])
                       for p in ppi_partners_all.get(gid, [])]
         scored.sort(key=lambda x: -x[0])
@@ -523,7 +542,7 @@ def build_graph(data: dict) -> dict:
         for sc, g in scored:
             ck = _chrom_key(_gene_display(g), g)
             if ck in seen_chrom:
-                continue   # 同染色体已有更强伙伴
+                continue   # a stronger partner already picked for this chromosome
             seen_chrom.add(ck)
             picked.append((sc, g))
             if len(picked) == 4:
@@ -532,9 +551,9 @@ def build_graph(data: dict) -> dict:
                 for sc, g in picked]
 
 
-    # --- 方案 A：审计索引准备 ---------------------------------------------------
-    # term_index 用「全集并集」版本（go_stats_all/kegg_stats_all），
-    # 优先级版本会让部分 term 的 genes 缺失 -> 假 unsupported。
+    # --- Plan A: audit index preparation ----------------------------------------
+    # term_index uses the "full-set union" version (go_stats_all/kegg_stats_all);
+    # the priority version would leave some terms missing genes -> false unsupported.
     alias_map = data.get("gene_alias_map")
     term_index = prov.build_term_index(
         data.get("go_stats_all") or data["go_stats"],
@@ -542,13 +561,14 @@ def build_graph(data: dict) -> dict:
         alias_map,
     )
     themes_by_id = {t["theme_id"]: t for t in themes}
-    audit_records = {"edges": [], "themes": {}, "genes": []}   # 汇总给 meta.audit 用
+    audit_records = {"edges": [], "themes": {}, "genes": []}   # aggregated for meta.audit
 
     nodes: list[dict] = []
     edges: list[dict] = []
     gene_themes: dict[str, list[str]] = {}
 
-    # 节点打标：字段名用短名 prov（整份 JSON 内嵌进 HTML，长字段名白白增大体积）
+    # node tagging: field name is the short prov (the whole JSON is embedded in the HTML;
+    # long field names would needlessly bloat its size)
     def _node(nid, name, cat, value, payload, label=True):
         node = {
             "id": nid, "name": name, "category": cat,
@@ -570,7 +590,7 @@ def build_graph(data: dict) -> dict:
     # --- gene + component nodes -------------------------------------------------
     for i, gene in enumerate(ranking):
         gid = gene["gene_id"]
-        rank = rank_of.get(gid, i + 1)   # RRA 位次（统一）; 未覆盖者 genes_order 垫底顺位
+        rank = rank_of.get(gid, i + 1)   # RRA rank (unified); genes not covered sink to the genes_order tail
         fs = to_float(gene.get("final_score")) or 0.0
         profiler_row = data["profiler"].get(gid)
         mech_info = ({
@@ -578,7 +598,7 @@ def build_graph(data: dict) -> dict:
             "hub_rank": hub_rank.get(gid),
             "module": mech_module.get(gid, ""),
         } if mech_available else None)
-        # 基因节点标签用 display_id（Top-N 基因 id 以 display_id 代替）；节点 id 仍为 gene:<gene_id>
+        # gene node labels use display_id (Top-N gene ids replaced by display_id); node id remains gene:<gene_id>
         gene_node = _node(f"gene:{gid}", _gene_display(gid), CAT_GENE, fs,
                           _gene_payload(gene, rank, profiler_row, data["ppi_partners"], fusion_weights,
                                         data["gene_best_terms"], rra_by_gene.get(gid), mech_info,
@@ -586,12 +606,12 @@ def build_graph(data: dict) -> dict:
                                         rra_n_total=rra_n_total,
                                         partners_panel=_panel_partners(gid),
                                         literature=lit_by_gene.get(gid)))
-        # 一个基因只连两个点：Score（融合得分）+ PPI support
+        # a gene connects to only two points: Score (fused score) + PPI support
         _edge(f"gene:{gid}", f"comp:{gid}:score", "score_component", w_evi)
         _edge(f"gene:{gid}", f"comp:{gid}:ppi", "score_component", w_ppi)
 
-        # LLM 依赖度：final_score 中可追溯至 LLM 判定的比例
-        # （ranking 行字段名 relevance_score/theme_evidence_score/ppi_support）
+        # LLM dependency: fraction of final_score traceable to LLM judgments
+        # (ranking row field names relevance_score/theme_evidence_score/ppi_support)
         dep = prov.llm_dependency(
             {
                 "gene_relevance": gene.get("relevance_score"),
@@ -601,7 +621,7 @@ def build_graph(data: dict) -> dict:
             fusion_weights,
         )
         gene_node["payload"]["llm_dependency"] = dep
-        gene_node["dep"] = dep["dependency"]      # 顶层短字段，供前端视觉编码
+        gene_node["dep"] = dep["dependency"]      # top-level short field for front-end visual encoding
         audit_records["genes"].append({
             "gene": gid, "rank": rank,
             "final_score": gene.get("final_score"),
@@ -611,10 +631,10 @@ def build_graph(data: dict) -> dict:
             **dep,
         })
 
-        # Evidence score 节点：合并 Phenotype relevance + Theme evidence 的展示（含分量公式/数值/分析）
+        # Evidence score node: merged display of Phenotype relevance + Theme evidence (with component formulas/values/analysis)
         _node(f"comp:{gid}:score", "Evidence score", CAT_SCORE, to_float(gene.get("theme_evidence_score")),
               _score_payload(gene, data["theme_weights"], fusion_weights), label=False)
-        # PPI degree 节点：RRA network 腿连接度 + 迷你 PPI 网络（节点值 = network_degree）
+        # PPI degree node: RRA network-leg connection degree + mini PPI network (node value = network_degree)
         _node(f"comp:{gid}:ppi", "PPI degree", CAT_PPI,
               to_float((rra_by_gene.get(gid) or {}).get("network_degree"),
                        to_float(gene.get("ppi_support"))),
@@ -625,7 +645,7 @@ def build_graph(data: dict) -> dict:
             tid = t.get("theme_id")
             tids.append(tid)
             conf = to_float(t.get("confidence")) or 0.0
-            # 方案 A 核心：LLM 给出的 (gene, theme) 断言是否有富集统计支撑
+            # Plan A core: whether the LLM's (gene, theme) assertion is backed by enrichment statistics
             theme_rec = themes_by_id.get(tid, {})
             sup = prov.evaluate_support(
                 gid,
@@ -633,12 +653,12 @@ def build_graph(data: dict) -> dict:
                 theme_rec.get("kegg_pathways") or [],
                 term_index, conf, alias_map,
             )
-            # Evidence score 节点 → 主题：与旧版 theme 边一致（箭头方向 evidence→theme）
+            # Evidence score node → theme: same as the legacy theme edge (arrow direction evidence→theme)
             _edge(f"comp:{gid}:score", f"theme:{tid}", "gene_theme", conf, extra={
-                "sup": sup["level"],               # 短字段给前端
+                "sup": sup["level"],               # short field for the front-end
                 "flag": 1 if sup["flagged"] else 0,
                 "payload": {"support": sup},
-                # 常态下也生效的置信度线宽编码（1.0–4.0px）
+                # confidence width encoding that also applies in normal mode (1.0–4.0px)
                 "lineStyle": {"width": round(1.0 + 3.0 * (conf or 0.0), 2)},
             })
             audit_records["edges"].append({
@@ -649,10 +669,11 @@ def build_graph(data: dict) -> dict:
             })
         gene_themes[gid] = tids
 
-    # --- top-N 基因互作边（Mechanism_Agent directed_network，上画布）--------------
-    # 证据边实线（携带 relation/tier/evidence_types 供悬浮窗展示）；
-    # rank_boost 引导边虚线浅灰——零证据、仅维持 top 基因中心性，不作机制归因
-    # （provenance 覆写为 derived）。互作为 undirected，边两端均不上箭头。
+    # --- top-N gene interaction edges (Mechanism_Agent directed_network, on canvas) ---
+    # evidence edges solid (carrying relation/tier/evidence_types for hover display);
+    # rank_boost guidance edges dashed light gray — zero evidence, only keeps top genes
+    # central, no mechanism attribution (provenance overridden to derived).
+    # Interactions are undirected; neither edge end gets an arrow.
     for e in mech_edges:
         rb = bool(e.get("rank_boost"))
         _edge(f"gene:{e['source']}", f"gene:{e['target']}", "mechanism", 1.0, extra={
@@ -670,7 +691,7 @@ def build_graph(data: dict) -> dict:
             **({"prov": prov.PROV_DERIVED} if rb else {}),
         })
 
-    # --- 新连线设计：机制/文献卡片节点在 LLM 阶段后由 attach_card_nodes 补挂 -----
+    # --- new edge design: mechanism/literature card nodes are attached after the LLM stage by attach_card_nodes -----
 
     # --- theme + aggregate nodes ------------------------------------------------
     theme_node_by_id: dict[str, dict] = {}
@@ -679,13 +700,13 @@ def build_graph(data: dict) -> dict:
         tw = t["weight"] or 0.0
         theme_node_by_id[tid] = _node(f"theme:{tid}", t["name_en"], CAT_THEME, tw,
                                       _theme_payload(t, genes_by_id, data["mapping"], gene_meta_by_gene))
-        # GO/KEGG 合并节点（绿色正方形）：单节点承载原 go:/kegg: 两份内容
+        # merged GO/KEGG node (green square): a single node carrying both former go:/kegg: contents
         gk = _gokegg_payload(t, data["go_stats"], data["term_table"], data["kegg_stats"])
         n_terms = gk["go"]["count"] + gk["kegg"]["count"]
         _node(f"gokegg:{tid}", f"{tid} GO/KEGG", CAT_GOKEGG, n_terms, gk)
         _edge(f"theme:{tid}", f"gokegg:{tid}", "theme_terms", n_terms)
 
-    # --- 方案 A：主题级审计 + 回填主题节点 --------------------------------------
+    # --- Plan A: theme-level audit + backfill into theme nodes --------------------
     for tid, theme_rec in themes_by_id.items():
         a = prov.audit_theme(theme_rec, theme_rec.get("term_ids") or [], term_index)
         a["flags"] = prov.theme_flags(a)
@@ -703,13 +724,13 @@ def build_graph(data: dict) -> dict:
         "nodes": nodes,
         "edges": edges,
         "gene_themes": gene_themes,   # gene_id -> [theme_id] for client-side Top-N subgraphs
-        "genes_order": genes_order,   # RRA 排名优先（排序感知同步）；无 RRA 时 = final_score 序
+        "genes_order": genes_order,   # RRA rank first (rank-aware sync); without RRA = final_score order
         "audit": _summarize_audit(audit_records, gene_meta_by_gene),
         "meta": {
             "dataset_path": data["dataset_path"],
             "score_version": data["score_version"],
             "fusion_weights": fusion_weights,
-            "formulas": {   # 新算法（deterministic-medcpt-twofactor-v3）公式快照
+            "formulas": {   # formula snapshot of the new algorithm (deterministic-medcpt-twofactor-v3)
                 "final": _score_formula(fusion_weights),
                 "relevance": REL_FORMULA,
                 "evidence": EVI_FORMULA,
@@ -717,12 +738,12 @@ def build_graph(data: dict) -> dict:
             },
             "ppi_edges_total": data["counts"]["ppi_edges_total"],
             "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "rank_aware": {   # 排序感知同步的构建期快照（供 build_meta.json diff）
+            "rank_aware": {   # build-time snapshot of the rank-aware sync (for build_meta.json diff)
                 "rra_available": bool(rra_by_gene),
                 "rra_genes": len(rra_by_gene),
                 "genes_order_by": "rra_rank" if rra_by_gene else "final_score",
                 "mechanism_available": mech_available,
-                # 机制边已上画布（counts.mechanism_edges）；此处记录原始加载量
+                # mechanism edges are on the canvas (counts.mechanism_edges); this logs the raw loaded count
                 "mechanism_network_edges": len(mech_edges),
                 "mechanism_rank_boost": mech_rank_boost_loaded,
                 "mechanism_skipped_unranked": mech_skipped,
@@ -736,7 +757,7 @@ def build_graph(data: dict) -> dict:
                 "nodes": len(nodes),
                 "edges": len(edges),
                 "gene_theme_edges": sum(1 for e in edges if e["etype"] == "gene_theme"),
-                # top-N 基因互作边（上画布；rank_boost 虚线浅灰，加载量见 rank_aware）
+                # top-N gene interaction edges (on canvas; rank_boost dashed light gray; loaded count in rank_aware)
                 "mechanism_edges": sum(1 for e in edges if e["etype"] == "mechanism"),
             },
         },
@@ -744,17 +765,22 @@ def build_graph(data: dict) -> dict:
 
 
 def attach_card_nodes(graph: dict) -> dict:
-    """新连线设计：为带 LLM 基因解释（payload.llm 非空）的基因补挂两类卡片节点。
+    """New edge design: attach two kinds of card nodes to genes carrying LLM explanations
+    (payload.llm non-empty).
 
-      lit:<gid>  文献节点（灰色正方形）——悬浮窗展示基因卡的 Reported evidence
-                 内容（reported_evidence 总结 + 全部检索文献的引用行, v6）；
-      mech:<gid> 机制节点（红色三角形）——悬浮窗展示基因卡 Top-confidence theme
-                 以下的内容（功能注释/GO/KEGG/PPI 伙伴/文献/机制推断）。
-    连线方向（card_link，溯源 = LLM）：机制 → 基因、机制 → 文献、文献 → 基因。
+      lit:<gid>  literature node (gray square) — hover shows the gene card's Reported
+                 evidence content (reported_evidence summary + citation lines for all
+                 retrieved papers, v6);
+      mech:<gid> mechanism node (red triangle) — hover shows everything below Top-confidence
+                 theme on the gene card (function annotation / GO / KEGG / PPI partners /
+                 literature / mechanism inference).
+    Edge directions (card_link, provenance = LLM): mechanism → gene, mechanism → literature,
+    literature → gene.
 
-    卡片 payload 只带 gene_id/display_id，悬浮窗运行时回查基因节点 payload 渲染
-    （避免整段复制内容、控制 HTML 体积）。返回计数并就地更新 meta.counts。
-    --no-llm 或缓存未命中时无 payload.llm -> 不挂卡片节点。
+    Card payloads carry only gene_id/display_id; the hover looks up the gene node payload
+    at render time (avoids duplicating whole content blocks, keeps HTML size down).
+    Returns counts and updates meta.counts in place. With --no-llm or on cache misses
+    there is no payload.llm -> no card nodes are attached.
     """
     n_lit = n_mech = n_edges = 0
     for n in graph["nodes"]:
@@ -798,14 +824,14 @@ def attach_card_nodes(graph: dict) -> dict:
 
 
 def _summarize_audit(rec: dict, gene_meta: dict | None = None) -> dict:
-    """audit_records -> meta.audit 摘要（无浏览器环境可直接 diff / 入 CI）。"""
+    """audit_records -> meta.audit summary (diffable directly without a browser / CI-ready)."""
     gm = gene_meta or {}
 
     def _disp(gid: str) -> str:
         return (gm.get(gid) or {}).get("display_id") or gid
 
     lv = Counter(e["level"] for e in rec["edges"])
-    # flagged/deps 附 display_id：审计报告表展示名用 display_id（Top-N 基因 id 替换）
+    # flagged/deps carry display_id: audit report tables show display names (Top-N gene ids replaced)
     flagged = [{**e, "display": _disp(e["gene"])} for e in rec["edges"] if e["flagged"]]
     deps = sorted(({**g, "display": _disp(g["gene"])} for g in rec["genes"]),
                   key=lambda g: -g["dependency"])

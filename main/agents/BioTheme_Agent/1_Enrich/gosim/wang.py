@@ -1,12 +1,12 @@
-"""Wang 法语义相似度的 Python 移植。
+"""Python port of the Wang semantic similarity method.
 
-对应 GOSemSim R/WangMethod.R, 逐函数转换:
+Corresponds to GOSemSim R/WangMethod.R, converted function by function:
   - wangMethod        <- wangMethod(t1, t2, ont)
   - wangMethod_internal <- wangMethod_internal(ID1, ID2, ont)
   - getSV             <- getSV(ID, ont, rel_df)
-  - get_rel_df        <- get_rel_df(ont)  (见 ontology.build_rel_df)
+  - get_rel_df        <- get_rel_df(ont)  (see ontology.build_rel_df)
 
-依赖: ontology.build_rel_df / Ontology.from_obo 提供 rel_df。
+Depends on ontology.build_rel_df / Ontology.from_obo to supply rel_df.
 """
 
 import hashlib
@@ -14,24 +14,27 @@ import json
 import os
 import pickle
 
-# Wang 法边权: is_a=0.8, part_of=0.6, 其余(other)=0.7
-# 与 R/WangMethod.R getSV 的 weight 向量一致
+# Wang edge weights: is_a=0.8, part_of=0.6, everything else (other)=0.7
+# Matches the weight vector in R/WangMethod.R getSV
 WANG_WEIGHTS = {"is_a": 0.8, "part_of": 0.6, "other": 0.7}
 
-# GO 的虚拟根节点 (Wang 法对 GO 使用 "all")
+# GO's virtual root node (Wang uses "all" for GO)
 TOP_NODE = "all"
 
-# Wang 是纯 DAG 方法 (无 IC/无标注频率), SV(term, namespace) 只依赖 OBO, 与数据集无关。
-# 进程内缓存 (term, ont)->{ancestor: SV}, 并落盘到 main/species/wang_sv_cache/ 供跨数据集复用。
+# Wang is a pure DAG method (no IC / no annotation frequencies): SV(term, namespace)
+# depends only on the OBO, dataset-independent.
+# In-process cache (term, ont)->{ancestor: SV}, plus on-disk persistence to
+# main/species/wang_sv_cache/ for cross-dataset reuse.
 _SV_CACHE: dict = {}
-_NS_INDEX: dict = {}      # ont -> {child: [(relation, parent), ...]} (按 ns 建一次, 避免逐 term 重过滤 rel_df)
-_LOADED_OBO_KEY = None    # 已载入缓存的 OBO sha256, 防重复载入
+_NS_INDEX: dict = {}      # ont -> {child: [(relation, parent), ...]} (built once per ns, avoids re-filtering rel_df per term)
+_LOADED_OBO_KEY = None    # sha256 of the OBO whose cache is loaded, prevents duplicate loads
 
 
 def _children_index(ont, rel_df):
-    """(缓存) 按命名空间构建 child -> [(relation, parent)] 索引, 只建一次。
+    """(Cached) build a per-namespace child -> [(relation, parent)] index, once.
 
-    替代原 get_sv 里每次都 [r for r in rel_df if r[3]==ont] 的重复扫描。
+    Replaces the repeated [r for r in rel_df if r[3]==ont] scans that the
+    original get_sv performed on every call.
     """
     idx = _NS_INDEX.get(ont)
     if idx is not None:
@@ -49,9 +52,9 @@ def _children_index(ont, rel_df):
 
 
 def get_sv(term_id, ont, rel_df, weight=None):
-    """计算单个 GO 术语的语义值(semantic value)向量。
+    """Compute the semantic value (SV) vector of a single GO term.
 
-    转换自 R/WangMethod.R 的 getSV():
+    Converted from getSV() in R/WangMethod.R:
 
         sv <- 1; names(sv) <- ID; allid <- ID
         idx <- which(rel_df[,1] %in% ID)
@@ -61,20 +64,21 @@ def get_sv(term_id, ont, rel_df, weight=None):
             idx <- which(rel_df[,1] %in% pid)
         }
         sv <- sv[!is.na(names(sv))]
-        sv <- sv[!duplicated(names(sv))]          # 保留首次出现 (最近祖先, SV 最大)
+        sv <- sv[!duplicated(names(sv))]          # keep first occurrence (closest ancestor, largest SV)
         if (!(ont %in% c("DO","MPO"))) sv[topNode] <- 0
 
     Parameters
     ----------
     term_id : str
-    ont : str  命名空间 ("BP"/"CC"/"MF")
+    ont : str  namespace ("BP"/"CC"/"MF")
     rel_df : list of (id, relationship, parent, ontology)
-        可含多个命名空间; 本函数内部按 ont 过滤 (与 R 一致)。
-    weight : dict, optional  覆盖默认边权。
+        May contain multiple namespaces; this function filters by ont internally
+        (consistent with R).
+    weight : dict, optional  override of the default edge weights.
 
     Returns
     -------
-    dict : ancestor_term -> SV (含自身; 另附 TOP_NODE: 0)
+    dict : ancestor_term -> SV (including self; plus TOP_NODE: 0)
     """
     if weight is None:
         weight = WANG_WEIGHTS
@@ -92,10 +96,10 @@ def get_sv(term_id, ont, rel_df, weight=None):
             _SV_CACHE[ck] = sv
         return sv
 
-    # 按 ns 复用 child 索引 (只建一次, 不再逐 term 重过滤 rel_df)
+    # Reuse the per-ns child index (built once; no re-filtering of rel_df per term)
     children_of = _children_index(ont, rel_df)
 
-    # sv 作为有序字典: 仅当 name 首次出现时写入 (复刻 !duplicated 保留首个)
+    # sv as an ordered dict: write a name only on its first occurrence (mirrors !duplicated keep-first)
     sv = {}
     order = []
 
@@ -118,7 +122,7 @@ def get_sv(term_id, ont, rel_df, weight=None):
                     nxt.append(pid)
         frontier = nxt
 
-    # 末态补上虚拟根 TOP_NODE=0 (对应 sv[topNode] <- 0)
+    # Finally append the virtual root TOP_NODE=0 (corresponds to sv[topNode] <- 0)
     if ont not in ("DO", "MPO"):
         if TOP_NODE not in sv:
             sv[TOP_NODE] = 0.0
@@ -133,7 +137,7 @@ def get_sv(term_id, ont, rel_df, weight=None):
 
 
 def _calc_sim(id1, id2, sv_list):
-    """对应 R 中 wangMethod 内部的 calc_sim()。"""
+    """Corresponds to calc_sim() inside wangMethod in R."""
     if id1 == id2:
         return 1.0
     sv_a = sv_list[id1]
@@ -156,28 +160,28 @@ def _calc_sim(id1, id2, sv_list):
 
 
 def wang_method(t1, t2, ont, rel_df):
-    """两个 GO 术语集合的 Wang 相似度矩阵。
+    """Wang similarity matrix over two sets of GO terms.
 
-    转换自 R/WangMethod.R 的 wangMethod(t1, t2, ont):
-      - 对 unique(c(t1,t2)) 一次性算 SV 并缓存
-      - 两两调用 calc_sim
-      - t1==t2 时对称填充 (只算上三角)
+    Converted from wangMethod(t1, t2, ont) in R/WangMethod.R:
+      - compute SV once for unique(c(t1,t2)) and cache it
+      - call calc_sim pairwise
+      - when t1==t2, fill symmetrically (upper triangle only)
 
     Parameters
     ----------
-    t1, t2 : list of str  GO 术语向量
+    t1, t2 : list of str  GO term vectors
     ont : str
     rel_df : list of (id, relationship, parent, ontology)
 
     Returns
     -------
-    list of list of float/None  (n1 x n2 矩阵, 行名 t1, 列名 t2)
+    list of list of float/None  (n1 x n2 matrix, rows t1, columns t2)
     """
     t1 = list(t1)
     t2 = list(t2)
     n1, n2 = len(t1), len(t2)
 
-    terms = list(dict.fromkeys(t1 + t2))  # unique, 保序
+    terms = list(dict.fromkeys(t1 + t2))  # unique, order-preserving
     sv_list = {term: get_sv(term, ont, rel_df) for term in terms}
 
     res = [[None] * n2 for _ in range(n1)]
@@ -197,10 +201,10 @@ def wang_method(t1, t2, ont, rel_df):
 
 
 def wang_method_internal(id1, id2, ont, rel_df):
-    """两个 GO 术语的 Wang 相似度 (标量)。
+    """Wang similarity of two GO terms (scalar).
 
-    转换自 R/WangMethod.R 的 wangMethod_internal(ID1, ID2, ont="BP")。
-    相同术语返回 1; 任一 SV 全 NA 返回 None(对应 NA)。
+    Converted from wangMethod_internal(ID1, ID2, ont="BP") in R/WangMethod.R.
+    Identical terms return 1; if either SV is all-NA, returns None (corresponds to NA).
     """
     if id1 == id2:
         return 1.0
@@ -225,15 +229,17 @@ def wang_method_internal(id1, id2, ont, rel_df):
 
 
 # ===========================================================================
-# Wang SV 持久化缓存 (DAG-only, 与数据集无关; 跨数据集/进程复用)
-# 落盘到 main/species/wang_sv_cache/{BP,MF,CC}.pkl + meta.json
+# Persistent Wang SV cache (DAG-only, dataset-independent; reused across
+# datasets/processes) persisted to main/species/wang_sv_cache/{BP,MF,CC}.pkl + meta.json
 # ===========================================================================
 def _main_dir() -> str:
-    """定位 main/ 目录。
+    """Locate the main/ directory.
 
-    重组后本文件位于 main/agents/<Agent>/<step>/gosim/ 下（旧布局少两级），
-    固定 4 层 dirname 会错落在 main/agents —— 改为沿父目录向上探测
-    （同时含 species/ 与 go_graph/ 的目录），兜底保持旧行为。"""
+    After the restructuring this file lives under
+    main/agents/<Agent>/<step>/gosim/ (the old layout was two levels shallower);
+    a fixed 4-level dirname would land on main/agents -- instead walk up the
+    parent directories looking for main/ (a directory containing both species/
+    and go_graph/), with a fallback preserving the old behavior."""
     cur = os.path.dirname(os.path.abspath(__file__))
     for _ in range(8):
         cur = os.path.dirname(cur)
@@ -261,7 +267,8 @@ def _sha256_file(path) -> str:
 
 
 def ensure_sv_cache_loaded(obo_path=None) -> None:
-    """进程启动时调用一次: 若磁盘缓存与本 OBO 匹配, 载入 _SV_CACHE; 否则不载入(就地计算)。"""
+    """Call once at process start: if the on-disk cache matches this OBO, load
+    _SV_CACHE; otherwise skip loading (compute in place)."""
     global _LOADED_OBO_KEY
     if _LOADED_OBO_KEY is not None:
         return
@@ -279,7 +286,7 @@ def ensure_sv_cache_loaded(obo_path=None) -> None:
     except (OSError, ValueError):
         return
     if meta.get("obo_sha256") != key:
-        return  # OBO 变了, 缓存作废
+        return  # the OBO changed; cache is stale
     for ns in ("BP", "MF", "CC"):
         p = os.path.join(cdir, f"{ns}.pkl")
         if not os.path.isfile(p):
@@ -292,11 +299,11 @@ def ensure_sv_cache_loaded(obo_path=None) -> None:
         except (OSError, pickle.UnpicklingError, EOFError):
             pass
     _LOADED_OBO_KEY = key
-    print(f"[wang] SV 缓存已载入: {len(_SV_CACHE)} 条 (来自 {cdir})", flush=True)
+    print(f"[wang] SV cache loaded: {len(_SV_CACHE)} entries (from {cdir})", flush=True)
 
 
 def save_sv_cache(obo_path=None) -> None:
-    """把 _SV_CACHE 按命名空间落盘 + 写 meta。"""
+    """Persist _SV_CACHE by namespace + write the metadata."""
     obo_path = obo_path or default_obo_path()
     cdir = wang_cache_dir()
     os.makedirs(cdir, exist_ok=True)
@@ -315,19 +322,19 @@ def save_sv_cache(obo_path=None) -> None:
             "n": {ns: len(d) for ns, d in by_ns.items()}}
     with open(os.path.join(cdir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
-    print(f"[wang] SV 缓存已保存: {len(_SV_CACHE)} 条 -> {cdir} "
+    print(f"[wang] SV cache saved: {len(_SV_CACHE)} entries -> {cdir} "
           f"(BP={len(by_ns['BP'])}, MF={len(by_ns['MF'])}, CC={len(by_ns['CC'])})", flush=True)
 
 
 def build_full_cache(obo_path=None) -> None:
-    """预构建全部 GO term 的 Wang SV 并落盘 (一次性, 各数据集共享)。"""
+    """Pre-build the Wang SV for all GO terms and persist it (one-off, shared by all datasets)."""
     from .ontology import Ontology, build_rel_df
     obo_path = obo_path or default_obo_path()
     ont = Ontology.from_obo(obo_path)
-    rel_df = build_rel_df(ont)  # 全命名空间
+    rel_df = build_rel_df(ont)  # all namespaces
     for ns in ("BP", "MF", "CC"):
         terms = ont.terms_of(ns)
-        print(f"[wang] 预构建 {ns}: {len(terms)} terms...", flush=True)
+        print(f"[wang] pre-building {ns}: {len(terms)} terms...", flush=True)
         for t in terms:
-            get_sv(t, ns, rel_df)  # 填充 _SV_CACHE (index 复用)
+            get_sv(t, ns, rel_df)  # fills _SV_CACHE (index reuse)
     save_sv_cache(obo_path)

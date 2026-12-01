@@ -2,16 +2,16 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-本地 GO/KEGG 富集分析核心算法。
+Core algorithms for local GO/KEGG enrichment analysis.
 
-对外组件：
-  apply_true_path_rule      真实路径规则：注释沿本体向上传播
-  hypergeometric_enrichment 累积超几何检验 P(X>=k)
-  g_scs_threshold           g:SCS 解析二分搜索法
-  empirical_scs_threshold   g:SCS 经验模拟法
-  correct_pvalues           统一多重校正入口（fdr / bonferroni / g_SCS）
-  enrich                    富集主流程（超几何 + 校正 + 过滤）
-  GODriverTermFilter        两阶段驱动术语过滤
+Exported components:
+  apply_true_path_rule      True path rule: annotations propagate upward along the ontology
+  hypergeometric_enrichment Cumulative hypergeometric test P(X>=k)
+  g_scs_threshold           g:SCS analytical bisection method
+  empirical_scs_threshold   g:SCS empirical simulation method
+  correct_pvalues           Unified multiple-testing correction entry (fdr / bonferroni / g_SCS)
+  enrich                    Main enrichment flow (hypergeometric + correction + filtering)
+  GODriverTermFilter        Two-stage driver term filter
 """
 
 import hashlib
@@ -26,21 +26,22 @@ from scipy.stats import hypergeom
 
 
 # ---------------------------------------------------------------------------
-# 算法一：真实路径规则 + 累积超几何检验
+# Algorithm 1: True path rule + cumulative hypergeometric test
 # ---------------------------------------------------------------------------
 def apply_true_path_rule(
     gene_to_terms: Dict[str, Iterable[str]],
     term_to_parents: Dict[str, Iterable[str]],
 ) -> Dict[str, Set[str]]:
     """
-    真实路径规则：把每个基因的注释沿本体向上传播到所有祖先 term。
+    True path rule: propagate each gene's annotations upward along the ontology to all ancestor terms.
 
     Args:
-        gene_to_terms: gene -> 其直接注释的 term 集合/列表。
-        term_to_parents: term -> 父级 term 集合/列表（关系类型过滤由调用方完成）。
+        gene_to_terms: gene -> the set/list of terms directly annotated to it.
+        term_to_parents: term -> set/list of parent terms (relation-type filtering is done by the caller).
 
     Returns:
-        term -> set(gene)：每个 term 含直接注释 + 所有后代注释传播上来的基因。
+        term -> set(gene): each term contains its directly annotated genes plus genes propagated
+        from all descendants' annotations.
     """
     term_to_genes: Dict[str, Set[str]] = defaultdict(set)
     ancestor_cache: Dict[str, Set[str]] = {}
@@ -74,9 +75,9 @@ def hypergeometric_enrichment(
     term_to_genes: Dict[str, Set[str]],
 ) -> pd.DataFrame:
     """
-    累积超几何检验：对每个 term 计算 P(X>=k) = hypergeom.sf(k-1, N, n_term, K_query)。
+    Cumulative hypergeometric test: for each term compute P(X>=k) = hypergeom.sf(k-1, N, n_term, K_query).
 
-    k==0（无交集）的 term 不输出。
+    Terms with k==0 (no intersection) are not emitted.
     """
     N = len(background_genes)
     K = len(query_genes)
@@ -103,12 +104,12 @@ def hypergeometric_enrichment(
 
 
 # ---------------------------------------------------------------------------
-# 算法二：g:SCS 多重检验校正
+# Algorithm 2: g:SCS multiple-testing correction
 # ---------------------------------------------------------------------------
 def _term_psig_prob(alpha: float, N: int, K: int, n: int) -> float:
     """
-    随机查询在大小为 n 的 term 上产生 p_value <= alpha 的概率。
-    找最小 k_min 使 P(X>=k_min) <= alpha，返回 P(X>=k_min)。
+    Probability that a random query yields p_value <= alpha on a term of size n.
+    Finds the smallest k_min with P(X>=k_min) <= alpha and returns P(X>=k_min).
     """
     if N <= 0 or K <= 0 or n <= 0 or alpha <= 0:
         return 0.0
@@ -123,8 +124,8 @@ def _term_psig_prob(alpha: float, N: int, K: int, n: int) -> float:
 
 def g_scs_threshold(N: int, K: int, term_sizes: List[int], precision: float = 1e-6) -> float:
     """
-    g:SCS 解析法：二分搜索 α∈(0,1)，使随机查询"无任何显著结果"的概率 ≈ 0.95。
-    即 ∏_terms (1 - p_sig(term, α)) ≈ 0.95。
+    g:SCS analytical method: binary-search α∈(0,1) such that a random query's probability of
+    "having no significant result" is ≈ 0.95, i.e. ∏_terms (1 - p_sig(term, α)) ≈ 0.95.
     """
     if N <= 0 or K <= 0 or not term_sizes:
         return 1.0
@@ -138,9 +139,9 @@ def g_scs_threshold(N: int, K: int, term_sizes: List[int], precision: float = 1e
         for n in sizes:
             prob_no_sig *= (1.0 - _term_psig_prob(mid, N, K, n))
         if prob_no_sig > 0.95:
-            low = mid          # α 太严，可放宽
+            low = mid          # α too strict, relax it
         else:
-            high = mid         # α 太松，需收紧
+            high = mid         # α too loose, tighten it
     return (low + high) / 2.0
 
 
@@ -153,9 +154,10 @@ def empirical_scs_threshold(
     seed: int = 0,
 ) -> float:
     """
-    g:SCS 经验法：生成 num_simulations 个大小为 K 的随机查询（无放回采样自 background），
-    每次取所有 term 的最小 p_value，最终返回该 min-p 分布的 5% 分位数。
-    使用 np.random.default_rng(seed) 保证可复现；单次模拟内对所有 term 向量化计算。
+    g:SCS empirical method: generate num_simulations random queries of size K (sampled without
+    replacement from the background), take the minimum p_value across all terms each time, and
+    finally return the 5% quantile of that min-p distribution.
+    Uses np.random.default_rng(seed) for reproducibility; all terms are vectorized within a single simulation.
     """
     if N <= 0 or K <= 0 or not term_to_genes:
         return 1.0
@@ -199,14 +201,14 @@ def correct_pvalues(
     scs_context: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
-    统一多重校正入口。method ∈ {fdr, bonferroni, g_SCS}。
+    Unified multiple-testing correction entry. method ∈ {fdr, bonferroni, g_SCS}.
 
-    输出两列：
-      - significant : 方法相关的显著性判定（g_SCS ⇒ p_value <= α_scs）。
-      - p_adjusted  : fdr/bonferroni 为真实校正 p；g_SCS 为缩放桥接
-                      min(1, p_value/α_scs*pval_threshold)，使 p_adjusted < pval_threshold
-                      近似等价于 p_value <= α_scs（边界点 p=α_scs 测度为零，可忽略）。
-    g_SCS 时把原始阈值写入 df.attrs["scs_alpha"]。
+    Outputs two columns:
+      - significant : method-dependent significance criterion (g_SCS ⇒ p_value <= α_scs).
+      - p_adjusted  : for fdr/bonferroni, the true adjusted p; for g_SCS, the scaled bridge
+                      min(1, p_value/α_scs*pval_threshold), making p_adjusted < pval_threshold
+                      approximately equivalent to p_value <= α_scs (the boundary point p=α_scs has measure zero, negligible).
+    For g_SCS, the raw threshold is written to df.attrs["scs_alpha"].
     """
     from statsmodels.stats.multitest import multipletests
 
@@ -228,8 +230,8 @@ def correct_pvalues(
         df["significant"] = df["p_adjusted"] < pval_threshold
     elif m in ("g_scs", "g-scs", "scs"):
         if scs_context is None:
-            raise ValueError("g_SCS 校正需要 scs_context (N, K, term_sizes/term_to_genes, background)")
-        # 优先用外部预算好的 α（enrich 可能已带缓存）
+            raise ValueError("g_SCS correction requires scs_context (N, K, term_sizes/term_to_genes, background)")
+        # Prefer an externally pre-computed α (enrich may already have it cached)
         alpha = scs_context.get("alpha")
         if alpha is None:
             if gscs_method == "empirical":
@@ -248,7 +250,7 @@ def correct_pvalues(
             scaled = np.ones(len(df))
         df["p_adjusted"] = scaled
     else:
-        raise ValueError(f"未知校正方法: {method}")
+        raise ValueError(f"Unknown correction method: {method}")
 
     return df
 
@@ -273,14 +275,15 @@ def enrich(
     scs_alpha_cache_dir: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    富集主流程：超几何检验 → 多重校正 → 过滤。
+    Main enrichment flow: hypergeometric test → multiple-testing correction → filtering.
 
-    g_SCS 时，若提供 scs_alpha_cache_dir，则按 (N,K,term 结构,方法,模拟数,seed)
-    缓存 α_scs（经验法尤其受益）。
+    For g_SCS, if scs_alpha_cache_dir is provided, α_scs is cached by (N,K,term structure,method,
+    simulation count,seed) (the empirical method benefits most).
     """
     df = hypergeometric_enrichment(query_genes, background_genes, term_to_genes)
     if df.empty:
-        # 保持列契约：即便无任何交集，也返回带完整列的空 DataFrame，避免下游 KeyError。
+        # Preserve the column contract: even with no intersection, return an empty DataFrame with
+        # complete columns to avoid downstream KeyError.
         return pd.DataFrame(columns=[
             "term", "term_size", "query_size", "intersection_size",
             "p_value", "enrichment_ratio", "intersections", "p_adjusted", "significant",
@@ -297,7 +300,7 @@ def enrich(
             "term_to_genes": term_to_genes,
             "background": background_genes,
         }
-        # 计算并缓存 α
+        # Compute and cache α
         cache_path = None
         if scs_alpha_cache_dir:
             os.makedirs(scs_alpha_cache_dir, exist_ok=True)
@@ -332,23 +335,24 @@ def enrich(
         df = df[df["significant"]].copy()
 
     if not df.empty:
-        # p 值打平按 term_id 裁决: term_to_genes 的 dict 顺序受上游 set 迭代
-        # (PYTHONHASHSEED) 影响, 不稳定排序会把进程内任意顺序固化到输出。
+        # p-value ties are decided by term_id: the dict order of term_to_genes is affected by upstream
+        # set iteration (PYTHONHASHSEED); without stable sorting, an arbitrary in-process order would
+        # be frozen into the output.
         df = df.sort_values(["p_value", "term"], kind="mergesort").reset_index(drop=True)
     return df
 
 
 # ---------------------------------------------------------------------------
-# 两阶段驱动术语过滤（highlight，依据 highlight.txt）
+# Two-stage driver term filtering (highlight, per highlight.txt)
 # ---------------------------------------------------------------------------
 class GODriverTermFilter:
     """
-    g:Profiler 2023 两阶段算法，识别非冗余"驱动术语"。
+    g:Profiler 2023 two-stage algorithm for identifying non-redundant "driver terms".
 
-    阶段1：显著 term 基于本体父子关系组织成连通分量。
-    阶段2：每个分量内贪婪搜索——从最小 p 值 term 起，排除已见基因后重算
-           超几何 p 值，若仍显著（或为该分量首个 term）则标记为 driver，
-           并排除其在分量内的子节点与祖先节点。
+    Stage 1: organize significant terms into connected components based on ontology parent-child relations.
+    Stage 2: greedy search within each component — starting from the smallest-p term, recompute the
+             hypergeometric p-value after excluding already-seen genes; if still significant (or the
+             first term of the component), mark it as a driver and exclude its children and ancestors within the component.
     """
 
     def __init__(self, term_to_parents, term_to_children):
@@ -436,8 +440,9 @@ class GODriverTermFilter:
     def run(self, significant_terms, term_pvalues, term_genes,
             query_genes, all_genes, alpha=0.05, parallel=False, n_workers=None) -> Dict[int, List[str]]:
         """
-        执行完整两阶段过滤。parallel/n_workers 预留参数；当前环境（Windows + 该 pipeline）
-        默认串行执行，避免多进程序列化开销。
+        Run the full two-stage filtering. parallel/n_workers are reserved parameters; the current
+        environment (Windows + this pipeline) defaults to serial execution, avoiding multiprocessing
+        serialization overhead.
         """
         components = self.stage1_build_connected_components(significant_terms)
         results: Dict[int, List[str]] = {}

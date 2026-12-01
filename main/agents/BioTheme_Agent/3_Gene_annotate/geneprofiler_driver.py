@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""3_Gene_annotate driver: 从原始基因 CSV 运行基因 ID 解析 + 功能注释。
+r"""3_Gene_annotate driver: run gene ID resolution + functional annotation from a raw gene CSV.
 
-自 main/run_geneprofiler.py 迁入（该旧驱动已删除），编排逻辑与
-分析类 agents/BioTheme_Agent/3_Gene_annotate/gene_annotation.py
-(GeneProfiler) 同目录存放。产物在 <output_name>/geneprofiler_agent/
-（旧布局目录名，run_BioTheme_Agent.py 运行后统一发布到新布局
-BioTheme_Agent/3_Gene_annotate/）：
-GeneProfiler.json (基因功能注释表) 与 gene_id_conversion_map.csv (ID 转换表)。
+Migrated from main/run_geneprofiler.py (the old driver was deleted); orchestration logic
+lives in the same directory as the analysis class
+agents/BioTheme_Agent/3_Gene_annotate/gene_annotation.py (GeneProfiler). Artifacts land in
+<output_name>/geneprofiler_agent/ (old-layout directory name; run_BioTheme_Agent.py
+republishes everything into the new layout BioTheme_Agent/3_Gene_annotate/ after running):
+GeneProfiler.json (gene functional annotation table) and gene_id_conversion_map.csv (ID
+conversion table).
 
-Standalone 用法:
+Standalone usage:
     python main/agents/BioTheme_Agent/3_Gene_annotate/geneprofiler_driver.py ^
       --input_genes input\bnapus\SSR\M_vs_CK_filtered_genes.csv ^
       --output_name out\M_vs_CK_analysis ^
@@ -27,9 +28,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# 数据目录解析：优先 GENEAGENT_MAIN_DIR（由 geneagent.run_agent 依快照根的
-# main_dir.txt 设置），指向仓库 main/（species/ 注释数据、embedding_model/）。
-# 回退沿父目录向上找含 species/ 的祖先（直接以脚本方式运行本文件时仍可用）。
+# Data directory resolution: prefer GENEAGENT_MAIN_DIR (set by geneagent.run_agent from
+# main_dir.txt in the snapshot root), pointing at the repo main/ (species/ annotation data,
+# embedding_model/). Fallback walks up parent directories looking for an ancestor containing
+# species/ (still works when running this file directly as a script).
 
 
 def _default_main_dir() -> Path:
@@ -52,7 +54,7 @@ for _p in (str(MAIN_DIR), str(MAIN_DIR / "utils")):
 def read_genes(path: str) -> list[str]:
     gene_path = Path(path)
     if not gene_path.exists():
-        raise FileNotFoundError(f"基因文件不存在: {gene_path}")
+        raise FileNotFoundError(f"gene file does not exist: {gene_path}")
     with gene_path.open("r", encoding="utf-8-sig", newline="") as handle:
         return [row[0].strip() for row in csv.reader(handle) if row and row[0].strip()]
 
@@ -113,14 +115,15 @@ def run_geneprofiler(config: dict[str, Any]) -> dict[str, Any]:
             writer.writeheader()
             writer.writerows(conversions)
 
-    # 幂等性上收到工具层（geneagent.tools 以参数哈希判定是否重算），此处不再做
-    # "GeneProfiler.json 存在即跳过" 的原始缓存 —— 那会让输入变化后的重跑静默
-    # 复用旧注释。
+    # Idempotency is delegated to the tool layer (geneagent.tools decides whether to recompute
+    # by parameter hash); the raw "skip if GeneProfiler.json exists" cache is intentionally not
+    # done here — that would silently reuse old annotations on reruns with changed inputs.
     gene_info_path = Path(resolved["gene_info_path"])
     if not gene_info_path.exists():
-        raise FileNotFoundError(f"基因功能注释文件不存在: {gene_info_path}")
-    # 同目录 gene_annotation.py（数字开头目录无法出现在 import 语句里）：
-    # 直接以脚本运行时本目录已在 sys.path；被外部加载时补入再导入。
+        raise FileNotFoundError(f"gene functional annotation file does not exist: {gene_info_path}")
+    # gene_annotation.py in the same directory (digit-leading directories cannot appear in
+    # import statements): when run directly as a script this directory is already on sys.path;
+    # when loaded externally, add it before importing.
     _here = str(Path(__file__).resolve().parent)
     if _here not in sys.path:
         sys.path.insert(0, _here)
@@ -143,11 +146,11 @@ def run_geneprofiler(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="独立运行 GeneProfiler Agent")
-    parser.add_argument("--input_genes", required=True, help="单列、无表头的基因 CSV")
-    parser.add_argument("--output_name", default="gene_analysis", help="输出根目录")
-    parser.add_argument("--species_id", default="3702", help="物种 NCBI Taxonomy ID")
-    parser.add_argument("--genome_token", required=True, help="参考基因组 token，例如 ZS11.v0 或 NCBI")
+    parser = argparse.ArgumentParser(description="Run the GeneProfiler Agent standalone")
+    parser.add_argument("--input_genes", required=True, help="single-column, headerless gene CSV")
+    parser.add_argument("--output_name", default="gene_analysis", help="output root directory")
+    parser.add_argument("--species_id", default="3702", help="species NCBI Taxonomy ID")
+    parser.add_argument("--genome_token", required=True, help="reference genome token, e.g. ZS11.v0 or NCBI")
     parser.add_argument("--gokegg_dir", default=str(MAIN_DIR / "species" / "gokegg"))
     parser.add_argument("--gene_info_dir", default=str(MAIN_DIR / "species" / "gene-info"))
     parser.add_argument("--id_xref_dir", default=str(MAIN_DIR / "species" / "id_xref"))

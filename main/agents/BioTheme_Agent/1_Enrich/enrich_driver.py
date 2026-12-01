@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""1_Enrich driver: 主富集 + 定量 GO/KEGG rescue 的编排与缓存。
+r"""1_Enrich driver: orchestration and caching for primary enrichment +
+quantitative GO/KEGG rescue.
 
-自 main/run_enrich.py 迁入（该旧驱动已删除），编排+缓存逻辑与
-分析类 agents/BioTheme_Agent/1_Enrich/enrich.py 同目录存放。
-函数与缓存布局不变: <output_name>/enrich_agent/{gokegg,rescue_filter}/，
-目录名保持旧布局（run_BioTheme_Agent.py 运行后统一发布到新 agent 布局）。
+Migrated from main/run_enrich.py (that old driver has been deleted); the
+orchestration + caching logic lives alongside the analysis module in
+agents/BioTheme_Agent/1_Enrich/enrich.py.
+Functions and cache layout are unchanged: <output_name>/enrich_agent/{gokegg,rescue_filter}/.
+Directory names keep the old layout (run_BioTheme_Agent.py republishes into the
+new agent layout after the run).
 
-Standalone 用法:
+Standalone usage:
     python main/agents/BioTheme_Agent/1_Enrich/enrich_driver.py \
         --input_genes input-clean-new/DEG__M_N_intersection_genes.csv \
         --output_name out/new --species_id 3708 --genome_token ZS11.v0
@@ -25,11 +28,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# numpy(MKL)+torch OpenMP 冲突防护：须在 import torch（enrich.py）之前。
+# numpy(MKL)+torch OpenMP conflict guard: must run before importing torch (enrich.py).
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-# 本模块位于 main/agents/BioTheme_Agent/1_Enrich/ 下，main/ 在上四级。
-# go_enrich / agents 命名空间包 / utils/genome_resolver 都以 main/ 为根解析。
+# This module lives under main/agents/BioTheme_Agent/1_Enrich/; main/ is four levels up.
+# go_enrich / the agents namespace package / utils/genome_resolver all resolve from main/.
 MAIN_DIR = Path(__file__).resolve().parents[3]
 for _p in (str(MAIN_DIR), str(MAIN_DIR / "utils")):
     if _p not in sys.path:
@@ -42,7 +45,7 @@ RESCUE_CACHE_SCHEMA_VERSION = 4
 def read_genes(path: str) -> list[str]:
     gene_path = Path(path)
     if not gene_path.exists():
-        raise FileNotFoundError(f"基因文件不存在: {gene_path}")
+        raise FileNotFoundError(f"Gene file does not exist: {gene_path}")
     with gene_path.open("r", encoding="utf-8-sig", newline="") as handle:
         return [row[0].strip() for row in csv.reader(handle) if row and row[0].strip()]
 
@@ -277,8 +280,9 @@ def _resolve_gprofiler_organism(species_id: str, fallback: str, table_path: str)
 
 
 def _enrich_class():
-    # 数字开头目录无法用 import 语句书写，走 importlib 绝对点路径
-    # (sys.modules 自动缓存，惰性导入保持 torch 加载时机不变)。
+    # Directories starting with a digit cannot be written as import statements;
+    # use an importlib absolute dotted path (sys.modules caches automatically;
+    # lazy import keeps torch load timing unchanged).
     module = importlib.import_module("agents.BioTheme_Agent.1_Enrich.enrich")
     return module.Enrich
 
@@ -306,9 +310,11 @@ def run_primary_enrichment(
             )
         from go_enrich.gokegg_adapter import to_gene_go_csv, to_kegg_pathway_csv
         cache_dir = Path(config.get("gokegg_dir", gokegg_csv.parent)) / "cache"
-        # cache_key 必须同时含 species_id 和 genome_token 才能唯一标识缓存:
-        #  - 仅 genome_token: ara(3702)/rice(39947) 同为 NCBI → 跨物种冲突
-        #  - 仅 species_id:   maize v4 与 NCBI (均 4577) → 同物种跨版本冲突, 缓存互相覆盖
+        # cache_key must contain both species_id and genome_token to uniquely identify
+        # the cache:
+        #  - genome_token only: ara(3702)/rice(39947) are both NCBI -> cross-species clash
+        #  - species_id only:   maize v4 and NCBI (both 4577) -> same species, different
+        #                       versions clash and caches overwrite each other
         token = f"{resolved['species_id']}_{resolved.get('genome_token') or 'NCBI'}"
         if use_local_go and not gene_go_csv:
             gene_go_csv = to_gene_go_csv(str(gokegg_csv), str(cache_dir), token)
@@ -444,8 +450,9 @@ def filter_and_merge_terms(
         "exploratory_notice": kegg_rescue["exploratory_notice"],
     })
 
-    # go_sig_merged.json 必须是「全部显著 GO + rescued GO」, 供 Thememiner/Evidence 使用。
-    # 之前误用 go_high(驱动子集) → 大量显著 term 及其基因在进 Thememiner 前就被丢弃。
+    # go_sig_merged.json must be "all significant GO + rescued GO" for Thememiner/Evidence.
+    # Previously go_high (the driver subset) was used by mistake -> many significant
+    # terms and their genes were dropped before ever reaching Thememiner.
     go_merged = _merge_unique(enrichment["go_sig"], go_rescue["rescued_terms"])
     kegg_merged = _merge_unique(enrichment["kegg_sig"], kegg_rescue["rescued_terms"])
     _write_json(go_merged_path, go_merged)
@@ -483,12 +490,12 @@ def run_enrich(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="独立运行 Enrich Agent")
-    parser.add_argument("--input_genes", required=True, help="单列、无表头的基因 CSV")
-    parser.add_argument("--output_name", default="gene_analysis", help="输出根目录")
+    parser = argparse.ArgumentParser(description="Run the Enrich Agent standalone")
+    parser.add_argument("--input_genes", required=True, help="single-column, headerless gene CSV")
+    parser.add_argument("--output_name", default="gene_analysis", help="output root directory")
     parser.add_argument("--species", default="athaliana")
     parser.add_argument("--species_id", default="3702")
-    parser.add_argument("--genome_token", required=True, help="参考基因组 token，例如 ZS11.v0 或 NCBI")
+    parser.add_argument("--genome_token", required=True, help="reference genome token, e.g. ZS11.v0 or NCBI")
     parser.add_argument("--medcpt", default=str(MAIN_DIR / "embedding_model" / "medcpt"))
     parser.add_argument("--gokegg_dir", default=str(MAIN_DIR / "species" / "gokegg"))
     parser.add_argument("--gene_info_dir", default=str(MAIN_DIR / "species" / "gene-info"))

@@ -1,87 +1,87 @@
-# Rescue 流程设计方案 v4
+# Rescue Pipeline Design v4
 
-> **适用范围:** 仅 GO。KEGG 侧不做 rescue,理由与合并方式见 §10。
-> **三阶段结构:** 语义聚类界定关联域 → 条件超几何提供判据 → 贪心增量消除冗余
-> **相对 v3 的变更:** 取消 p_adj 资格带;判定完全交给条件超几何。
+> **Scope:** GO only. No rescue on the KEGG side; see §10 for the rationale and how KEGG results are merged.
+> **Three-stage structure:** semantic clustering delimits the association domain → conditional hypergeometric test provides the criterion → greedy incremental selection eliminates redundancy
+> **Changes vs. v3:** remove the p_adj eligibility band; the decision is handed entirely to the conditional hypergeometric test.
 
 ---
 
-## 0. 为什么取消资格带在统计上是更好的选择
+## 0. Why Removing the Eligibility Band Is Statistically the Better Choice
 
-v3 用 `p_adj ∈ [0.05, 0.25]` 预筛候选。取消它不是放松标准,而是**修正了筛选所用的轴**。
+v3 used `p_adj ∈ [0.05, 0.25]` to pre-screen candidates. Removing it is not a relaxation of standards, but a **correction of the axis used for screening**.
 
-边缘检验与条件检验衡量的不是同一件事:
+The marginal test and the conditional test do not measure the same thing:
 
-| | 比较对象 | 参照 |
+| | Comparison | Reference |
 |---|---|---|
-| **边缘** (`p_adj`) | `\|hits(c)\| / \|A(c)\|` | `\|G\| / \|U\|` |
-| **条件** (轴 A) | `\|R(c)\| / \|A'(c)\|` | `\|G'\| / \|U'\|` |
+| **Marginal** (`p_adj`) | `\|hits(c)\| / \|A(c)\|` | `\|G\| / \|U\|` |
+| **Conditional** (axis A) | `\|R(c)\| / \|A'(c)\|` | `\|G'\| / \|U'\|` |
 
-两者**不是单调相关**的:
+The two are **not monotonically related**:
 
-- 一个条目若 DE 命中大量落在 `E`(已被显著条目解释的区域)内,边缘 p 会偏好它,条件 p 会拒绝它 —— 这正是"近义重述"。
-- 一个条目若总命中数平平、但命中几乎全部落在残差空间,边缘 p 可能很难看,条件 p 却很强 —— **这正是本流程要找的"新机制侧面"**。
+- If most DE hits of a term fall inside `E` (the region already explained by significant terms), the marginal p favors it while the conditional p rejects it — this is exactly "paraphrased restatement".
+- If a term's total hit count is mediocre but nearly all hits fall in the residual space, the marginal p may look bad while the conditional p is strong — **this is precisely the "new mechanistic facet" this pipeline is meant to find**.
 
-因此按 `p_adj` 预筛,有可能把条件检验专门设计来捕捉的那一类候选提前丢弃。取消资格带后,唯一的判据是"扣掉已解释部分后还剩不剩信号",逻辑上更干净,且**不再有需要向审稿人辩护的经验常数**。
+Pre-screening by `p_adj` can therefore discard in advance the class of candidates the conditional test was specifically designed to capture. Once the eligibility band is removed, the only criterion is "whether signal remains after subtracting what is already explained" — logically cleaner, and **no empirical constant remains that must be defended to reviewers**.
 
-**代价与对冲:**
+**Costs and mitigations:**
 
-| 代价 | 对冲手段 |
+| Cost | Mitigation |
 |---|---|
-| 候选池膨胀,相似度矩阵 O(n²) | §2.1 的无损前置压缩(从检验本身推导,非额外门控) |
-| 多重检验负担上升,置换截断被迫收紧 | 无损压缩已大幅缩小池子;剩余损失在敏感性分析中量化 |
-| 失去"差一点就显著"的语义保证 | §5 强制汇报 `marginal_p_adjusted` 及其分布,并做 post-hoc 标注(仅注解,不参与判定) |
+| Candidate pool inflation; O(n²) similarity matrix | The lossless pre-compression in §2.1 (derived from the test itself, not an extra gate) |
+| Higher multiple-testing burden; permutation-based cut calibration forced tighter | Lossless compression already shrinks the pool substantially; the remaining loss is quantified in sensitivity analysis |
+| Loss of the semantic guarantee of "almost significant" | §5 mandates reporting `marginal_p_adjusted` and its distribution, plus post-hoc annotation (annotation only, never used in the decision) |
 
 ---
 
-## 1. 流程总览
+## 1. Pipeline Overview
 
 ```
-输入: sig_terms, nosig_terms, ontology(OBO), gene→GO 注释, DEG 列表 G, 宇宙 U
+Input: sig_terms, nosig_terms, ontology(OBO), gene→GO annotation, DEG list G, universe U
   │
-  ├─ 前置:E₀ = ⋃ hits(s), s ∈ sig_terms            [全局,跨 namespace]
-  │        无损压缩: 保留 |hits(c) \ E₀| ≥ min_residual 的候选
+  ├─ Pre-step: E₀ = ⋃ hits(s), s ∈ sig_terms            [global, cross-namespace]
+  │        Lossless compression: keep candidates with |hits(c) \ E₀| ≥ min_residual
   │
-  ├─ 阶段 1  关联域界定                            [每个 namespace 独立]
-  │    1.1  按 namespace 分区 (BP / MF / CC)
-  │    1.2  池内 Wang 相似度矩阵 (sig ∪ nosig)
-  │    1.3  complete-linkage 聚类 + 标签置换标定切高
-  │    1.4  输出 AnchorSet(c) = c 所在簇中的显著条目
-  │         AnchorSet 为空 → 出局 (no_related_significant_term)
+  ├─ Stage 1  Association domain delimitation            [independent per namespace]
+  │    1.1  Partition by namespace (BP / MF / CC)
+  │    1.2  In-pool Wang similarity matrix (sig ∪ nosig)
+  │    1.3  Complete-linkage clustering + label-permutation cut-height calibration
+  │    1.4  Output AnchorSet(c) = significant terms in c's cluster
+  │         Empty AnchorSet → rejected (no_related_significant_term)
   │
-  ├─ 阶段 2  条件超几何                            [全局残差空间]
-  │    2.1  残差空间 U' = U\E, G' = G\E, A'(c) = A(c)\E, R(c) = hits(c)\E
+  ├─ Stage 2  Conditional hypergeometric                 [global residual space]
+  │    2.1  Residual space U' = U\E, G' = G\E, A'(c) = A(c)\E, R(c) = hits(c)\E
   │    2.2  p_cond = hypergeom.sf(|R|-1, |U'|, |A'(c)|, |G'|)
-  │    2.3  门控: |R| ≥ min_residual, redundancy ≤ ρ_max, p_cond ≤ p_a_cut
+  │    2.3  Gates: |R| ≥ min_residual, redundancy ≤ ρ_max, p_cond ≤ p_a_cut
   │
-  ├─ 阶段 3  贪心增量选择                          [全局,跨 namespace 单循环]
-  │         每轮 argmax → 接受 → E |= hits(best) → 重算所有候选
+  ├─ Stage 3  Greedy incremental selection               [global, single loop across namespaces]
+  │         Each round: argmax → accept → E |= hits(best) → recompute all candidates
   │
-  └─ 输出   rescued_terms + term_evidence + candidate_statistics + summary
+  └─ Output   rescued_terms + term_evidence + candidate_statistics + summary
 ```
 
-**作用域约定(实现时最易出错的一点):**
+**Scope conventions (the easiest thing to get wrong in implementation):**
 
-- **聚类是 namespace 局部的**(Wang 相似度跨 namespace 无定义)
-- **`E` 和残差空间是全局的**(一个基因被 MF 显著条目解释过,对 BP 候选同样不是新信息)
-- **贪心循环是全局的单循环**,不是三个 namespace 各跑一遍(否则 BP 接受的条目消耗的基因不会反映到 MF 候选上)
+- **Clustering is namespace-local** (Wang similarity is undefined across namespaces)
+- **`E` and the residual space are global** (a gene already explained by an MF significant term is equally not new information for a BP candidate)
+- **The greedy loop is a single global loop**, not one pass per namespace (otherwise genes consumed by terms accepted in BP would not be reflected for MF candidates)
 
 ---
 
-## 2. 前置:无损压缩
+## 2. Pre-step: Lossless Compression
 
-### 2.1 从检验本身推导的必要条件
+### 2.1 Necessary Conditions Derived from the Test Itself
 
-阶段 2 的硬门控是 `|R(c)| = |hits(c) \ E| ≥ min_residual`。
+The hard gate of stage 2 is `|R(c)| = |hits(c) \ E| ≥ min_residual`.
 
-由于贪心过程中 **`E` 单调不减**,`R(c)` 单调不增,因此:
+Since **`E` is monotonically non-decreasing** during the greedy process, `R(c)` is monotonically non-increasing, so:
 
 ```
-若 |hits(c) \ E₀| < min_residual   (E₀ = 初始已解释集)
-则 ∀ 后续轮次, |hits(c) \ E| < min_residual
+If |hits(c) \ E₀| < min_residual   (E₀ = the initial explained set)
+then for all later rounds, |hits(c) \ E| < min_residual
 ```
 
-**这类候选在任何轮次都不可能通过,提前剔除对输出零影响。**
+**Such candidates can never pass in any round; removing them early has zero effect on the output.**
 
 ```python
 E0 = set().union(*(hits(s) for s in sig_terms))
@@ -91,53 +91,53 @@ pool_candidates = [
 ]
 ```
 
-三点说明:
+Three remarks:
 
-1. **这不是资格带。** 它是阶段 2 门控的必要条件,不引入任何新标准,不需要向审稿人辩护。文档措辞应为"提前求解注定失败的候选",而非"预过滤"。
-2. **它自动清理无效条目。** ID 非法、无注释、注释宇宙外的条目 `hits(c) = ∅`,被同一条规则清掉,无需单独的有效性检查——这正是"让无效 term 在条件超几何这一步过滤"的落实。
-3. **压缩幅度很大。** 典型 GO 注释下多数条目的 DE 命中数为 0–2,该规则通常把候选池从 10³–10⁴ 量级压到 10²–10³ 量级,使 O(n²) 相似度矩阵重新可行。
+1. **This is not an eligibility band.** It is a necessary condition of the stage-2 gate; it introduces no new criterion and requires no defense to reviewers. The wording should be "solving in advance for candidates destined to fail", not "pre-filtering".
+2. **It automatically cleans up invalid terms.** Terms with illegal IDs, no annotation, or annotation outside the universe have `hits(c) = ∅` and are removed by the same rule — no separate validity check needed. This is exactly the realization of "letting invalid terms be filtered at the conditional hypergeometric step".
+3. **The compression is large.** Under typical GO annotation most terms have 0–2 DE hits; this rule usually shrinks the candidate pool from the 10³–10⁴ order to the 10²–10³ order, making the O(n²) similarity matrix feasible again.
 
-> 必须在 `candidate_statistics` 中为被压缩掉的条目记录 `rejection_reasons = ["residual_below_minimum_at_entry"]`,保持审计完整。**不要静默丢弃**——审稿人会问候选池是怎么来的。
+> Terms removed by compression must be recorded in `candidate_statistics` with `rejection_reasons = ["residual_below_minimum_at_entry"]` to keep the audit complete. **Never drop them silently** — reviewers will ask how the candidate pool was formed.
 
-### 2.2 规模守卫
+### 2.2 Size Guard
 
-压缩后若单个 namespace 池仍 > `max_pool_size`(默认 4000),记录 `warning = "pool_size_exceeds_guard"` 并按 `|hits(c) \ E₀|` 降序截断,同时在 summary 中汇报截断位置。距离矩阵用 `float32` + `scipy.spatial.distance.squareform` 压缩存储。
+If a single namespace's pool still exceeds `max_pool_size` (default 4000) after compression, record `warning = "pool_size_exceeds_guard"` and truncate in descending order of `|hits(c) \ E₀|`, reporting the truncation point in the summary. The distance matrix is stored compressed with `float32` + `scipy.spatial.distance.squareform`.
 
 ---
 
-## 3. 阶段 1:关联域界定
+## 3. Stage 1: Association Domain Delimitation
 
-### 3.1 namespace 分区
+### 3.1 Namespace Partitioning
 
 ```python
 NAMESPACES = ("biological_process", "molecular_function", "cellular_component")
 ```
 
-> **实现警告:** OBO 解析出的 namespace 是全称,不是 `"BP"/"MF"/"CC"` 缩写。v2 代码中 `_GO_NAMESPACE_ORDER = ("BP","MF","CC")` 与 `GOOntology.from_obo` 的输出不匹配,会导致**每个候选被静默标记为不支持的 namespace 并返回空结果**。务必统一命名并加断言。
+> **Implementation warning:** namespaces parsed from OBO are the full names, not the `"BP"/"MF"/"CC"` abbreviations. In the v2 code, `_GO_NAMESPACE_ORDER = ("BP","MF","CC")` does not match the output of `GOOntology.from_obo`, which would cause **every candidate to be silently marked as an unsupported namespace and return an empty result**. Unify the naming and add assertions.
 
-每个 namespace 内:`pool = sig_ids ∪ candidate_ids`(均取 canonical ID,去重)。若该 namespace 无显著条目 → 跳过,候选记 `no_significant_term_in_namespace`。
+Within each namespace: `pool = sig_ids ∪ candidate_ids` (both as canonical IDs, deduplicated). If the namespace has no significant terms → skip; candidates are recorded with `no_significant_term_in_namespace`.
 
-### 3.2 Wang 相似度矩阵
+### 3.2 Wang Similarity Matrix
 
 ```python
-sim = wang_matrix(pool_ids, ontology)     # 对称,对角为 1
+sim = wang_matrix(pool_ids, ontology)     # symmetric, diagonal 1
 ```
 
-- 复用 `GOOntology.semantic_values` 的 S 值缓存,每个条目只算一次
-- 单对相似度 = 祖先集合交集上的加权求和,成本 ~ O(|ancestors|)
-- 只计算上三角,`float32` 存储
+- Reuse the S-value cache of `GOOntology.semantic_values`; each term is computed once
+- A single-pair similarity = weighted sum over the intersection of ancestor sets, cost ~ O(|ancestors|)
+- Only the upper triangle is computed; stored as `float32`
 
-### 3.3 切高标定(标签置换)
+### 3.3 Cut-Height Calibration (Label Permutation)
 
-**必须替换 `max_linkage_height / 2`。** 该规则是相对阈值:随机输入下永远切得出含显著条目的簇,流程在结构上不可能返回空;且切高取决于树状图中最离群的一次合并,加入一个无关条目就会改变所有候选的命运。
+**`max_linkage_height / 2` must be replaced.** That rule is a relative threshold: under random input it will always produce a cluster containing significant terms, so the pipeline could structurally never return empty; moreover the cut height depends on the single most outlying merge in the dendrogram, so adding one unrelated term changes the fate of all candidates.
 
 ```python
 def calibrate_cut_height(pool_ids, sim, sig_ids, term_sizes,
                          M=200, seed=0, alpha=0.10):
-    """聚类只做一次;置换的是「哪些条目是显著的」这个标签。"""
+    """Cluster once; permute only the labels of "which terms are significant"."""
     Z = linkage(squareform(1.0 - sim, checks=False), method="complete")
     n_sig = len(sig_ids)
-    strata = decile_strata(term_sizes)        # 按注释度 |A(t)| 分层
+    strata = decile_strata(term_sizes)        # stratify by annotation size |A(t)|
 
     best = {"height": 0.0, "excess": 0.0, "observed": 0, "expected": None}
     for h in candidate_heights(Z):
@@ -153,24 +153,24 @@ def calibrate_cut_height(pool_ids, sim, sig_ids, term_sizes,
         ]
         expected = mean(randoms)
 
-        if expected > alpha * len(pool_ids):   # 切得太粗,失去区分度
+        if expected > alpha * len(pool_ids):   # cut too coarse, loses discrimination
             continue
         excess = observed - expected
         if excess > best["excess"]:
             best = {"height": h, "excess": excess,
                     "observed": observed, "expected": expected,
                     "null_sd": stdev(randoms)}
-    return best      # excess 处处 ≤ 0 → height = 0.0 → 该 namespace 返回空
+    return best      # excess ≤ 0 everywhere → height = 0.0 → this namespace returns empty
 ```
 
-四个要点:
+Four key points:
 
-1. **聚类只算一次**,置换只重排标签 —— M=200 的开销可忽略。
-2. **分层必须按注释度 `|A(t)|`,不要按 `|hits(t)|`。** 按注释度分层控制的是"大条目靠近根、天然聚在一起"的本体位置偏倚;按命中数分层会把生物学信号本身吸收进零分布,导致过度校正。
-3. **`alpha` 守卫防止退化解。** 没有它,切高会趋向把整个池子合成一个巨簇(此时 observed 最大),excess 也可能最大。
-4. **`excess` 处处非正 → 切高为 0,该 namespace 不产出任何候选。** 这就是流程"能够返回空结果"的来源,也是它区别于 v2 的关键。
+1. **Clustering is computed once**; permutation only re-labels — the overhead of M=200 is negligible.
+2. **Stratify by annotation size `|A(t)|`, not by `|hits(t)|`.** Stratifying by annotation size controls the ontological position bias that "large terms sit near the root and naturally cluster together"; stratifying by hit count would absorb the biological signal itself into the null distribution, causing over-correction.
+3. **The `alpha` guard prevents degenerate solutions.** Without it, the cut height tends to merge the whole pool into one giant cluster (where `observed` is largest), and `excess` may also be largest.
+4. **`excess` non-positive everywhere → cut height 0, and this namespace yields no candidates.** This is where the pipeline's ability to "return an empty result" comes from, and the key difference from v2.
 
-### 3.4 输出
+### 3.4 Output
 
 ```python
 AnchorSet(c)     = {s ∈ sig_ids : cluster(s) == cluster(c)}
@@ -178,52 +178,52 @@ nearest_anchor(c)= argmax_{s ∈ AnchorSet(c)} sim(c, s)
 max_similarity(c)= max_{s ∈ AnchorSet(c)} sim(c, s)
 ```
 
-`AnchorSet(c) = ∅` → 出局,`rejection_reasons += ["no_related_significant_term"]`。
+`AnchorSet(c) = ∅` → rejected, `rejection_reasons += ["no_related_significant_term"]`.
 
-**`AnchorSet` 是阶段 1 的唯一产出,它界定作用域而不作判定。** 一个仅仅是显著条目近义重述的候选会顺利通过本阶段(它确实相关),然后在阶段 2 因残差为空而出局 —— 循环论证由此消解。
+**`AnchorSet` is the only output of stage 1; it delimits scope but makes no decision.** A candidate that is merely a paraphrased restatement of a significant term passes this stage smoothly (it is indeed related), and is then eliminated in stage 2 because its residual is empty — the circular reasoning is thereby dissolved.
 
 ---
 
-## 4. 阶段 2:条件超几何(唯一判据)
+## 4. Stage 2: Conditional Hypergeometric (the Sole Criterion)
 
-### 4.1 已解释基因与残差空间
+### 4.1 Explained Genes and Residual Space
 
 ```python
-E = ⋃ hits(s)  for s in sig_terms  ∪  已接受的候选     # 全局,跨 namespace
+E = ⋃ hits(s)  for s in sig_terms  ∪  accepted candidates     # global, cross-namespace
 
-U_res = U      - E        # 注释宇宙
-G_res = G      - E        # 差异基因列表
-A_res = A(c)   - E        # 候选的全部注释基因
-R     = hits(c) - E       # 候选的残差命中
+U_res = U      - E        # annotation universe
+G_res = G      - E        # DEG list
+A_res = A(c)   - E        # all annotated genes of the candidate
+R     = hits(c) - E       # residual hits of the candidate
 ```
 
-> **实现上最容易踩的坑:宇宙、DEG 列表、注释三者必须同时扣除 `E`。**只从 DEG 列表扣、宇宙不动,会人为压低期望比例,使所有候选都变显著。这是实现条件富集检验最常见的错误。
+> **The easiest pitfall in implementation: the universe, the DEG list, and the annotation must all subtract `E` simultaneously.** Subtracting only from the DEG list while leaving the universe untouched artificially lowers the expected proportion, making every candidate significant. This is the most common error in implementing conditional enrichment tests.
 
-### 4.2 检验
+### 4.2 Test
 
 ```python
 p_cond = hypergeom.sf(len(R) - 1, len(U_res), len(A_res), len(G_res))
 ```
 
-### 4.3 门控
+### 4.3 Gates
 
-| 门控 | 默认 | 语义 |
+| Gate | Default | Meaning |
 |---|---|---|
-| `len(R) ≥ min_residual` | **3** | 绝对量,不随条目大小放宽 |
-| `redundancy(c) = len(hits(c) & E) / len(hits(c)) ≤ ρ_max` | **0.75** | 冗余上限 |
-| `p_cond ≤ p_a_cut` | **置换标定**(§6) | 不写死 0.05 |
+| `len(R) ≥ min_residual` | **3** | Absolute count; not relaxed with term size |
+| `redundancy(c) = len(hits(c) & E) / len(hits(c)) ≤ ρ_max` | **0.75** | Redundancy ceiling |
+| `p_cond ≤ p_a_cut` | **permutation-calibrated** (§6) | Not hard-coded at 0.05 |
 
-**关于 `ρ_max = 0.75`:** 目标是找**相关**条目,相关条目天然与显著条目共享较多基因,0.5 会误杀"相关且部分互补"的条目。硬约束交给绝对量 `|R| ≥ 3`。若产出仍显冗余,再收到 0.5。
+**On `ρ_max = 0.75`:** the goal is to find **related** terms; related terms naturally share many genes with significant terms, and 0.5 would falsely kill "related and partially complementary" terms. The hard constraint is left to the absolute count `|R| ≥ 3`. If output is still redundant, tighten to 0.5.
 
-**祖先/后代不自动淘汰。** 一个大父节点若带来大量显著条目未覆盖的基因,说明该分支的响应比显著条目刻画的更广,这是有价值的信息。仅在 `|R(c)| < 5` 时作为典型近义重述丢弃。
+**Ancestor/descendant terms are not automatically eliminated.** If a large parent term brings many genes not covered by significant terms, it means the branch's response is broader than what the significant terms describe — valuable information. Discard it as a typical paraphrased restatement only when `|R(c)| < 5`.
 
 ---
 
-## 5. 阶段 3:贪心增量选择
+## 5. Stage 3: Greedy Incremental Selection
 
 ```python
 E = set().union(*(hits(s) for s in sig_terms))
-scoped = [c for c in all_namespaces_scoped_candidates]   # 阶段 1 产出,全局合并
+scoped = [c for c in all_namespaces_scoped_candidates]   # stage-1 output, merged globally
 accepted, round_idx = [], 0
 stopping_reason = None
 
@@ -239,7 +239,7 @@ while True:
         R = hits(c) - E
         if len(R) < min_residual:                        continue
         if len(hits(c) & E) / len(hits(c)) > rho_max:    continue
-        p_a = cond_hypergeom(c, E)          # 每轮重算:E 变了
+        p_a = cond_hypergeom(c, E)          # recomputed each round: E changed
         if p_a > p_a_cut:                                continue
         scored.append((score(c, R), c, p_a, len(R)))
 
@@ -253,56 +253,56 @@ while True:
         "accepted_round": round_idx,
         "residual_universe_size": len(U - E),
     })
-    E |= hits(best)                         # 消耗残差
+    E |= hits(best)                         # consume residual
     scoped.remove(best)
 ```
 
-**评分函数**(避免总是挑最大的条目):
+**Scoring function** (avoids always picking the largest terms):
 
 ```python
 score(c, R) = weighted_size(R) / log(max(len(A_res(c)), e))
 
-weighted_size(R) = Σ_{g ∈ R} |sign(log2FC_g) × (-log10 p_g)|   # 若有 DE 强度
-                 = len(R)                                      # 否则
+weighted_size(R) = Σ_{g ∈ R} |sign(log2FC_g) × (-log10 p_g)|   # if DE intensities exist
+                 = len(R)                                      # otherwise
 ```
 
-> 你当前只有显著基因的 `log2FC` / `p` 值,这足以支持加权评分(残差基因本来就取自 DE 列表)。这与轴 B 需要**未截断全表**是两回事,不冲突。
+> You currently have `log2FC` / p-values for significant genes only, which is sufficient for the weighted score (residual genes are drawn from the DE list anyway). This is a different matter from axis B, which requires the **untruncated full table** — no conflict.
 
-每轮重算保证:第 k 个被接受的条目相对前 k−1 个的并集仍有增量。**冗余不再靠事后祖先归并(v1)或完全不查(v2),而是由算法结构排除。**
+Recomputation each round guarantees that the k-th accepted term still contributes incrementally relative to the union of the previous k−1 terms. **Redundancy is no longer handled by post-hoc ancestor merging (v1) or not checked at all (v2), but excluded by the algorithm's structure.**
 
 ---
 
-## 6. 标定 `p_a_cut`
+## 6. Calibrating `p_a_cut`
 
-stepwise 之后解析 BH 已经失效 —— 每轮 argmax + 重算,p 值不服从原零分布。
+After the stepwise procedure, analytic BH adjustment is no longer valid — with argmax + recomputation each round, p-values no longer follow the original null distribution.
 
 ```
-M ≥ 200 次:
-  按注释度分层,抽取与 G 等大的随机"差异基因集"
-  以真实 sig_terms 的注释结构重算 E₀(保持本体结构不变)
-  跑完整的阶段 1→3 流程,记录每次运行的接受条目数
-选使随机输入下平均接受数 ≤ 1 的 p_a_cut  →  近似 per-run FWER 控制
+M ≥ 200 runs:
+  Stratify by annotation size; draw random "DEG sets" of the same size as G
+  Recompute E₀ keeping the annotation structure of the real sig_terms (ontology structure unchanged)
+  Run the full stage 1→3 pipeline; record the number of accepted terms per run
+Choose the p_a_cut for which the average number accepted under random input ≤ 1  →  approximates per-run FWER control
 ```
 
-该置换有意义,因为门控全是绝对阈值 —— 随机输入下确实可能一条都通不过。这一定阈逻辑沿用 Lander & Kruglyak (1995) 为 "suggestive" 层级设定阈值的思路(取每次全基因组扫描期望偶然出现一次的水平)。
+This permutation is meaningful because all gates are absolute thresholds — under random input it is genuinely possible that nothing passes. The logic of setting a threshold this way follows Lander & Kruglyak (1995) for the "suggestive" level (taking the level at which a chance hit is expected once per whole-genome scan).
 
-**成本提示:** 完整流程置换比 §3.3 的标签置换贵得多。可先用 §3.3 标定出的切高固定住阶段 1,只对阶段 2–3 做置换,把成本降一个数量级;需在方法中说明这是条件于已标定切高的近似。
+**Cost note:** a full-pipeline permutation is much more expensive than the label permutation in §3.3. You can first fix stage 1 at the cut height calibrated by §3.3 and permute only stages 2–3, reducing the cost by an order of magnitude; state in the methods that this approximates conditioning on the calibrated cut height.
 
 ---
 
-## 7. 退化条件
+## 7. Degenerate Conditions
 
-| 条件 | 处理 |
+| Condition | Handling |
 |---|---|
-| `len(G - E) < 20` 或 `len(U - E) / len(U) < 0.30` | `stopping_reason = "residual_exhausted"`。**这是合理结论不是失败** —— 说明显著条目已把信号解释完 |
-| 某 namespace 无显著条目 | 跳过,候选记 `no_significant_term_in_namespace` |
-| 某 namespace 标定得 `cut_height = 0` | 该 namespace 返回空,记 `no_excess_over_random` |
-| 无损压缩后池为空 | `skipped_reason = "no_candidate_with_sufficient_residual"` |
-| 本体不可用 | `skipped_reason = "ontology_unavailable"` |
+| `len(G - E) < 20` or `len(U - E) / len(U) < 0.30` | `stopping_reason = "residual_exhausted"`. **This is a legitimate conclusion, not a failure** — it means the significant terms have already explained the signal |
+| A namespace has no significant terms | Skip; candidates recorded with `no_significant_term_in_namespace` |
+| A namespace calibrates to `cut_height = 0` | The namespace returns empty, recorded as `no_excess_over_random` |
+| Pool empty after lossless compression | `skipped_reason = "no_candidate_with_sufficient_residual"` |
+| Ontology unavailable | `skipped_reason = "ontology_unavailable"` |
 
 ---
 
-## 8. 输出 Schema
+## 8. Output Schema
 
 ```python
 {
@@ -310,15 +310,15 @@ M ≥ 200 次:
   "rescued_terms": [ ... ],
 
   "term_evidence": [{
-      # 阶段 1(作用域 + 元数据)
+      # Stage 1 (scope + metadata)
       "namespace", "cluster", "cut_height", "cut_excess",
       "anchor_set", "nearest_anchor", "max_similarity",
-      # 阶段 2
+      # Stage 2
       "n_hits", "n_residual", "residual_hits", "redundancy_ratio",
       "cond_p", "conditioning_mode",
-      # 阶段 3
+      # Stage 3
       "score", "accepted_round", "residual_universe_size_at_accept",
-      # 透明性(仅注解,不参与判定)
+      # Transparency (annotation only, not used in the decision)
       "marginal_p_adjusted", "rescue_class",
   }],
 
@@ -336,8 +336,8 @@ M ≥ 200 次:
   "summary": {
       "input_candidate_count", "pool_candidate_count",
       "scoped_candidate_count", "rescued_count",
-      "residual_universe_curve": [...],        # 每轮 |U-E|
-      "marginal_q_distribution": {...},        # 见下
+      "residual_universe_curve": [...],        # per-round |U-E|
+      "marginal_q_distribution": {...},        # see below
       "permutation_null": {...},
       "stopping_reason",
       "namespace_report": {...},
@@ -346,38 +346,38 @@ M ≥ 200 次:
 }
 ```
 
-### 8.1 取消资格带后必须补的透明性汇报
+### 8.1 Transparency Reporting That Must Be Added Once the Eligibility Band Is Removed
 
-既然不再按 `p_adj` 预筛,就必须让读者看到被救回条目的边缘显著性分布:
+Since candidates are no longer pre-screened by `p_adj`, readers must be able to see the marginal significance distribution of rescued terms:
 
 ```python
 "marginal_q_distribution": {
     "quartiles": [q25, q50, q75],
-    "n_below_0.25": ...,      # 传统"接近显著"区间
+    "n_below_0.25": ...,      # the conventional "near significant" range
     "n_0.25_to_0.50": ...,
     "n_above_0.50": ...,
 }
 
 "rescue_class": "near_miss"  if marginal_q <= 0.25 else
-                "distant"                              # 仅注解,不作门控
+                "distant"                              # annotation only, not a gate
 ```
 
-**这是资格带的正确替代物:不预筛,但完全透明。** 审稿人问"为什么不设上界"时,回答是"边缘显著性与条件显著性不单调相关(§0),预筛会丢失目标候选;我们改为汇报边缘 q 的完整分布,并把 `rescue_class` 作为注解交给下游判断"。若 `n_above_0.50` 很大,那是真实信号需要解释,不该被参数掩盖。
+**This is the correct replacement for the eligibility band: no pre-screening, but full transparency.** When a reviewer asks "why is there no upper bound", the answer is "marginal and conditional significance are not monotonically related (§0); pre-screening would lose the target candidates; instead we report the full distribution of marginal q and hand `rescue_class` to downstream judgment as an annotation". If `n_above_0.50` is large, that is a real signal requiring explanation — it should not be masked by parameters.
 
-### 8.2 拒绝原因的语义分层
+### 8.2 Semantic Layering of Rejection Reasons
 
-`candidate_statistics` 是全流程最有价值的审计结构。新框架下拒绝原因可区分四类**生物学含义完全不同**的情况:
+`candidate_statistics` is the most valuable audit structure in the pipeline. Under the new framework, rejection reasons distinguish four situations with **entirely different biological meanings**:
 
-| 原因 | 含义 |
+| Reason | Meaning |
 |---|---|
-| `residual_below_minimum_at_entry` | DE 命中太少,注定无法检验(含无效/无注释条目) |
-| `no_related_significant_term` | 与任何显著条目无语义关联 |
-| `redundant_with_explained` | 相关,但基因已被解释完(近义重述) |
-| `residual_insufficient_significance` | 残差够,但富集不显著 |
+| `residual_below_minimum_at_entry` | Too few DE hits, untestable by construction (including invalid/unannotated terms) |
+| `no_related_significant_term` | No semantic association with any significant term |
+| `redundant_with_explained` | Related, but its genes are already fully explained (paraphrased restatement) |
+| `residual_insufficient_significance` | Sufficient residual, but enrichment is not significant |
 
-合并成一个 `failed` 会浪费掉这套区分能力。
+Collapsing everything into a single `failed` would waste this discriminative power.
 
-### 8.3 `EXPLORATORY_NOTICE` 改写
+### 8.3 Rewritten `EXPLORATORY_NOTICE`
 
 ```
 Rescued terms are non-significant terms that (i) cluster with at least one
@@ -393,46 +393,46 @@ validation, not standalone discoveries.
 
 ---
 
-## 9. 参数总表
+## 9. Parameter Summary
 
-| 参数 | 起点 | 说明 |
+| Parameter | Starting point | Notes |
 |---|---|---|
-| `min_residual` | 3 | 绝对量;同时用于 §2.1 无损压缩 |
-| `rho_max` | 0.75 | 冗余上限(严格模式 0.5) |
-| `p_a_cut` | 置换标定 | **不要写死 0.05** |
-| `cut_height` | 每 namespace 标定 | **不要用 max/2** |
-| `cut_calibration_M` | 200 | 标签置换,按注释度分层 |
-| `cut_alpha_guard` | 0.10 | 防止退化为巨簇 |
-| `max_pool_size` | 4000 | 规模守卫 |
-| `min_residual_deg` | 20 | 退化条件 |
-| `max_universe_shrink` | 0.70 | 退化条件 |
-| `null_M` | 200 | `p_a_cut` 标定 |
+| `min_residual` | 3 | Absolute count; also used by the §2.1 lossless compression |
+| `rho_max` | 0.75 | Redundancy ceiling (strict mode 0.5) |
+| `p_a_cut` | permutation-calibrated | **Do not hard-code 0.05** |
+| `cut_height` | calibrated per namespace | **Do not use max/2** |
+| `cut_calibration_M` | 200 | Label permutation, stratified by annotation size |
+| `cut_alpha_guard` | 0.10 | Prevents degeneration into a giant cluster |
+| `max_pool_size` | 4000 | Size guard |
+| `min_residual_deg` | 20 | Degenerate condition |
+| `max_universe_shrink` | 0.70 | Degenerate condition |
+| `null_M` | 200 | `p_a_cut` calibration |
 
 ---
 
-## 10. KEGG:不做 rescue(设计决策)
+## 10. KEGG: No Rescue (Design Decision)
 
-**本流程仅应用于 GO。KEGG 侧只使用显著通路,不做 rescue。**
+**This pipeline applies to GO only. On the KEGG side, only significant pathways are used; no rescue is performed.**
 
-这是一项主动的设计取舍,不是尚未实现的功能缺口。方法学中应明确陈述,否则审稿人会质疑为何两侧标准不一致。
+This is a deliberate design trade-off, not an unimplemented feature gap. It should be stated explicitly in the methods, otherwise reviewers will question why the standards differ between the two sides.
 
-### 10.1 三条理由
+### 10.1 Three Reasons
 
-**① 边际收益低。** 人类 KEGG 通路总量约 350 条,显著者通常十余条,再救回三五条,对主题构建的叙事基本无影响。GO 侧动辄数千条目、可救回数十条,才谈得上"补上一个被漏掉的机制侧面"。
+**① Low marginal benefit.** Human KEGG has about 350 pathways in total, of which usually a dozen or so are significant; rescuing another three to five has essentially no impact on theme-construction narratives. Only the GO side, with thousands of terms and dozens of possible rescues, can be said to "add a missed mechanistic facet".
 
-**② 粒度粗,救回的条目缺乏解释力。** 一条 300+ 基因的通路(如 `Pathways in cancer`、`PI3K-Akt signaling`)被救回后,在讨论中可陈述的内容近乎为零——这类结论在几乎任何转录组研究中都成立。GO 的细粒度条目(如"硫酸软骨素生物合成")被救回才具有实质信息量。
+**② Coarse granularity; rescued terms lack explanatory power.** Once a 300+ gene pathway (e.g. `Pathways in cancer`, `PI3K-Akt signaling`) is rescued, there is almost nothing left to say about it in the discussion — such conclusions hold in almost any transcriptomic study. Only fine-grained GO terms (e.g. "chondroitin sulfate biosynthesis") carry substantive information when rescued.
 
-**③ 最主要的失败模式:近义通路批量召回。** KEGG 中存在成族的近义通路——`MAPK signaling` / `ErbB signaling` / `Ras signaling` / `PI3K-Akt signaling` 名称相近且基因大量重叠。任何基于语义相似度的 rescue,只要其中一条显著,必然把其余数条一并召回。
+**③ The dominant failure mode: batch recall of paraphrase pathways.** KEGG contains families of near-synonymous pathways — `MAPK signaling` / `ErbB signaling` / `Ras signaling` / `PI3K-Akt signaling` have similar names and heavily overlapping genes. Any semantic-similarity-based rescue, as long as one of them is significant, will inevitably recall the others together.
 
-这类产出**不是补充信息,而是把同一件事重复陈述数次**;更严重的是,它们会在下游主题构建中被当作数份独立证据加权,制造虚假的一致性错觉。不做 rescue 即可完全规避该失败模式。
+Such output **is not complementary information but the same statement repeated several times**; worse, downstream theme construction would weight them as several independent pieces of evidence, creating an illusory sense of consistency. Not performing rescue avoids this failure mode entirely.
 
-> 若日后确需在 KEGG 侧做 rescue,不应照搬本流程。KEGG 的独特价值在于**通路内拓扑**(KGML 编码的基因-基因关系),而非条目间层级——应转向"残差基因在通路图上是否连通"这类判据,而不是继续在语义相似度上做文章。GO 与 KEGG 的方法学不对称是数据结构差异的必然结果,应作为设计决策明确写出。
+> If KEGG-side rescue is genuinely needed later, this pipeline should not be copied. KEGG's unique value lies in **within-pathway topology** (gene-gene relations encoded in KGML), not inter-term hierarchy — the criterion should shift to something like "are residual genes connected on the pathway graph", not continue to play with semantic similarity. The methodological asymmetry between GO and KEGG is a necessary consequence of the difference in data structure and should be written out explicitly as a design decision.
 
-### 10.2 合并进主题构建时的两项要求
+### 10.2 Two Requirements When Merging into Theme Construction
 
-**① 保留来源标记与分组结构,避免数量级造成隐性加权。**
+**① Keep source labels and grouping structure to avoid implicit weighting by order of magnitude.**
 
-GO(显著 + 救回)可能有数十至上百条,KEGG 显著通常仅十余条。扁平合并会让 GO 凭数量优势主导主题描述,而 KEGG 条目往往可读性和解释力更强(通路名直接可陈述),不应被淹没。
+GO (significant + rescued) may contain dozens to hundreds of terms, while KEGG significant is usually only a dozen or so. Flat merging would let GO dominate theme descriptions by sheer numbers, yet KEGG terms are often more readable and interpretable (pathway names are directly statable) and should not be drowned out.
 
 ```python
 {"source": "GO",   "namespace": "biological_process",
@@ -442,67 +442,67 @@ GO(显著 + 救回)可能有数十至上百条,KEGG 显著通常仅十余条。�
  "evidence": "significant", ...}
 ```
 
-下游必须能区分这是两套**不同粒度**的证据体系,而非同质列表。
+Downstream must be able to tell that these are two evidence systems of **different granularity**, not a homogeneous list.
 
-**② 合并前对 KEGG 显著集自身做一次去重。**
+**② Deduplicate the KEGG significant set itself once before merging.**
 
-近义通路冗余问题不因放弃 rescue 而消失——显著集内部同样可能同时包含 `MAPK signaling` 与 `Ras signaling`。处理方式二选一,成本都很低:
+The redundancy problem of near-synonymous pathways does not disappear because rescue was abandoned — the significant set itself may simultaneously contain `MAPK signaling` and `Ras signaling`. Choose one of two remedies, both cheap:
 
-- 按基因重叠做一次贪心去重(复用 §5 的逻辑,起点 `E = ∅`,仅在显著集内部运行)
-- 或仅在报告层按 BRITE class 分组展示,让下游看到"这几条同属一个 BRITE 类别"
+- One greedy deduplication pass by gene overlap (reuse the §5 logic, starting from `E = ∅`, run within the significant set only)
+- Or, at the reporting layer only, group by BRITE class so downstream sees "these terms belong to the same BRITE class"
 
-这属于显著集自身的整理,与 rescue 无关,但对主题质量影响不小。
+This is housekeeping of the significant set itself, unrelated to rescue, but it affects theme quality considerably.
 
-### 10.3 一项前置核查
+### 10.3 One Pre-check
 
-若 KEGG 显著通路数异常少(如仅 2–3 条),**先排查富集分析本身的参数**,不要直接接受"KEGG 无信号"的结论。
+If the number of significant KEGG pathways is abnormally small (e.g. only 2–3), **first investigate the enrichment analysis parameters themselves** rather than accepting "no KEGG signal" outright.
 
-KEGG 注释覆盖的基因数远少于 GO,背景宇宙若误设为全基因组而非 KEGG 注释基因全集,会系统性压低所有通路的显著性。核查项:背景基因集是否为 `U_KEGG`;基因 ID 映射是否完整(Entrez / Symbol 转换丢失率);物种前缀是否正确。
+KEGG annotation covers far fewer genes than GO; if the background universe is mistakenly set to the whole genome instead of the full set of KEGG-annotated genes, the significance of every pathway is systematically suppressed. Checks: whether the background gene set is `U_KEGG`; whether gene ID mapping is complete (loss rate of Entrez / Symbol conversion); whether the species prefix is correct.
 
-### 10.4 方法学可用表述
+### 10.4 Ready-to-Use Methods Statement
 
-> Rescue 分析仅应用于 GO。KEGG 通路数量少(约 350 条)、粒度粗且相互间基因重叠高,语义相近的通路(如 MAPK / Ras / PI3K-Akt signaling)极易被同时召回而不提供增量信息。因此 KEGG 侧仅采用显著通路,与 GO 结果(显著 + 救回)一并用于主题构建,并保留来源标记以区分证据粒度。
-
----
-
-## 11. 可选扩展(不在核心路径)
-
-以下两项**不属于你指定的流程**,列出仅供后续扩展参考:
-
-**轴 B(排序型检验)** —— 需要**未截断的全表** `log2FC` + p 值。你目前只有显著基因数据,此时轴 B 会与轴 A 看同一批基因,退化为同一条证据,反而会虚假抬高置信度,**不应启用**。若日后拿到全表:有表达矩阵用 CAMERA(p ≤ 0.05),仅有汇总统计用 `gseapy.prerank`(无相关性校正,收紧到 p ≤ 0.01)。
-
-**分级(Tier)** —— 分级的意义在于区分"独立机制侧面"(两轴皆过)与"补充基因覆盖"(仅轴 A)。单轴框架下所有条目同级,分级无信息量。启用轴 B 后再引入。
-
-当前设计下,替代分级的信息载体是 `accepted_round`(越早接受,增量越大)、`n_residual` 和 `score`,下游可据此加权。
+> Rescue analysis is applied to GO only. KEGG pathways are few in number (about 350), coarse-grained, and highly overlapping in genes; semantically similar pathways (e.g. MAPK / Ras / PI3K-Akt signaling) are easily recalled together without providing incremental information. Therefore only significant KEGG pathways are used, together with the GO results (significant + rescued) for theme construction, with source labels retained to distinguish evidence granularity.
 
 ---
 
-## 12. 与前两版的组件对照
+## 11. Optional Extensions (Not on the Critical Path)
 
-| 组件 | 来源 | 处置 |
+Neither of the following two items **belongs to the pipeline as specified**; they are listed only for future reference:
+
+**Axis B (rank-based test)** — requires the **untruncated full table** of `log2FC` + p-values. You currently have significant-gene data only; axis B would then look at the same genes as axis A, degenerating into the same evidence and falsely inflating confidence, so it **should not be enabled**. If a full table becomes available later: use CAMERA with an expression matrix (p ≤ 0.05), or `gseapy.prerank` with summary statistics only (no correlation correction; tighten to p ≤ 0.01).
+
+**Tiering** — the point of tiering is to distinguish "independent mechanistic facets" (passing both axes) from "supplementary gene coverage" (axis A only). In a single-axis framework all terms are of equal rank and tiering carries no information. Introduce it only after enabling axis B.
+
+Under the current design, the information carriers that substitute for tiering are `accepted_round` (earlier acceptance means larger increments), `n_residual`, and `score`, which downstream can use for weighting.
+
+---
+
+## 12. Component Comparison with the Previous Two Versions
+
+| Component | Source | Disposition |
 |---|---|---|
-| `GOOntology`(OBO 解析、Wang S 值、祖先距离) | v1 | **保留**,核心复用 |
-| namespace 分区聚类 | v2 | **保留**,但修正命名不匹配(§3.1) |
-| complete-linkage + `1-similarity` | v2 | **保留** |
-| `candidate_statistics` 审计结构 | v1 | **保留并扩展**为四类拒绝原因 |
-| `_bh_adjust` / `_percentile` / `calibrate_threshold` | v1 | 保留(Youden 逻辑可复用于切高标定) |
-| `hypergeom.sf(...)` | v1 | 保留形式,`N/K/n` 改为**残差版本** |
-| `GOICModel`(IC/Lin/MICA) | v1 | **移出判定**,可保留为输出元数据或整体停用 |
-| `max_linkage_height / 2` | v2 | **删除** → 标签置换标定 |
-| `min_candidate_coverage ≥ 0.50` | v1 | **删除**(方向相反) |
-| `p_adjusted ∈ [0.05, 0.25]` | v1/v3 | **删除** → §2.1 无损压缩替代 |
-| 祖先归并 / 无归并 | v1 / v2 | **删除** → 贪心增量选择 |
-| `_run_*_legacy`(~900 行) | v1 | **物理删除** |
+| `GOOntology` (OBO parsing, Wang S-values, ancestor distances) | v1 | **Keep**, core reuse |
+| Namespace-partitioned clustering | v2 | **Keep**, but fix the naming mismatch (§3.1) |
+| Complete-linkage + `1-similarity` | v2 | **Keep** |
+| `candidate_statistics` audit structure | v1 | **Keep and extend** to four rejection reasons |
+| `_bh_adjust` / `_percentile` / `calibrate_threshold` | v1 | Keep (Youden logic reusable for cut-height calibration) |
+| `hypergeom.sf(...)` | v1 | Keep the form; `N/K/n` switch to **residual versions** |
+| `GOICModel` (IC/Lin/MICA) | v1 | **Remove from decision-making**; may be kept as output metadata or disabled entirely |
+| `max_linkage_height / 2` | v2 | **Delete** → label-permutation calibration |
+| `min_candidate_coverage ≥ 0.50` | v1 | **Delete** (opposite direction) |
+| `p_adjusted ∈ [0.05, 0.25]` | v1/v3 | **Delete** → replaced by §2.1 lossless compression |
+| Ancestor merging / no merging | v1 / v2 | **Delete** → greedy incremental selection |
+| `_run_*_legacy` (~900 lines) | v1 | **Physically delete** |
 
 ---
 
-## 13. 实施顺序
+## 13. Implementation Order
 
-1. **`E₀` + 无损压缩 + `candidate_statistics` 骨架** —— 先把候选池和审计打通,可立即看到压缩比是否符合预期。
-2. **阶段 2 条件超几何** —— 用固定 `p_a_cut = 0.05` 跑通,确认三者同时扣除 `E` 无误(可用"E 为空时应退化为普通超几何"作单元测试)。
-3. **阶段 3 贪心循环** —— 全局单循环,验证 `residual_universe_curve` 单调下降。
-4. **阶段 1 聚类 + 切高标定** —— 最后接入。在此之前可用"AnchorSet = 全部同 namespace 显著条目"作占位,便于对比聚类到底筛掉了什么。
-5. **`p_a_cut` 置换标定** 替换固定值。
-6. **敏感性分析**:`min_residual ∈ {2,3,5}`、`rho_max ∈ {0.5,0.75,0.9}`、切高 `alpha ∈ {0.05,0.10,0.20}`,报告救回数与条目重叠率。
+1. **`E₀` + lossless compression + `candidate_statistics` skeleton** — get the candidate pool and audit working first; immediately check whether the compression ratio meets expectations.
+2. **Stage 2 conditional hypergeometric** — get it running with a fixed `p_a_cut = 0.05`; verify that all three of universe/DEG/annotation subtract `E` correctly (a unit test: "with E empty it must degenerate to an ordinary hypergeometric").
+3. **Stage 3 greedy loop** — single global loop; verify `residual_universe_curve` decreases monotonically.
+4. **Stage 1 clustering + cut-height calibration** — wire in last. Before then, use "AnchorSet = all significant terms in the same namespace" as a placeholder, making it easy to see exactly what the clustering filtered out.
+5. **`p_a_cut` permutation calibration** replaces the fixed value.
+6. **Sensitivity analysis**: `min_residual ∈ {2,3,5}`, `rho_max ∈ {0.5,0.75,0.9}`, cut-height `alpha ∈ {0.05,0.10,0.20}`; report rescue counts and term overlap rates.
 
-> 第 4 步的顺序建议不是随口说的:先跑通 2→3 再加阶段 1,你才能定量回答"语义聚类这一层到底贡献了什么" —— 这也是审稿人大概率会问的下一个问题。
+> The ordering in step 4 is not a casual suggestion: only by getting 2→3 working before adding stage 1 can you quantitatively answer "what did the semantic-clustering layer actually contribute" — very likely the reviewers' next question.

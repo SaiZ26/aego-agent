@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""跨主题 PPI 互作去重 —— GenePrioritizer_Agent 测试代码（1/2）。
+"""Cross-Theme PPI interaction dedup -- GenePrioritizer_Agent test code (1/2).
 
-背景: run_theme_ppi.py 聚合 all_themes_ppi_edges.tsv 时, 同一对基因的互作边
-按设计在每个 Theme 各保留一份 ("Repeated gene pairs are retained once per
-Theme")。3_Gene_Rank 的 build_adjacency 对重复边累加权重, 导致 network 腿的
-degree = Σ_主题 (该主题内伙伴数) —— 跨主题共享的互作对被重复计数。
+Background: when run_theme_ppi.py aggregates all_themes_ppi_edges.tsv, interaction edges
+of the same gene pair are intentionally kept once per Theme ("Repeated gene pairs are
+retained once per Theme"). 3_Gene_Rank's build_adjacency accumulates weights for repeated
+edges, so the network leg's degree = sum over Themes (partner count within that Theme) --
+interaction pairs shared across Themes get counted multiple times.
 
-本模块把边表按**无序基因对**去重: 一对基因只保留一行 (取最高 score),
-并记录该互作出现在多少个 Theme (n_themes) 作为溯源。去重后的边表可直接
-用 gene_rank.py --network 传入, 量化去重对最终 RRA 排名的影响。
+This module dedups the edge table by **unordered gene pair**: one row per gene pair
+(keeping the highest score), and records how many Themes the interaction appeared in
+(n_themes) as provenance. The deduped edge table can be fed directly via gene_rank.py
+--network to quantify dedup's impact on the final RRA ranking.
 
-用法:
+Usage:
   python dedup_ppi_edges.py --input <all_themes_ppi_edges.tsv> \
                             --output <deduped.tsv> [--selftest]
 """
@@ -26,17 +28,18 @@ HEADER = ["gene1", "gene2", "protein1", "protein2", "score", "n_themes", "themes
 
 
 def pair_key(gene1: str, gene2: str) -> tuple[str, str]:
-    """无序基因对规范化: (a,b) 与 (b,a) 映射到同一个 key。"""
+    """Canonicalize an unordered gene pair: (a,b) and (b,a) map to the same key."""
     return (gene1, gene2) if gene1 <= gene2 else (gene2, gene1)
 
 
 def dedup_edges(rows: list[dict[str, str]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """按无序基因对去重。返回 (去重后的行, 统计信息)。
+    """Dedup by unordered gene pair. Returns (deduped rows, statistics).
 
-    - 同一对基因跨 Theme 重复 → 合并, score 取最大值, 累计出现过的 Theme;
-    - 方向翻转 (a,b)/(b,a) 同样合并;
-    - 自环 (gene1 == gene2) 丢弃并计数;
-    - score 非法的边丢弃并计数 (与 read_theme_edges 的容错一致)。
+    - Same gene pair repeated across Themes -> merged, keeping the max score and
+      accumulating the Themes it appeared in;
+    - Direction flips (a,b)/(b,a) are merged as well;
+    - Self-loops (gene1 == gene2) are dropped and counted;
+    - Edges with an invalid score are dropped and counted (same tolerance as read_theme_edges).
     """
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     stats = {
@@ -75,7 +78,8 @@ def dedup_edges(rows: list[dict[str, str]]) -> tuple[list[dict[str, Any]], dict[
             stats["cross_theme_duplicates_merged"] += 1
             if (row.get("gene1", "").strip(), row.get("gene2", "").strip()) != key:
                 stats["direction_flips_merged"] += 1
-            # 无序对的两行蛋白 id 顺序可能相反; 统一成 key 顺序再存
+            # The two rows of an unordered pair may carry protein ids in opposite order;
+            # normalize to key order before storing
             rec = merged[key]
             p1 = str(row.get("protein1", "")).strip()
             p2 = str(row.get("protein2", "")).strip()
@@ -110,7 +114,7 @@ def write_edge_tsv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def selftest() -> None:
-    """最小单元测试: 验证跨 Theme 合并 / 方向翻转 / 自环 / 独立互作。"""
+    """Minimal unit test: verify cross-Theme merge / direction flips / self-loops / independent interactions."""
     rows = [
         {"theme_id": "M01", "gene1": "A", "gene2": "B", "score": "0.5", "protein1": "pA", "protein2": "pB"},
         {"theme_id": "M03", "gene1": "A", "gene2": "B", "score": "0.9", "protein1": "pA", "protein2": "pB"},
@@ -122,34 +126,34 @@ def selftest() -> None:
     ]
     deduped, stats = dedup_edges(rows)
     by_pair = {pair_key(r["gene1"], r["gene2"]): r for r in deduped}
-    assert len(deduped) == 2, f"期望 2 条去重边, 得到 {len(deduped)}"
+    assert len(deduped) == 2, f"expected 2 deduped edges, got {len(deduped)}"
     ab = by_pair[("A", "B")]
-    assert ab["score"] == 0.9, f"score 应取最大值 0.9, 得到 {ab['score']}"
+    assert ab["score"] == 0.9, f"score should take the max 0.9, got {ab['score']}"
     assert ab["n_themes"] == 3 and ab["themes"] == "M01|M03|M02", ab
-    assert ab["protein1"] == "pA" and ab["protein2"] == "pB", ab  # 方向统一
+    assert ab["protein1"] == "pA" and ab["protein2"] == "pB", ab  # direction normalized
     cd = by_pair[("C", "D")]
     assert cd["n_themes"] == 2 and cd["score"] == 0.2, cd
     assert stats["dropped_selfloop"] == 1 and stats["dropped_bad_score"] == 1, stats
-    assert stats["direction_flips_merged"] == 2, stats  # (B,A) 与 (D,C) 两次方向翻转
-    print("[selftest] 全部断言通过 ✓")
+    assert stats["direction_flips_merged"] == 2, stats  # two direction flips: (B,A) and (D,C)
+    print("[selftest] all assertions passed ✓")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="跨主题 PPI 互作去重 (无序基因对级)")
-    parser.add_argument("--input", help="all_themes_ppi_edges.tsv 路径")
-    parser.add_argument("--output", help="去重后边表输出路径")
-    parser.add_argument("--selftest", action="store_true", help="只跑内置单元测试")
+    parser = argparse.ArgumentParser(description="Cross-Theme PPI interaction dedup (unordered gene-pair level)")
+    parser.add_argument("--input", help="path to all_themes_ppi_edges.tsv")
+    parser.add_argument("--output", help="output path for the deduped edge table")
+    parser.add_argument("--selftest", action="store_true", help="run the built-in unit test only")
     args = parser.parse_args()
     if args.selftest:
         selftest()
         return 0
     if not args.input or not args.output:
-        parser.error("--input 与 --output 必填 (或使用 --selftest)")
+        parser.error("--input and --output are required (or use --selftest)")
     rows = read_edge_tsv(Path(args.input))
     deduped, stats = dedup_edges(rows)
     write_edge_tsv(Path(args.output), deduped)
     print("[dedup] " + " | ".join(f"{k}={v}" for k, v in stats.items()))
-    print(f"[dedup] 去重边表 -> {args.output}")
+    print(f"[dedup] deduped edge table -> {args.output}")
     return 0
 
 

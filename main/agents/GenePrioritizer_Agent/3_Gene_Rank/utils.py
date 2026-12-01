@@ -191,8 +191,8 @@ def _fallback_logfc(path: Path) -> Dict[str, float]:
     li = next((i for i, h in enumerate(header)
                if "logfc" in h.replace("_", "").replace(" ", "")), None)
     if li is None:
-        # InputParse_Agent 表达量表回退: 无 logFC 时按规范列 expression
-        # (表达丰度) 替代 logFC 数值进 expression 腿 (|value| 降序排名)
+        # InputParse_Agent expression-table fallback: without logFC, the canonical expression
+        # column (abundance) substitutes for logFC values in the expression leg (ranked by |value| descending)
         li = next((i for i, h in enumerate(header) if h == "expression"), None)
     if li is None:
         return {}
@@ -295,10 +295,11 @@ def load_signals(data_root: Optional[Path] = None,
                  net_path: Optional[Path] = None) -> Signals:
     """Load the raw signals. Give either data_root or scores_csv.
 
-    gene_rank.json (evidence) 恒为必需; DE 表 (expression 腿) 与网络边表
-    (network 腿) 可选 —— 缺失时对应信号置零、Signals.network_path 为 None，
-    由调用方 (gene_rank.stage2) 决定是否丢弃该腿，而不是整体报错退出。
-    显式传入的 de_path/net_path 优先于自动探测。"""
+    gene_rank.json (evidence) is always required; the DE table (expression leg) and the
+    network edge table (network leg) are optional -- when missing, the corresponding signal is
+    zeroed and Signals.network_path is None, and the caller (gene_rank.stage2) decides whether
+    to drop that leg instead of failing outright.
+    Explicitly passed de_path/net_path take priority over auto-detection."""
     script_dir = Path(script_dir or Path(__file__).resolve().parent)
 
     if scores_csv:
@@ -326,7 +327,8 @@ def load_signals(data_root: Optional[Path] = None,
         "directed_network.tsv", "input/directed_network.tsv",
         "input/directed_network_all.tsv",
         "directed_network_all.tsv"))
-    # 显式路径不存在视同缺失 (调用方一般已保证存在, 这里兜底)
+    # An explicitly passed path that does not exist is treated as missing (callers normally
+    # guarantee existence; this is a safety net)
     if de_path is not None and not de_path.is_file():
         de_path = None
     if net_path is not None and not net_path.is_file():

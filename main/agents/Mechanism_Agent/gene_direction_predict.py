@@ -1,23 +1,23 @@
-"""基因表型方向预测（直接判定版 v4.1，重写自 v4 规则引擎）。
+"""Gene-to-phenotype direction prediction (direct judgment edition v4.1, rewritten from the v4 rule engine).
 
-新分析逻辑（四步）：
-  1) 文献有无过滤：基因（含同源组）没有任何检索文献 -> 剔除，不送 LLM（unknown/no_literature）；
-  2) 主语过滤：文献必须是关于「本基因或其同源基因」的（别名/基名命中本基因或同源组成员，
-     否则剔除该文献）；全部剔除 -> unknown/subject_filtered，不送 LLM；
-  3) 表型过滤：只保留提及目标表型（target / related / general 语境）的文献；
-     全部剔除 -> unknown/phenotype_filtered，不送 LLM；
-  4) Agent 直接判定：把幸存文献（含预标注）+ 基因辅助信息（Function/GO/主题/表达/排名）
-     交给 LLM agent，不划分证据等级，直接输出 direction = positive / negative / unknown。
+New analysis logic (four steps):
+  1) Literature-presence filter: if a gene (including its homology group) has no retrieved papers at all -> discard, not sent to the LLM (unknown/no_literature);
+  2) Subject filter: papers must be about "this gene or its homologs" (alias/base-name hit on this gene or a homology-group member,
+     otherwise the paper is discarded); if all are discarded -> unknown/subject_filtered, not sent to the LLM;
+  3) Phenotype filter: keep only papers mentioning the target phenotype (target / related / general context);
+     if all are discarded -> unknown/phenotype_filtered, not sent to the LLM;
+  4) Agent direct judgment: surviving papers (with pre-annotations) + gene auxiliary info (Function/GO/themes/expression/ranking)
+     are handed to the LLM agent with no evidence grading; it directly outputs direction = positive / negative / unknown.
 
-输入与 v4 相同；输出（<output_name>/Mechanism_Agent/04_global/，默认后缀 _direct）：
-  gene_direction_prediction.csv        主结果（无等级列）
-  gene_direction_details.json          逐基因幸存文献与 LLM 输出
-  gene_direction_prompts.jsonl         每个基因渲染后的 user prompt
-  gene_direction_llm_raw.jsonl         每次调用的原始输出与校验结果
-  gene_direction_llm_cache.json        缓存（键 = sha256(模型|system|user)）
-  gene_direction_system_prompt.txt     system prompt 全文
+Inputs are the same as v4; outputs (<output_name>/Mechanism_Agent/04_global/, default suffix _direct):
+  gene_direction_prediction.csv        main results (no evidence-grade columns)
+  gene_direction_details.json          surviving papers and LLM output per gene
+  gene_direction_prompts.jsonl         rendered user prompt for each gene
+  gene_direction_llm_raw.jsonl         raw output and validation results of each call
+  gene_direction_llm_cache.json        cache (key = sha256(model|system|user))
+  gene_direction_system_prompt.txt     full system prompt
 
-用法：
+Usage:
   python main/agents/Mechanism_Agent/gene_direction_predict.py --output_name out/bnapus \
       [--llm_workers 6] [--consistency_check] [--no_llm] [--out_suffix _direct]
 """
@@ -41,11 +41,11 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent  # aego-agent/main（.env 所在处）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent  # aego-agent/main (where .env lives)
 SCRIPT_NAME = "gene_direction_predict.py"
 SCRIPT_VERSION = "4.1.0"
 PROMPT_VERSION = 1
-LLM_CACHE_VERSION = 8  # 直接判定逻辑；旧缓存自动备份
+LLM_CACHE_VERSION = 8  # direct-judgment logic; old caches are backed up automatically
 
 DIRECTIONS = ("positive", "negative", "unknown")
 UNDET_REASONS = ("insufficient_evidence", "evidence_conflict", "cross_species_uncertain")
@@ -53,7 +53,7 @@ FILTER_STAGES = ("passed", "no_literature", "subject_filtered", "phenotype_filte
 
 
 # --------------------------------------------------------------------------- #
-# 基础设施
+# Infrastructure
 # --------------------------------------------------------------------------- #
 def log(message: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}", flush=True)
@@ -89,7 +89,8 @@ def read_tsv_rows(path: Path) -> List[Dict[str, str]]:
 
 
 def load_env_file(path: Path) -> None:
-    """把 .env 的键值注入进程环境（已存在的真实环境变量优先，不覆盖）。"""
+    """Inject key/value pairs from a .env file into the process environment (real
+    environment variables already set take precedence and are not overwritten)."""
     if not path.exists():
         return
     try:
@@ -115,7 +116,7 @@ DEFAULT_MODEL = os.environ.get("GLM_MODEL_NAME", "")
 
 
 # --------------------------------------------------------------------------- #
-# 输入路径
+# Input paths
 # --------------------------------------------------------------------------- #
 def input_paths(output_base: Path, deg_table_arg: str) -> Dict[str, Path]:
     paths = {
@@ -144,11 +145,11 @@ def check_required_inputs(paths: Dict[str, Path]) -> None:
     required_keys = ("stage2", "gene_rank", "profiler", "themes")
     missing = [str(paths[key]) for key in required_keys if not paths[key].exists()]
     if missing:
-        raise FileNotFoundError("Missing required inputs (先运行前 3 个 agent):\n  - " + "\n  - ".join(missing))
+        raise FileNotFoundError("Missing required inputs (run the first 3 agents first):\n  - " + "\n  - ".join(missing))
 
 
 # --------------------------------------------------------------------------- #
-# 各数据源 loader
+# Loaders for each data source
 # --------------------------------------------------------------------------- #
 def _valid_gene(gene_id: Any) -> bool:
     text = clean_text(gene_id)
@@ -305,7 +306,7 @@ def load_de_table(path: Path) -> Dict[str, Dict[str, float]]:
         gene_id = clean_text(row.get("gene"))
         if not _valid_gene(gene_id):
             continue
-        # InputParse_Agent 派生 DE 表用规范列名 logFC (原表用 combined_logFC)
+        # The DE table derived by InputParse_Agent uses the canonical column name logFC (the original table uses combined_logFC)
         lfc_raw = row.get("combined_logFC")
         if lfc_raw is None:
             lfc_raw = row.get("logFC")
@@ -328,8 +329,8 @@ def build_universe(*sources: Dict[str, Any]) -> List[str]:
 def resolve_symbols(universe: List[str], stage2: Dict[str, Dict[str, Any]],
                     gene_rank: Dict[str, Dict[str, Any]], top20: Dict[str, Dict[str, str]],
                     zs11: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, str]]:
-    """symbol 优先级 stage2 display_id > top20 gene_symbol > gene_rank gene_names > zs11 At Name[0]；
-    at_gene_id 优先级 top20 > zs11 AtGI。"""
+    """symbol priority: stage2 display_id > top20 gene_symbol > gene_rank gene_names > zs11 At Name[0];
+    at_gene_id priority: top20 > zs11 AtGI."""
     resolved: Dict[str, Dict[str, str]] = {}
     for gene_id in universe:
         symbol = (stage2.get(gene_id, {}).get("display_id")
@@ -343,7 +344,7 @@ def resolve_symbols(universe: List[str], stage2: Dict[str, Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------- #
-# phenotype profile（SSR 内置）
+# Phenotype profile (built-in SSR profile)
 # --------------------------------------------------------------------------- #
 GO_STRONG_PARTICIPATION = (
     "defense response to fungus", "defense response to bacterium",
@@ -387,38 +388,36 @@ THEME_POSITIVE_EN = (
     "immune", "defense",
 )
 THEME_POSITIVE_ZH = (
-    "免疫", "抗病", "系统获得抗性", "茉莉", "乙烯", "木质素", "苯丙素",
-    "几丁质", "病原", "肽酶抑制", "氧脂素", "谷胱甘肽", "莽草酸",
-    "硫代葡萄糖苷", "过氧化物酶", "解毒", "氧化", "防御",
+    "immunity", "disease resistance", "systemic acquired resistance", "jasmonate", "ethylene",
+    "lignin", "phenylpropanoid", "chitin", "pathogen", "peptidase inhibitor",
+    "oxylipin", "glutathione", "shikimate", "glucosinolate", "peroxidase",
+    "detoxification", "oxidative", "defense",
 )
 THEME_NEGATIVE_EN = ("senescence", "auxin", "organ growth", "chlorophyll catabolic")
-THEME_NEGATIVE_ZH = ("衰老", "生长素", "器官生长", "叶绿素分解")
+THEME_NEGATIVE_ZH = ("senescence", "auxin", "organ growth", "chlorophyll catabolism")
 
 DEFAULT_PROFILE: Dict[str, Any] = {
     "version": 2,
     "trait": {
         "id": "bnapus_ssr",
-        "name": "菌核病（核盘菌 Sclerotinia sclerotiorum）抗性",
-        "name_zh": "菌核病（核盘菌）抗性",
+        "name": "Sclerotinia sclerotiorum resistance (sclerotinia stem rot)",
+        "name_zh": "Sclerotinia sclerotiorum resistance (sclerotinia stem rot)",
         "name_en": "resistance to Sclerotinia sclerotiorum (Sclerotinia stem rot)",
-        "species": "甘蓝型油菜（Brassica napus）",
-        "positive_means": "该基因功能或表达增强时，对核盘菌的抗性增强（抗病）",
-        "negative_means": "该基因功能或表达增强时，对核盘菌的抗性减弱 / 感病性增强（感病）",
-        "positive_means_zh": "该基因的功能或表达增强时，对核盘菌的抗性增强（抗病）",
-        "negative_means_zh": "该基因的功能或表达增强时，对核盘菌的抗性减弱 / 感病性增强（感病）",
+        "species": "Brassica napus (oilseed rape)",
+        "positive_means": "When this gene's function or expression increases, resistance to Sclerotinia increases (disease-resistant).",
+        "negative_means": "When this gene's function or expression increases, resistance to Sclerotinia decreases / susceptibility increases (susceptible).",
+        "positive_means_zh": "When this gene's function or expression increases, resistance to Sclerotinia increases (disease-resistant).",
+        "negative_means_zh": "When this gene's function or expression increases, resistance to Sclerotinia decreases / susceptibility increases (susceptible).",
         "target_species_terms": [
             "Brassica napus", r"B\. napus", "oilseed rape", "rapeseed", "canola",
             r"\bBna[ACU]\d{2}",
         ],
         "context_notes_zh": [
-            "核盘菌（Sclerotinia sclerotiorum）是坏死营养型真菌：先杀死宿主细胞再取食，"
-            "与活体营养型病原（白粉菌、霜霉菌、病毒）的抗性机制通常不同，结论迁移需谨慎。",
-            "油菜对核盘菌的抗性通常表现为病斑扩展减慢、病情指数降低；"
-            "感病性增强表现为病斑扩大、病情指数升高、植株更快倒伏。",
-            "JA/ET 介导的防御（PDF1.2、PR-3/PR-4、ORA59 等标记）一般正调对坏死营养型病原的抗性；"
-            "SA 介导的信号（PR1 等）主要针对活体营养型病原，对坏死营养型病原的作用依病原与时期而定。",
-            "植保素（camalexin）、木质素、芥子油苷等次生代谢与细胞壁加固通常增强化学和物理屏障，倾向正调抗性。",
-            "叶片衰老、生长素信号增强通常与抗病性下降相关，但属于间接关联，不能单独据此定向。",
+            "Sclerotinia sclerotiorum is a necrotrophic fungus: it kills host cells before feeding on them, so its resistance mechanisms usually differ from those against biotrophic pathogens (powdery mildew, downy mildew, viruses); transfer conclusions with caution.",
+            "Oilseed rape resistance to Sclerotinia usually manifests as slower lesion expansion and lower disease index; increased susceptibility manifests as larger lesions, a higher disease index, and earlier lodging.",
+            "JA/ET-mediated defenses (markers such as PDF1.2, PR-3/PR-4, ORA59) generally positively regulate resistance to necrotrophic pathogens; SA-mediated signaling (PR1 etc.) mainly targets biotrophic pathogens, and its effect on necrotrophs depends on the pathogen and the stage.",
+            "Secondary metabolites such as phytoalexins (camalexin), lignin, and glucosinolates, plus cell wall reinforcement, usually strengthen chemical and physical barriers and tend to positively regulate resistance.",
+            "Leaf senescence and enhanced auxin signaling are usually associated with reduced disease resistance, but these are indirect associations and cannot alone determine direction.",
         ],
     },
     "context": {
@@ -486,20 +485,20 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 def normalize_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     for section in ("trait", "context", "trait_terms", "go", "theme"):
         if not isinstance(profile.get(section), dict):
-            raise ValueError(f"phenotype profile 缺少 section: {section}")
+            raise ValueError(f"phenotype profile missing section: {section}")
     for section, field in PROFILE_REGEX_FIELDS:
         patterns = profile[section].get(field)
         if not isinstance(patterns, list) or not patterns:
-            raise ValueError(f"profile.{section}.{field} 必须是非空正则片段列表")
+            raise ValueError(f"profile.{section}.{field} must be a non-empty list of regex fragments")
         for pattern in patterns:
             if not isinstance(pattern, str):
-                raise ValueError(f"profile.{section}.{field} 含非字符串项: {pattern!r}")
+                raise ValueError(f"profile.{section}.{field} contains a non-string item: {pattern!r}")
             try:
                 re.compile(pattern, re.IGNORECASE)
             except re.error as error:
-                raise ValueError(f"profile.{section}.{field} 正则无法编译: {pattern!r} ({error})")
+                raise ValueError(f"profile.{section}.{field} regex failed to compile: {pattern!r} ({error})")
     if not profile["go"].get("core_processes"):
-        raise ValueError("profile.go.core_processes 不能为空")
+        raise ValueError("profile.go.core_processes must not be empty")
     trait = profile["trait"]
     trait.setdefault("name_zh", trait.get("name", ""))
     trait.setdefault("name_en", trait.get("name", ""))
@@ -515,22 +514,22 @@ def build_profile(args: argparse.Namespace, output_base: Path) -> Dict[str, Any]
     if args.phenotype_profile:
         user = load_json(Path(args.phenotype_profile))
         if not isinstance(user, dict):
-            raise ValueError(f"--phenotype_profile 不是 JSON 对象: {args.phenotype_profile}")
+            raise ValueError(f"--phenotype_profile is not a JSON object: {args.phenotype_profile}")
         profile = _deep_merge(profile, user)
         log(f"Loaded phenotype profile override: {args.phenotype_profile}")
     if args.species:
         first_word = args.species.split()[0]
         profile["trait"]["target_species_terms"] = [re.escape(args.species), re.escape(first_word)]
         profile["trait"]["species"] = args.species
-        log(f"Profile: target_species_terms -> ['{args.species}']（--species 自动生成）")
+        log(f"Profile: target_species_terms -> ['{args.species}'] (auto-generated by --species)")
     if args.phenotype:
         profile["trait"]["name"] = args.phenotype
         profile["trait"]["name_zh"] = args.phenotype
         profile["trait"]["name_en"] = args.phenotype
         profile["trait"]["id"] = re.sub(r"\W+", "_", args.phenotype).strip("_").lower()[:60] or "custom"
-        profile["trait"]["positive_means_zh"] = f"该基因功能或表达增强时，{args.phenotype}增强"
-        profile["trait"]["negative_means_zh"] = f"该基因功能或表达增强时，{args.phenotype}减弱"
-        log(f"Profile: trait name -> {args.phenotype}（--phenotype 自动生成；context 词表未变）")
+        profile["trait"]["positive_means_zh"] = f"When this gene's function or expression increases, {args.phenotype} increases."
+        profile["trait"]["negative_means_zh"] = f"When this gene's function or expression increases, {args.phenotype} decreases."
+        log(f"Profile: trait name -> {args.phenotype} (auto-generated by --phenotype; context vocabularies unchanged)")
     if args.write_profile_template:
         out = output_base / "Mechanism_Agent" / "04_global" / "gene_direction_profile_template.json"
         write_json(out, DEFAULT_PROFILE)
@@ -540,7 +539,7 @@ def build_profile(args: argparse.Namespace, output_base: Path) -> Dict[str, Any]
 
 
 # --------------------------------------------------------------------------- #
-# 正则工具与预标注解析器（解析器只产出预标注，不产出方向）
+# Regex utilities and pre-annotation parsers (parsers only produce pre-annotations, never directions)
 # --------------------------------------------------------------------------- #
 _RX_CACHE: Dict[str, "re.Pattern[str]"] = {}
 
@@ -592,7 +591,7 @@ GO_EVIDENCE_STRIP_RX = re.compile(
 
 
 def detect_perturbation_words(text: str) -> Dict[str, List[str]]:
-    """扰动词预标注：敲除类 / 过表达类命中的词（只列词，不给方向）。"""
+    """Perturbation-word pre-annotation: knockout-type / overexpression-type word hits (words only, no direction)."""
     loss = sorted({m.group(0) for p in LOSS_OF_FUNCTION_PATTERNS for m in rx(p).finditer(text)})
     gain = sorted({m.group(0) for p in GAIN_OF_FUNCTION_PATTERNS for m in rx(p).finditer(text)})
     return {"loss": loss, "gain": gain}
@@ -607,7 +606,7 @@ def detect_species(text: str, profile: Dict[str, Any]) -> str:
 
 
 def detect_context(clause: str, title: str, relation: str, profile: Dict[str, Any]) -> str:
-    """语境预标注：unrelated > target > related > general > (direct→target) > unknown。"""
+    """Context pre-annotation: unrelated > target > related > general > (direct→target) > unknown."""
     for text in (clause, title):
         if not text:
             continue
@@ -628,7 +627,7 @@ def detect_context(clause: str, title: str, relation: str, profile: Dict[str, An
 
 
 def context_hit_words(text: str, profile: Dict[str, Any]) -> Dict[str, List[str]]:
-    """语境词命中明细（target / related / unrelated 各自命中的词）。"""
+    """Context-word hit details (words hit per target / related / unrelated category)."""
     hits: Dict[str, List[str]] = {}
     for kind in ("target", "related", "unrelated"):
         words = sorted({m.group(0) for p in profile["context"][f"{kind}_terms"]
@@ -638,7 +637,7 @@ def context_hit_words(text: str, profile: Dict[str, Any]) -> Dict[str, List[str]
 
 
 def derive_aliases(gene_id: str, symbols: Dict[str, str], gene_rank_entry: Dict[str, Any]) -> Dict[str, Any]:
-    """派生基因别名与基名（供主语过滤与档案 §1）。"""
+    """Derive gene aliases and base names (used by the subject filter and profile §1)."""
     aliases: Set[str] = set()
     for value in (gene_id, symbols.get("symbol", ""), symbols.get("at_symbol", ""),
                   symbols.get("at_gene_id", ""), gene_rank_entry.get("gene_names", "")):
@@ -661,17 +660,19 @@ def derive_aliases(gene_id: str, symbols: Dict[str, str], gene_rank_entry: Dict[
 
 
 def _word_in(token: str, text: str) -> bool:
-    """token 以完整词出现（避免子串误命中）。"""
+    """token appears as a whole word (avoids false substring hits)."""
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text,
                      re.IGNORECASE) is not None
 
 
 def alias_hits_in(text: str, alias_info: Dict[str, Any], limit: int = 10) -> List[str]:
-    """文本中出现的本基因别名（含基名；同源拷贝 / ortholog 的同名引用也算，大小写去重）。"""
+    """Aliases of this gene found in the text (base names included; same-name mentions of
+    homologous copies / orthologs also count; deduplicated case-insensitively)."""
     seen: Set[str] = set()
     hits: List[str] = []
     candidates = list(alias_info["aliases"]) + list(alias_info["base_names"])
-    # 排序含字典序平局裁决：set 迭代顺序随进程哈希种子变化，不能作为排序依据
+    # Sorting includes a lexicographic tie-breaker: set iteration order varies with the process
+    # hash seed and must not be relied on for ordering
     for alias in sorted(candidates, key=lambda a: (-len(a), a)):
         if len(alias) < 3 or alias.lower() in seen:
             continue
@@ -686,7 +687,7 @@ def alias_hits_in(text: str, alias_info: Dict[str, Any], limit: int = 10) -> Lis
 
 
 def other_gene_tokens_in(text: str, alias_info: Dict[str, Any], limit: int = 8) -> List[str]:
-    """文本中出现的其它基因名 token（提示主语可能是别的基因）。"""
+    """Other gene-name tokens found in the text (hints that the subject may be a different gene)."""
     aliases = alias_info["aliases"]
     base_names = alias_info["base_names"]
     seen: Set[str] = set()
@@ -705,7 +706,7 @@ def other_gene_tokens_in(text: str, alias_info: Dict[str, Any], limit: int = 8) 
 
 
 # --------------------------------------------------------------------------- #
-# 文献收集（三来源合并为「篇」，与 v5 相同）
+# Literature collection (three sources merged into papers, same as v5)
 # --------------------------------------------------------------------------- #
 def split_sentences(text: str, min_len: int = 8) -> List[str]:
     out: List[str] = []
@@ -728,8 +729,8 @@ def _paper_key(pmid: str, title: str) -> str:
 
 
 def collect_papers(gene_id: str, ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """文献整理：literature_summary + lit_relations + top20 引文串按 PMID 合并为一篇；
-    direct 在前、其次 indirect、最后关系未知。"""
+    """Literature consolidation: literature_summary + lit_relations + top20 citation strings
+    merged into single papers by PMID; direct first, then indirect, then unknown relation."""
     profile = ctx["profile"]
     alias_info = ctx["aliases"][gene_id]
     papers: Dict[str, Dict[str, Any]] = {}
@@ -817,7 +818,8 @@ def collect_papers(gene_id: str, ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def homolog_papers_for(gene_id: str, ctx: Dict[str, Any],
                        own_paper_keys: Set[str]) -> List[Dict[str, Any]]:
-    """同源组其它基因的文献（步骤 2 的「同源基因」文献来源；同 key 不重复）。"""
+    """Papers of other genes in the homology group (the "homologous gene" paper source for
+    step 2; duplicates by paper key are skipped)."""
     members = ctx["homolog_groups"].get(ctx["group_of"].get(gene_id, ""), [])
     result: List[Dict[str, Any]] = []
     for member in sorted(members):
@@ -838,7 +840,7 @@ def homolog_papers_for(gene_id: str, ctx: Dict[str, Any],
 
 
 # --------------------------------------------------------------------------- #
-# 四步过滤（v4.1 核心新逻辑）
+# Four-step filtering (core new logic in v4.1)
 # --------------------------------------------------------------------------- #
 def paper_blob(paper: Dict[str, Any]) -> str:
     return " ".join(filter(None, [paper.get("title", "")] + paper.get("sentences", [])
@@ -847,10 +849,10 @@ def paper_blob(paper: Dict[str, Any]) -> str:
 
 def paper_subject_match(paper: Dict[str, Any], alias_info: Dict[str, Any],
                         member_alias_list: List[Tuple[str, Dict[str, Any]]]) -> Tuple[str, List[str]]:
-    """步骤 2：文献是否关于本基因或其同源基因。
-    返回 ("self"|"homolog"|"none", 命中的名字)。判定顺序：本基因别名/基名命中 → self；
-    任一同源组成员别名/基名命中 → homolog；relation=direct（流水线判定与本基因直接相关）兜底 self；
-    否则 none（剔除）。"""
+    """Step 2: whether the paper is about this gene or its homologs.
+    Returns ("self"|"homolog"|"none", hit names). Order: this gene's alias/base-name hit → self;
+    any homology-group member's alias/base-name hit → homolog; relation=direct (pipeline already
+    flagged the paper as directly related to this gene) falls back to self; otherwise none (discard)."""
     blob = paper_blob(paper)
     hits = alias_hits_in(blob, alias_info)
     if hits:
@@ -865,8 +867,9 @@ def paper_subject_match(paper: Dict[str, Any], alias_info: Dict[str, Any],
 
 
 def paper_phenotype_ctx(paper: Dict[str, Any], profile: Dict[str, Any]) -> str:
-    """步骤 3：文献是否提及对应表型。target = 明确目标病原；related = 相关坏死营养病原；
-    general = 泛抗病/免疫表述；unrelated / unknown = 未提及对应表型（剔除）。"""
+    """Step 3: whether the paper mentions the relevant phenotype. target = the explicit target pathogen;
+    related = related necrotrophic pathogens; general = generic disease-resistance/immunity wording;
+    unrelated / unknown = no mention of the relevant phenotype (discard)."""
     blob = paper_blob(paper)
     return detect_context(blob, paper.get("title", ""), paper.get("relation", ""), profile)
 
@@ -892,8 +895,9 @@ def normalize_go_terms(raw_terms: List[str]) -> List[str]:
 
 
 def classify_go_term(term: str, profile: Dict[str, Any]) -> Dict[str, Any]:
-    """GO 辅助分类（只影响展示，不参与判定）：
-    A 显式调控核心过程（带修饰词代数方向）；B 表型相关参与；C 无方向调控/响应；D 其它。"""
+    """GO auxiliary classification (affects display only, never judgment):
+    A explicit regulation of a core process (direction via the modifier sign); B phenotype-relevant participation;
+    C undirected regulation/response; D other."""
     low = term.lower().strip()
     if "symbiont" in low or re.search(r"\bhost\b", low) or "modification by symbiont" in low:
         return {"cls": "EXCLUDED"}
@@ -920,7 +924,7 @@ def classify_go_term(term: str, profile: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_gene_bundle(gene_id: str, ctx: Dict[str, Any],
                       kept_papers: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """组装送审档案：身份 + 幸存文献 + 辅助信息（无等级概念）。"""
+    """Assemble the profile submitted for judgment: identity + surviving papers + auxiliary info (no evidence grades)."""
     symbols = ctx["symbols"][gene_id]
     alias_info = ctx["aliases"][gene_id]
     profiler = ctx["profiler"].get(gene_id, {})
@@ -961,7 +965,7 @@ def build_gene_bundle(gene_id: str, ctx: Dict[str, Any],
     member_bits = []
     for m in sorted(members):
         m_symbol = ctx["symbols"].get(m, {}).get("symbol", "") or m
-        m_has_lit = "有文献" if ctx["papers_by_gene"].get(m) else "无文献"
+        m_has_lit = "has papers" if ctx["papers_by_gene"].get(m) else "no papers"
         member_bits.append(f"{m_symbol}（{m}），{m_has_lit}")
 
     de = ctx["deg_table"].get(gene_id)
@@ -971,7 +975,7 @@ def build_gene_bundle(gene_id: str, ctx: Dict[str, Any],
         "at_gene_id": symbols.get("at_gene_id", ""),
         "at_symbol": symbols.get("at_symbol", ""),
         "aliases": alias_display,
-        "homolog_members_desc": "；".join(member_bits),
+        "homolog_members_desc": ";".join(member_bits),
         "family": profiler.get("family", ""),
         "domains": profiler.get("domains", ""),
         "subcellular": profiler.get("subcellular", ""),
@@ -992,113 +996,114 @@ def build_gene_bundle(gene_id: str, ctx: Dict[str, Any],
 
 
 # --------------------------------------------------------------------------- #
-# 提示词渲染（agent 直接判定，无等级）
+# Prompt rendering (agent direct judgment, no evidence grades)
 # --------------------------------------------------------------------------- #
 def render_system_prompt(profile: Dict[str, Any]) -> str:
     trait = profile["trait"]
     context = profile["context"]
-    notes = "\n".join(f"  - {note}" for note in trait.get("context_notes_zh", [])) or "  - （无）"
-    return f"""你是植物功能基因组学专家。给定一个目标基因的档案（含程序筛选后的文献证据与辅助信息），
-请直接判断该基因对目标表型的作用方向。不划分证据等级，直接给出方向。
+    notes = "\n".join(f"  - {note}" for note in trait.get("context_notes_zh", [])) or "  - (none)"
+    return f"""You are an expert in plant functional genomics. Given the profile of a target gene (containing literature evidence pre-filtered by the program plus auxiliary information),
+directly judge the direction of this gene's effect on the target phenotype. Do not grade evidence; give the direction directly.
 
-# 一、目标表型与方向定义
-- 目标表型：{trait['name_zh']}（{trait['name_en']}）；目标物种：{trait['species']}
-- 方向一律以「该基因的功能或表达增强」为参照：
-  - positive：{trait['positive_means_zh']}
-  - negative：{trait['negative_means_zh']}
-  - unknown：档案中的信息不足以判断方向，或证据冲突无法裁决。
-    unknown 是正常且常见的结论；证据不足时必须给出 unknown，不要勉强判断。
+# 1. Target phenotype and direction definitions
+- Target phenotype: {trait['name_zh']} ({trait['name_en']}); target species: {trait['species']}
+- Direction is always referenced to "an increase in this gene's function or expression":
+  - positive: {trait['positive_means_zh']}
+  - negative: {trait['negative_means_zh']}
+  - unknown: the information in the profile is insufficient to judge the direction, or the evidence conflicts and cannot be adjudicated.
+    unknown is a normal and common conclusion; when evidence is insufficient you must give unknown rather than forcing a call.
 
-# 二、可用信息的边界
-1. 只能使用档案中给出的内容判定。不得依据你自己的知识支持或否定某个方向，
-   不得引用档案中没有的文献或结论。
-2. 如果你知道档案之外可能有帮助的文献或研究方向，只能写在 followup_suggestions 中。
-3. 档案中的「预标注」由程序自动生成，可能有误，一律以原文为准。
-4. 辅助信息（§3 的 Function / 家族 / 结构域 / GO / 主题 / 表达 / 排名）只能帮助理解基因，
-   不能单独作为方向依据；方向判断必须以文献为主。
+# 2. Boundaries of usable information
+1. Judge only from the content given in the profile. Do not use your own knowledge to support or refute a direction,
+   and do not cite papers or conclusions absent from the profile.
+2. If you know of papers or research directions outside the profile that might help, record them only in followup_suggestions.
+3. The "pre-annotations" in the profile are generated automatically by the program and may be wrong; the source text always prevails.
+4. Auxiliary information (§3 Function / family / domains / GO / themes / expression / ranking) only helps understand the gene;
+   it cannot by itself determine direction; the direction judgment must be based primarily on the literature.
 
-# 三、逐篇阅读文献的方法
-1. 主语：陈述的主体是本基因、其同源拷贝（同物种其它基因型拷贝）、其它物种的同源基因，
-   还是完全不同的基因。主语是其它基因、本基因只是宾语时，不构成方向证据。
-2. 实验物种：目标物种（{trait['species']}）还是其它物种（看物种词与预标注）。
-3. 表型语境：target（{'、'.join(context['target_terms'])}）、related（{'、'.join(context['related_terms'])}）、
-   general（泛「抗病/免疫/防御」）、unrelated（{'、'.join(context['unrelated_terms'])} 等，无关表型）。
-4. 方向用遗传扰动逻辑（方向 = 扰动 × 表型变化）：
-   - 过表达 / 激活后抗性增强 → positive；过表达后感病加重 → negative；
-   - 敲除 / 突变 / 沉默后抗性减弱 → positive；敲除后感病加重 → negative；
-   - 「X 正调控抗性」→ positive；「X 负调控抗性」→ negative；
-   - 「感病性增强、病斑扩大、病情指数升高」都是抗性减弱（negative 方向的表型）。
-   - 表达被侵染诱导、上调只是相关性，不是方向证据。
-   - 被否定的陈述（did not affect、no significant difference）不是方向证据。
+# 3. How to read each paper
+1. Subject: is the subject of the statement this gene, its homologous copies (other genotype copies within the same species),
+   homologs in other species, or a completely different gene? When the subject is another gene and this gene is only the object,
+   it does not constitute directional evidence.
+2. Experimental species: the target species ({trait['species']}) or another species (check species words and pre-annotations).
+3. Phenotype context: target ({', '.join(context['target_terms'])}), related ({', '.join(context['related_terms'])}),
+   general (generic "disease resistance/immunity/defense"), unrelated ({', '.join(context['unrelated_terms'])} etc., unrelated phenotypes).
+4. Direction uses genetic-perturbation logic (direction = perturbation × phenotype change):
+   - overexpression / activation followed by increased resistance → positive; overexpression followed by worse susceptibility → negative;
+   - knockout / mutation / silencing followed by reduced resistance → positive; knockout followed by worse susceptibility → negative;
+   - "X positively regulates resistance" → positive; "X negatively regulates resistance" → negative;
+   - "increased susceptibility, larger lesions, higher disease index" all indicate reduced resistance (negative-direction phenotypes).
+   - Expression induced or upregulated by infection is only correlation, not directional evidence.
+   - Negated statements (did not affect, no significant difference) are not directional evidence.
 
-# 四、判定规则（直接定向，无等级）
-1. 优先级：本基因在目标物种中的实验证据 > 同物种同源拷贝的证据 > 其它物种同源基因的证据。
-2. 存在本基因或同物种同源拷贝在目标表型上的方向明确的实验证据 → 按该证据直接定向。
-3. 只有其它物种同源基因的证据时：多物种一致、机制清晰（且机制与目标表型可类比）→ 可给出
-   direction，并在 reasoning_zh 中明确说明这是跨物种同源推断；证据单一或机制不明 → unknown
-   （unknown_reason=cross_species_uncertain）。跨物种基因功能可能已分化，判断务必谨慎。
-4. 文献方向冲突（有 positive 也有 negative 的实验证据）→ unknown（unknown_reason=evidence_conflict）。
-5. 幸存文献里没有任何方向明确的实验证据（只有相关性描述、机制暗示、无关表型）→ unknown
-   （unknown_reason=insufficient_evidence）。
+# 4. Judgment rules (direct direction, no grading)
+1. Priority: experimental evidence for this gene in the target species > evidence from same-species homologous copies > evidence from homologs in other species.
+2. If directional experimental evidence exists for this gene or same-species homologous copies on the target phenotype → assign direction directly from that evidence.
+3. When only evidence from other-species homologs exists: consistent across multiple species with a clear mechanism (and the mechanism is analogous to the target phenotype) → you may give
+   a direction, and state explicitly in reasoning_zh that this is a cross-species homolog inference; single-source evidence or an unclear mechanism → unknown
+   (unknown_reason=cross_species_uncertain). Cross-species gene functions may have diverged; be careful.
+4. Conflicting directions in the literature (both positive and negative experimental evidence) → unknown (unknown_reason=evidence_conflict).
+5. No directional experimental evidence in the surviving papers (only correlation descriptions, mechanistic hints, or unrelated phenotypes) → unknown
+   (unknown_reason=insufficient_evidence).
 
-# 五、表型背景知识（用于理解机制与表型的关系，不能替代文献证据）
+# 5. Phenotype background knowledge (to understand mechanism-phenotype relationships; cannot replace literature evidence)
 {notes}
 
-# 六、输出要求
-- 只输出一个 JSON 对象，字段与枚举严格照下：
+# 6. Output requirements
+- Output only a single JSON object, with fields and enums exactly as follows:
 {{
   "direction": "positive|negative|unknown",
-  "unknown_reason": "insufficient_evidence|evidence_conflict|cross_species_uncertain|空串（direction 非 unknown 时）",
-  "decision_basis": [{{"id": "P1", "quote": "逐字摘自该文献编号原文的片段（≤30 英文单词或 60 汉字）"}}],
-  "reasoning_zh": "3-6 句：用了哪些文献、每篇的主语/物种/表型/方向、如何得到结论",
-  "missing_evidence": ["……"],
-  "followup_suggestions": ["……"]
+  "unknown_reason": "insufficient_evidence|evidence_conflict|cross_species_uncertain|empty string (when direction is not unknown)",
+  "decision_basis": [{{"id": "P1", "quote": "a fragment copied verbatim from that paper's source text (≤30 English words or 60 Chinese characters)"}}],
+  "reasoning_zh": "3-6 sentences: which papers were used, each paper's subject/species/phenotype/direction, and how the conclusion was reached",
+  "missing_evidence": ["......"],
+  "followup_suggestions": ["......"]
 }}
-- direction 为 positive/negative 时 decision_basis 不能为空，quote 必须逐字摘自对应文献的
-  标题 / 结论句 / 入选理由；direction 为 unknown 时 decision_basis 必须为空列表。
-- 文献编号见档案 §2（[P1]、[H1] 等）；quote 摘自编号对应的标题、结论句或入选理由原文。"""
+- When direction is positive/negative, decision_basis must be non-empty and each quote must be copied verbatim from the corresponding paper's
+  title / conclusion sentences / inclusion reasons; when direction is unknown, decision_basis must be an empty list.
+- Paper ids are in profile §2 ([P1], [H1], ...); quotes must come from the title, conclusion sentences, or inclusion reasons of the cited id."""
 
 
 def _paper_block(paper: Dict[str, Any]) -> str:
     lines: List[str] = []
-    subject_label = {"self": "本基因", "homolog": "同源基因",
-                     "none": "主语未命中（已由程序判为非本基因/同源基因）"}.get(
+    subject_label = {"self": "this gene", "homolog": "homologous gene",
+                     "none": "subject not matched (program already ruled out this gene/homologs)"}.get(
         paper.get("subject_match", ""), paper.get("subject_match", ""))
     if paper.get("donor_gene_id"):
-        head = (f"[{paper['id']}] 来自同源组 {paper.get('donor_symbol', '')}"
-                f"（{paper.get('donor_gene_id', '')}）｜ PMID {paper['pmid'] or '未知'}"
-                f" ｜ 关系：{paper['relation'] or '未知'}")
+        head = (f"[{paper['id']}] from homology group {paper.get('donor_symbol', '')}"
+                f" ({paper.get('donor_gene_id', '')}) | PMID {paper['pmid'] or 'unknown'}"
+                f" | relation: {paper['relation'] or 'unknown'}")
     else:
-        head = f"[{paper['id']}] PMID {paper['pmid'] or '未知'} ｜ 关系：{paper['relation'] or '未知'}"
+        head = f"[{paper['id']}] PMID {paper['pmid'] or 'unknown'} | relation: {paper['relation'] or 'unknown'}"
     lines.append(head)
     if paper["title"]:
-        lines.append(f"  标题：{paper['title']}")
+        lines.append(f"  Title: {paper['title']}")
     for k, sent in enumerate(paper["sentences"], start=1):
-        lines.append(f"  结论句{k}：{sent}")
+        lines.append(f"  Conclusion sentence {k}: {sent}")
     if paper["reasons"]:
-        lines.append(f"  入选理由：{' '.join(paper['reasons'])}")
+        lines.append(f"  Inclusion reasons: {' '.join(paper['reasons'])}")
     preann = paper.get("preann") or {}
-    alias_hits = "、".join(preann.get("alias_hits", [])) or "无"
+    alias_hits = ", ".join(preann.get("alias_hits", [])) or "none"
     species = preann.get("species", "unknown")
     if species == "target":
-        species_line = "目标物种: " + ("、".join(preann.get("target_species_hits", [])) or "命中")
+        species_line = "target species: " + (", ".join(preann.get("target_species_hits", [])) or "hit")
     elif species == "other":
-        species_line = "其它物种: " + ("、".join(preann.get("other_species_hits", [])) or "命中")
+        species_line = "other species: " + (", ".join(preann.get("other_species_hits", [])) or "hit")
     else:
-        species_line = "未发现物种词"
-    ctx_bits = [f"{kind}: {'、'.join(words)}"
+        species_line = "no species words found"
+    ctx_bits = [f"{kind}: {', '.join(words)}"
                 for kind, words in (preann.get("context_hits") or {}).items() if words]
     pert = preann.get("perturbation") or {}
     pert_bits = []
     if pert.get("loss"):
-        pert_bits.append("敲除类: " + "、".join(pert["loss"][:4]))
+        pert_bits.append("knockout-type: " + ", ".join(pert["loss"][:4]))
     if pert.get("gain"):
-        pert_bits.append("过表达类: " + "、".join(pert["gain"][:4]))
-    lines.append(f"  程序预标注（可能有误，以原文为准）：主语命中={subject_label}"
-                 f"（{alias_hits}）；{species_line}；语境："
-                 f"{'；'.join(ctx_bits) if ctx_bits else '未发现'}；"
-                 f"扰动：{'；'.join(pert_bits) if pert_bits else '未发现'}；"
-                 f"表型语境={paper.get('pheno_ctx', 'unknown')}")
+        pert_bits.append("overexpression-type: " + ", ".join(pert["gain"][:4]))
+    lines.append(f"  Program pre-annotation (may be wrong; the source text prevails): subject match={subject_label}"
+                 f" ({alias_hits}); {species_line}; context: "
+                 f"{'; '.join(ctx_bits) if ctx_bits else 'none found'}; "
+                 f"perturbation: {'; '.join(pert_bits) if pert_bits else 'none found'}; "
+                 f"phenotype context={paper.get('pheno_ctx', 'unknown')}")
     return "\n".join(lines)
 
 
@@ -1113,63 +1118,64 @@ def render_user_prompt(bundle: Dict[str, Any], profile: Dict[str, Any],
     symbol = bundle["symbol"] or gene_id
     trait_name = profile["trait"]["name_zh"]
     parts: List[str] = []
-    parts.append(f"# 基因档案：{symbol}（{gene_id}）\n")
-    parts.append("## §0 任务\n"
-                 f"请依据本档案直接判断 {symbol} 对「{trait_name}」的作用方向"
-                 "（positive / negative / unknown），不划分证据等级。"
-                 "文献编号（[P1]、[H1] 等）用于 decision_basis 引用。\n")
+    parts.append(f"# Gene profile: {symbol} ({gene_id})\n")
+    parts.append("## §0 Task\n"
+                 f"Based on this profile, directly judge the direction of {symbol}'s effect on '{trait_name}'"
+                 " (positive / negative / unknown), with no evidence grading."
+                 " Paper ids ([P1], [H1], ...) are used for decision_basis citations.\n")
 
-    aliases = "、".join(bundle["aliases"]) if bundle["aliases"] else "无"
-    at_line = (f"{bundle['at_gene_id']}（{bundle['at_symbol']}）"
-               if bundle["at_gene_id"] else "无")
-    homolog_line = bundle["homolog_members_desc"] or "无"
-    regulator = ";".join(bundle["regulator_flags"]) if bundle["regulator_flags"] else "无"
-    parts.append("## §1 基因身份\n"
-                 f"- 基因 ID：{gene_id}；符号：{bundle['symbol'] or '无'}\n"
-                 f"- 文献中可能指代本基因的名称：{aliases}\n"
-                 f"- 拟南芥同源基因：{at_line}\n"
-                 f"- 同源组其它成员：{homolog_line}\n"
-                 f"- 基因家族：{bundle['family'] or '无'}；结构域：{bundle['domains'] or '无'}\n"
-                 f"- 调控因子标记：{regulator}\n")
+    aliases = ", ".join(bundle["aliases"]) if bundle["aliases"] else "none"
+    at_line = (f"{bundle['at_gene_id']} ({bundle['at_symbol']})"
+               if bundle["at_gene_id"] else "none")
+    homolog_line = bundle["homolog_members_desc"] or "none"
+    regulator = ";".join(bundle["regulator_flags"]) if bundle["regulator_flags"] else "none"
+    parts.append("## §1 Gene identity\n"
+                 f"- Gene ID: {gene_id}; symbol: {bundle['symbol'] or 'none'}\n"
+                 f"- Names that may refer to this gene in the literature: {aliases}\n"
+                 f"- Arabidopsis homolog: {at_line}\n"
+                 f"- Other members of the homology group: {homolog_line}\n"
+                 f"- Gene family: {bundle['family'] or 'none'}; domains: {bundle['domains'] or 'none'}\n"
+                 f"- Regulator flags: {regulator}\n")
 
     papers = order(bundle["papers"])
     n_own = sum(1 for p in papers if not p.get("donor_gene_id"))
     n_h = len(papers) - n_own
     if papers:
         blocks = [_paper_block(p) for p in papers]
-        parts.append(f"## §2 幸存文献（共 {len(papers)} 篇：本基因 {n_own} 篇 + 同源组 {n_h} 篇；"
-                     "已经过程序三步筛选：有文献 → 主语命中本基因/同源基因 → 提及对应表型）\n"
+        parts.append(f"## §2 Surviving papers ({len(papers)} total: {n_own} own + {n_h} homology-group; "
+                     "already passed the program's three-step filtering: papers exist → subject matches this gene/a homolog → mentions the relevant phenotype)\n"
                      + "\n".join(blocks) + "\n")
     else:
-        parts.append("## §2 幸存文献（共 0 篇）\n没有通过筛选的文献。\n")
+        parts.append("## §2 Surviving papers (0 total)\nNo papers passed the filtering.\n")
 
-    aux: List[str] = ["## §3 辅助信息（只能帮助理解，方向判断必须以文献为主）"]
+    aux: List[str] = ["## §3 Auxiliary information (understanding only; direction judgment must be based primarily on the literature)"]
     if bundle["function_text"]:
-        aux.append(f"- Function：{bundle['function_text'][:400]}")
-    aux.append(f"- 家族：{bundle['family'] or '无'}；结构域：{bundle['domains'] or '无'}；"
-               f"亚细胞定位：{bundle['subcellular'] or '无'}")
+        aux.append(f"- Function: {bundle['function_text'][:400]}")
+    aux.append(f"- Family: {bundle['family'] or 'none'}; domains: {bundle['domains'] or 'none'}; "
+               f"subcellular localization: {bundle['subcellular'] or 'none'}")
     if bundle["kegg_terms"]:
-        aux.append("- KEGG：" + "；".join(bundle["kegg_terms"][:5]))
-    go_a_bits = [f"[{g['term']}→倾向 {g['direction']}]" for g in bundle["go_a"]]
-    aux.append("- GO 显式调控（提示可能的功能方向，仅供参考）："
-               + ("；".join(go_a_bits) if go_a_bits else "无"))
+        aux.append("- KEGG: " + "; ".join(bundle["kegg_terms"][:5]))
+    go_a_bits = [f"[{g['term']}→tends {g['direction']}]" for g in bundle["go_a"]]
+    aux.append("- GO explicit regulation (hints at possible functional direction; reference only): "
+               + ("; ".join(go_a_bits) if go_a_bits else "none"))
     go_b_bits = [g["term"] for g in bundle["go_b"]]
-    aux.append("- GO 表型相关参与：" + ("；".join(go_b_bits) if go_b_bits else "无"))
-    theme_bits = [f"{t['label_en']}/{t['label_zh']}（{t['confidence']}）" for t in bundle["themes"]]
-    aux.append("- 共表达主题：" + ("；".join(theme_bits) if theme_bits else "无"))
+    aux.append("- GO phenotype-relevant participation: " + ("; ".join(go_b_bits) if go_b_bits else "none"))
+    theme_bits = [f"{t['label_en']}/{t['label_zh']} ({t['confidence']})" for t in bundle["themes"]]
+    aux.append("- Co-expression themes: " + ("; ".join(theme_bits) if theme_bits else "none"))
     if bundle["de"] is not None:
-        aux.append(f"- 差异表达：log2FC = {bundle['de']['log2fc']:.2f}，"
-                   f"baseMean = {bundle['de']['basemean']:.1f}。{bundle['de_note']}")
+        aux.append(f"- Differential expression: log2FC = {bundle['de']['log2fc']:.2f}, "
+                   f"baseMean = {bundle['de']['basemean']:.1f}. {bundle['de_note']}")
     if bundle["rra_rank"] is not None:
-        aux.append(f"- 优先级：RRA 名次 {bundle['rra_rank']} / {bundle['n_ranked']}，"
-                   f"综合分 {bundle['final_score']}（与方向无关）")
+        aux.append(f"- Priority: RRA rank {bundle['rra_rank']} / {bundle['n_ranked']}, "
+                   f"composite score {bundle['final_score']} (unrelated to direction)")
     parts.append("\n".join(aux) + "\n")
-    parts.append("## §4 输出\n按 system prompt 第六节的要求，只输出 JSON。")
+    parts.append("## §4 Output\nFollowing section 6 of the system prompt, output JSON only.")
     return "\n".join(parts)
 
 
 def apply_prompt_budget(bundle: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
-    """简单预算：文献按 direct 优先最多 12 篇、每篇结论句最多 6 条；超出再截 GO/主题示例。"""
+    """Simple budget: papers capped at 12 with direct-first ordering and at most 6 conclusion
+    sentences per paper; GO/theme examples are truncated only after that."""
     b = deepcopy(bundle)
     papers = b["papers"]
     if len(papers) > 12:
@@ -1181,7 +1187,7 @@ def apply_prompt_budget(bundle: Dict[str, Any], max_chars: int) -> Dict[str, Any
             prefix = "P" if not paper.get("donor_gene_id") else "H"
             paper["id"] = f"{prefix}{idx}"
         b["papers"] = keep
-        b["truncated"].append(f"文献保留前 12 篇（丢弃 {dropped} 篇非 direct 文献）")
+        b["truncated"].append(f"Kept the first 12 papers (dropped {dropped} non-direct papers)")
     for paper in b["papers"]:
         if len(paper["sentences"]) > 6:
             paper["truncated_sents"] = len(paper["sentences"])
@@ -1190,7 +1196,7 @@ def apply_prompt_budget(bundle: Dict[str, Any], max_chars: int) -> Dict[str, Any
 
 
 # --------------------------------------------------------------------------- #
-# 输出校验：agent 自由阅读，但输出必须通过程序核对
+# Output validation: the agent reads freely, but its output must pass program checks
 # --------------------------------------------------------------------------- #
 def _norm_for_quote_check(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip()
@@ -1201,51 +1207,51 @@ def paper_text_map(bundle: Dict[str, Any]) -> Dict[str, str]:
 
 
 def validate_judgement(parsed: Any, paper_map: Dict[str, str]) -> Tuple[List[str], List[str]]:
-    """轻量校验：V1 结构/枚举；V2 引用编号存在；V3 quote 是对应文献原文子串。
-    返回 (violations, flags)。"""
+    """Lightweight validation: V1 structure/enums; V2 citation ids exist; V3 quote is a substring
+    of the corresponding paper's source text. Returns (violations, flags)."""
     violations: List[str] = []
     flags: List[str] = []
     if not isinstance(parsed, dict):
-        return ["V1: 输出必须是 JSON 对象"], flags
+        return ["V1: output must be a JSON object"], flags
     for key in ("direction", "unknown_reason", "decision_basis", "reasoning_zh"):
         if key not in parsed:
-            violations.append(f"V1: 缺少字段 {key}")
+            violations.append(f"V1: missing field {key}")
     if violations:
         return violations, flags
     if parsed["direction"] not in DIRECTIONS:
-        violations.append(f"V1: direction 非法: {parsed['direction']!r}")
+        violations.append(f"V1: invalid direction: {parsed['direction']!r}")
     if parsed["direction"] == "unknown":
         if str(parsed.get("unknown_reason") or "").strip() not in UNDET_REASONS:
-            violations.append(f"V1: unknown 时 unknown_reason 必须是 {'、'.join(UNDET_REASONS)}")
+            violations.append(f"V1: when unknown, unknown_reason must be one of {', '.join(UNDET_REASONS)}")
         if parsed.get("decision_basis"):
-            violations.append("V1: unknown 时 decision_basis 必须为空列表")
+            violations.append("V1: when unknown, decision_basis must be an empty list")
     else:
         if parsed.get("unknown_reason"):
-            violations.append("V1: direction 非 unknown 时 unknown_reason 应为空串")
+            violations.append("V1: when direction is not unknown, unknown_reason should be an empty string")
         basis = parsed.get("decision_basis")
         if not isinstance(basis, list) or not basis:
-            violations.append("V1: direction 为 positive/negative 时 decision_basis 不能为空")
+            violations.append("V1: when direction is positive/negative, decision_basis must not be empty")
         else:
             for item in basis:
                 if not isinstance(item, dict) or not item.get("id"):
-                    violations.append("V1: decision_basis 条目必须是 {id, quote} 对象")
+                    violations.append("V1: decision_basis entries must be {id, quote} objects")
                     continue
                 pid = str(item["id"])
                 if pid not in paper_map:
-                    violations.append(f"V2: 引用编号 {pid} 不存在于档案 §2 中")
+                    violations.append(f"V2: citation id {pid} does not exist in profile §2")
                     continue
                 quote = str(item.get("quote") or "").strip().strip("\"'“”‘’…")
                 norm_quote = _norm_for_quote_check(quote)
                 if not norm_quote:
-                    violations.append(f"V3: [{pid}] quote 为空")
+                    violations.append(f"V3: [{pid}] quote is empty")
                     continue
-                if len(re.findall(r"[A-Za-z]+", quote)) > 40 or len(re.findall(r"[一-鿿]", quote)) > 80:
-                    violations.append(f"V3: [{pid}] quote 过长（≤30 英文单词或 60 汉字）")
+                if len(re.findall(r"[A-Za-z]+", quote)) > 40 or len(re.findall(r"[\u4e00-\u9fff]", quote)) > 80:
+                    violations.append(f"V3: [{pid}] quote too long (≤30 English words or 60 Chinese characters)")
                 elif norm_quote not in _norm_for_quote_check(paper_map[pid]):
-                    violations.append(f"V3: [{pid}] 的 quote 不是该文献原文子串: {quote!r}; "
-                                      f"原文为: {paper_map[pid][:200]!r}（请逐字摘抄）")
+                    violations.append(f"V3: [{pid}] quote is not a substring of the paper's source text: {quote!r}; "
+                                      f"source text is: {paper_map[pid][:200]!r} (copy verbatim)")
     if not str(parsed.get("reasoning_zh") or "").strip():
-        violations.append("V1: reasoning_zh 不能为空")
+        violations.append("V1: reasoning_zh must not be empty")
     return violations, flags
 
 
@@ -1294,8 +1300,8 @@ def judge_gene(bundle: Dict[str, Any], system_prompt: str, args: argparse.Namesp
                cache: Dict[str, dict], cache_lock: threading.Lock, cache_path: Path,
                raw_records: List[dict], raw_lock: threading.Lock,
                shuffle_seed: Optional[str] = None, phase: str = "main") -> Dict[str, Any]:
-    """单基因判定：缓存优先；最多 6 次调用；校验失败追加违规清单重试；
-    连续 3 次内容校验失败 → failed。"""
+    """Single-gene judgment: cache first; at most 6 calls; on validation failure retry with the
+    violation list appended; 3 consecutive content validation failures → failed."""
     gene_id = bundle["gene_id"]
     user_prompt = bundle["prompt"]
     paper_map = paper_text_map(bundle)
@@ -1304,7 +1310,8 @@ def judge_gene(bundle: Dict[str, Any], system_prompt: str, args: argparse.Namesp
     with cache_lock:
         if cache_key in cache:
             entry = cache[cache_key]
-            # 深拷贝：返回值可能被调用方（如一致性复核）原地改写，不能与缓存条目共享对象
+            # Deep copy: the returned value may be rewritten in place by the caller (e.g. the
+            # consistency re-check) and must not share objects with the cache entry
             return {"gene_id": gene_id, "output": deepcopy(entry["output"]),
                     "flags": list(entry.get("flags", [])),
                     "validation_status": entry.get("status", "valid"),
@@ -1343,7 +1350,7 @@ def judge_gene(bundle: Dict[str, Any], system_prompt: str, args: argparse.Namesp
             parsed = extract_json(content)
             violations, flags = validate_judgement(parsed, paper_map)
         except Exception as error:
-            violations, flags = [f"V1: JSON 解析失败: {error}"], []
+            violations, flags = [f"V1: JSON parsing failed: {error}"], []
         record.update({"ok": not violations, "violations": violations[:12],
                        "content": content})
         with raw_lock:
@@ -1364,7 +1371,7 @@ def judge_gene(bundle: Dict[str, Any], system_prompt: str, args: argparse.Namesp
         log(f"{label}: attempt {attempt}/6 content violations: " + "; ".join(violations[:3]))
         if content_fails >= 3:
             break
-        feedback = ("你上一次的输出未通过校验，请修正后重新输出完整 JSON：\n"
+        feedback = ("Your previous output failed validation; fix it and re-output the complete JSON:\n"
                     + "\n".join(f"- {v}" for v in violations))
     return {"gene_id": gene_id, "output": None, "flags": [],
             "validation_status": "failed", "attempts": attempt,
@@ -1390,7 +1397,7 @@ def _load_cache(cache_path: Path, model: str) -> Dict[str, dict]:
 
 
 # --------------------------------------------------------------------------- #
-# 输出
+# Output
 # --------------------------------------------------------------------------- #
 CSV_COLUMNS = [
     "gene_id", "symbol", "at_gene_id", "at_symbol", "phenotype_id",
@@ -1410,7 +1417,7 @@ def _fmt_float(value: Any, digits: int = 2) -> str:
     return f"{number:.{digits}f}"
 
 
-def _join_list(value: Any, sep: str = "；", cap: int = 600) -> str:
+def _join_list(value: Any, sep: str = ";", cap: int = 600) -> str:
     if isinstance(value, list):
         text = sep.join(str(v) for v in value if str(v).strip())
     else:
@@ -1544,7 +1551,7 @@ def print_stats(stats: Dict[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 自测
+# Self-tests
 # --------------------------------------------------------------------------- #
 def run_self_tests() -> bool:
     failures: List[str] = []
@@ -1557,7 +1564,7 @@ def run_self_tests() -> bool:
 
     profile = normalize_profile(deepcopy(DEFAULT_PROFILE))
 
-    # ---- 步骤 2：主语过滤 ----
+    # ---- Step 2: subject filtering ----
     def mk_paper(title: str, sentences: List[str] = (), relation: str = "",
                  donor: Optional[str] = None) -> Dict[str, Any]:
         p = {"title": title, "sentences": list(sentences), "reasons": [],
@@ -1573,33 +1580,33 @@ def run_self_tests() -> bool:
                                                        "at_gene_id": "AT4G"}, {})
     ok_self = mk_paper("BnaWRKY40 transcription factor confers resistance in Brassica napus")
     stage, hits = paper_subject_match(ok_self, alias, [("BnaA07G1234500ZS", member_alias)])
-    check("subject: 本基因基名命中 -> self", stage == "self", f"got {stage}/{hits}")
+    check("subject: own-gene base-name hit -> self", stage == "self", f"got {stage}/{hits}")
     ok_home = mk_paper("BnaA07.WRKY40 enhances Sclerotinia resistance in B. napus")
     stage, _ = paper_subject_match(ok_home, alias, [("BnaA07G1234500ZS", member_alias)])
-    check("subject: 同物种同源拷贝命中 -> self/homolog", stage in ("self", "homolog"), f"got {stage}")
+    check("subject: same-species homologous copy hit -> self/homolog", stage in ("self", "homolog"), f"got {stage}")
     ok_at = mk_paper("Arabidopsis WRKY40 positively regulates resistance to necrotrophic fungi")
     stage, _ = paper_subject_match(ok_at, alias, [])
-    check("subject: 其它物种同源基因基名命中 -> self（交 agent 细判物种）", stage == "self", f"got {stage}")
+    check("subject: other-species homolog base-name hit -> self (species detail left to the agent)", stage == "self", f"got {stage}")
     ok_member = mk_paper("BnaA07G1234500ZS confers Sclerotinia resistance in oilseed rape")
     stage, _ = paper_subject_match(ok_member, alias, [("BnaA07G1234500ZS", member_alias)])
-    check("subject: 同源组成员 ID 命中 -> homolog", stage == "homolog", f"got {stage}")
+    check("subject: homology-group member ID hit -> homolog", stage == "homolog", f"got {stage}")
     bad = mk_paper("Pme17 drives pollen tube growth in Arabidopsis")
     stage, _ = paper_subject_match(bad, alias, [])
-    check("subject: 完全无关基因 -> none", stage == "none", f"got {stage}")
+    check("subject: completely unrelated gene -> none", stage == "none", f"got {stage}")
 
-    # ---- 步骤 3：表型过滤 ----
+    # ---- Step 3: phenotype filtering ----
     def ctx_of(paper: Dict[str, Any]) -> str:
         return paper_phenotype_ctx(paper, profile)
 
-    check("pheno: 核盘菌 -> target",
+    check("pheno: Sclerotinia -> target",
           ctx_of(mk_paper("Resistance to Sclerotinia sclerotiorum in rapeseed")) == "target")
-    check("pheno: 坏死营养菌 -> related",
+    check("pheno: necrotrophic pathogen -> related",
           ctx_of(mk_paper("ERF96 confers resistance to necrotrophic pathogens")) == "related")
-    check("pheno: 泛抗病 -> general",
+    check("pheno: generic disease resistance -> general",
           ctx_of(mk_paper("The mutant shows enhanced disease resistance")) == "general")
-    check("pheno: 白粉病 -> unrelated（剔除）",
+    check("pheno: powdery mildew -> unrelated (discarded)",
           ctx_of(mk_paper("ERF96 controls powdery mildew in barley")) == "unrelated")
-    check("pheno: 无表型提及 -> unknown（剔除）",
+    check("pheno: no phenotype mention -> unknown (discarded)",
           ctx_of(mk_paper("PdFERR interacts with ERF96 to promote female flower development")) == "unknown")
 
     # ---- validate_judgement ----
@@ -1608,34 +1615,34 @@ def run_self_tests() -> bool:
     good = {"direction": "positive", "unknown_reason": "",
             "decision_basis": [{"id": "P1", "quote": "positively regulates resistance to "
                                                    "necrotrophic pathogens"}],
-            "reasoning_zh": "拟南芥同源基因证据，方向为正。"}
+            "reasoning_zh": "Arabidopsis homolog evidence; direction is positive."}
     violations, _ = validate_judgement(deepcopy(good), paper_map)
-    check("validate: 合法输出通过", not violations, f"got {violations}")
+    check("validate: valid output passes", not violations, f"got {violations}")
 
     bad1 = deepcopy(good)
     bad1["decision_basis"][0]["quote"] = "enhances drought tolerance"
     violations, _ = validate_judgement(bad1, paper_map)
-    check("validate: 编造 quote 被拒", any(v.startswith("V3") for v in violations))
+    check("validate: fabricated quote rejected", any(v.startswith("V3") for v in violations))
 
     bad2 = deepcopy(good)
     bad2["direction"] = "unknown"
     bad2["unknown_reason"] = ""
     violations, _ = validate_judgement(bad2, paper_map)
-    check("validate: unknown 缺 reason 被拒", len(violations) >= 1)
+    check("validate: unknown without reason rejected", len(violations) >= 1)
 
     bad3 = deepcopy(good)
     bad3["direction"] = "unknown"
     bad3["unknown_reason"] = "insufficient_evidence"
     bad3["decision_basis"] = [{"id": "P1", "quote": "x"}]
     violations, _ = validate_judgement(bad3, paper_map)
-    check("validate: unknown 带 basis 被拒", any("decision_basis" in v for v in violations))
+    check("validate: unknown with basis rejected", any("decision_basis" in v for v in violations))
 
     bad4 = deepcopy(good)
     bad4["decision_basis"] = [{"id": "P9", "quote": "resistance"}]
     violations, _ = validate_judgement(bad4, paper_map)
-    check("validate: 未知编号被拒", any(v.startswith("V2") for v in violations))
+    check("validate: unknown citation id rejected", any(v.startswith("V2") for v in violations))
 
-    # ---- GO 分类（辅助展示） ----
+    # ---- GO classification (auxiliary display) ----
     check("GO A: positive regulation of defense response",
           classify_go_term("positive regulation of defense response", profile)["cls"] == "A")
     check("GO C: response to fungus",
@@ -1650,26 +1657,26 @@ def run_self_tests() -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# CLI 与 main
+# CLI and main
 # --------------------------------------------------------------------------- #
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Gene phenotype direction prediction (v4.1 direct-judgment).")
     parser.add_argument("--output_name", required=True,
-                        help="输出根目录（如 out/bnapus）")
+                        help="Output root directory (e.g. out/bnapus)")
     parser.add_argument("--deg_table", default="",
-                        help="差异表达 CSV（默认自动寻找 merged_DE_results_final_DEG.csv）")
-    parser.add_argument("--phenotype_profile", default="", help="phenotype profile JSON 覆盖")
-    parser.add_argument("--phenotype", default="", help="覆盖目标表型名")
-    parser.add_argument("--species", default="", help="覆盖目标物种名")
+                        help="Differential expression CSV (auto-discovers merged_DE_results_final_DEG.csv by default)")
+    parser.add_argument("--phenotype_profile", default="", help="phenotype profile JSON override")
+    parser.add_argument("--phenotype", default="", help="Override the target phenotype name")
+    parser.add_argument("--species", default="", help="Override the target species name")
     parser.add_argument("--write_profile_template", action="store_true")
     parser.add_argument("--llm_max_genes", type=int, default=0,
-                        help="最多送审的基因数（0 = 不限制）")
+                        help="Maximum number of genes submitted to the LLM (0 = unlimited)")
     parser.add_argument("--llm_workers", type=int, default=6)
     parser.add_argument("--prompt_max_chars", type=int, default=12000)
     parser.add_argument("--consistency_check", action="store_true",
-                        help="打乱文献顺序重判一次，方向不一致 -> unknown(unstable)")
-    parser.add_argument("--no_llm", action="store_true", help="不调用 LLM（全部走程序过滤）")
+                        help="Re-judge once with shuffled paper order; inconsistent directions -> unknown(unstable)")
+    parser.add_argument("--no_llm", action="store_true", help="Do not call the LLM (program filtering only)")
     parser.add_argument("--out_suffix", default="_direct")
     parser.add_argument("--api_url", default=DEFAULT_API_URL)
     parser.add_argument("--api_key", default=DEFAULT_API_KEY)
@@ -1724,18 +1731,19 @@ def main() -> None:
         "deg_table": deg_table,
         "n_ranked": len(stage2),
     }
-    # DE 方向说明：输入集合全部上调时，正 log2FC 只表示诱导、不携带方向
+    # DE direction note: when the input set is entirely upregulated, a positive log2FC only
+    # indicates induction and carries no direction
     if deg_table:
         fc_values = [v["log2fc"] for v in deg_table.values()]
-        ctx["de_note"] = ("输入集合全部是显著上调基因，正 log2FC 只说明受侵染诱导，不携带方向。"
+        ctx["de_note"] = ("The input set consists entirely of significantly upregulated genes; a positive log2FC only means infection-induced upregulation and carries no direction information."
                           if fc_values and all(v > 0 for v in fc_values) else "")
 
-    # ---- 文献收集（全集） ----
+    # ---- Literature collection (full set) ----
     ctx["papers_by_gene"] = {gene_id: collect_papers(gene_id, ctx) for gene_id in universe}
     n_raw_lit = sum(1 for p in ctx["papers_by_gene"].values() if p)
     log(f"Genes with own literature (raw): {n_raw_lit}")
 
-    # ---- 四步过滤 ----
+    # ---- Four-step filtering ----
     filter_info_by_gene: Dict[str, Dict[str, Any]] = {}
     bundles: Dict[str, Dict[str, Any]] = {}
     for gene_id in universe:
@@ -1756,12 +1764,12 @@ def main() -> None:
             "regulator_flags": ";".join(final_evidence.get(gene_id, {}).get("regulator_flags", [])),
             "stage": "passed",
         }
-        # 步骤 1：无文献（自身与同源组均无）→ 剔除
+        # Step 1: no papers (neither own nor homology group) → discard
         if not raw_all:
             info["stage"] = "no_literature"
             filter_info_by_gene[gene_id] = info
             continue
-        # 步骤 2：主语过滤（本基因或同源基因）
+        # Step 2: subject filter (this gene or a homolog)
         subject_ok: List[Dict[str, Any]] = []
         for paper in raw_all:
             subject, hits = paper_subject_match(paper, aliases[gene_id], member_alias_list)
@@ -1774,7 +1782,7 @@ def main() -> None:
             info["stage"] = "subject_filtered"
             filter_info_by_gene[gene_id] = info
             continue
-        # 步骤 3：表型过滤（提及对应表型）
+        # Step 3: phenotype filter (mentions the relevant phenotype)
         pheno_ok: List[Dict[str, Any]] = []
         for paper in subject_ok:
             pheno_ctx = paper_phenotype_ctx(paper, profile)
@@ -1786,7 +1794,7 @@ def main() -> None:
             info["stage"] = "phenotype_filtered"
             filter_info_by_gene[gene_id] = info
             continue
-        # 步骤 4：送 agent
+        # Step 4: submit to the agent
         bundle = build_gene_bundle(gene_id, ctx, pheno_ok)
         bundle = apply_prompt_budget(bundle, args.prompt_max_chars)
         bundle["prompt"] = render_user_prompt(bundle, profile)
@@ -1821,7 +1829,7 @@ def main() -> None:
                        "user_prompt": bundles[g]["prompt"]} for g in llm_genes]
     write_jsonl(out_dir / f"gene_direction_prompts{suffix}.jsonl", prompt_records)
 
-    # ---- LLM 判定（仅通过三步过滤的基因） ----
+    # ---- LLM judgment (only genes that passed the three-step filtering) ----
     outcomes: Dict[str, Dict[str, Any]] = {}
     llm_stats = {"calls": 0, "cache_hits": 0, "failures": 0, "retries": 0}
     raw_records: List[dict] = []
@@ -1874,7 +1882,7 @@ def main() -> None:
                                      "cache_hit": False, "phase": "main"}
         log(f"LLM judge finished: {len(llm_genes)} genes judged")
 
-    # ---- 一致性复核（可选）：打乱文献顺序重判 ----
+    # ---- Consistency re-check (optional): re-judge with shuffled paper order ----
     consistency: Dict[str, str] = {g: "not_checked" for g in universe}
     if args.consistency_check and llm_ready:
         directed = [g for g in llm_genes
@@ -1903,7 +1911,7 @@ def main() -> None:
             if idx % 20 == 0 or idx == len(directed):
                 log(f"Consistency progress: {idx}/{len(directed)}")
 
-    # ---- 组装输出 ----
+    # ---- Output assembly ----
     rows: List[Dict[str, Any]] = []
     details: Dict[str, Dict[str, Any]] = {}
     for gene_id in universe:
@@ -1924,7 +1932,7 @@ def main() -> None:
                          "donor_symbol")}
                        for p in (bundle or {}).get("papers", [])]
                        if info["stage"] == "passed"
-                       else [{"note": "全部在过滤中被剔除"}],
+                       else [{"note": "all discarded during filtering"}],
             "output": (outcome or {}).get("output"),
             "validation_status": (outcome or {}).get("validation_status", "skipped"),
             "consistency": consistency[gene_id],

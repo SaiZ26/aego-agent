@@ -1,44 +1,66 @@
-# Geneprofiler 模块说明
+# Geneprofiler module overview
 
-## 模块定位
+## Module role
 
-Geneprofiler 负责将输入基因与物种特异性基因注释表连接，生成供后续证据映射、基因排序和机制分析使用的统一功能注释表。该模块只执行本地表格读取和 ID 映射，不调用大语言模型，也不在线检索 UniProt。
+Geneprofiler joins the input genes with the species-specific gene annotation table and
+produces a unified functional annotation table for downstream evidence mapping, gene
+prioritization, and mechanism analysis. The module only performs local table reading and ID
+mapping; it calls no LLM and does not query UniProt online.
 
-公共接口为 `GeneProfiler` 类及其 `get_uniprot_info()` 方法。
+The public interface is the `GeneProfiler` class and its `get_uniprot_info()` method.
 
-## 输入数据
+## Input data
 
-初始化 `GeneProfiler` 时需要以下数据：
+Initializing `GeneProfiler` requires the following data:
 
-- `gene_info_path`：物种特异性基因注释 CSV。程序优先将 `Gene ID` 或 `gene_id` 识别为连接键；两者均不存在时使用第一列。
-- `input_genes`：原始输入基因 ID 列表。列表顺序用于建立输入基因基准表。
-- `gene_id_mapping`：输入 ID 与注释表 ID 的对应关系。每条记录通常包含 `input_gene`、`converted_gene` 和 `converted`。未提供映射时，输入 ID 与转换后 ID 视为相同。
-- `species`：物种标识。当前类保存该值，但不在注释连接过程中参与计算。
+- `gene_info_path`: species-specific gene annotation CSV. The program prefers `Gene ID` or
+  `gene_id` as the join key; when neither exists, the first column is used.
+- `input_genes`: the raw list of input gene IDs. List order establishes the input-gene
+  baseline table.
+- `gene_id_mapping`: the mapping between input IDs and annotation-table IDs. Each record
+  typically contains `input_gene`, `converted_gene`, and `converted`. When no mapping is
+  provided, input IDs and converted IDs are treated as identical.
+- `species`: species identifier. The class currently stores this value but does not use it
+  in the annotation join.
 
-注释 CSV 可包含更多字段，模块最终只保留预定义的展示字段。ID 转换映射由上游基因组解析器产生，不写入最终注释表。
+The annotation CSV may contain more fields; the module keeps only the predefined display
+fields. The ID conversion mapping is produced by the upstream genome resolver and is not
+written into the final annotation table.
 
-## 运行逻辑
+## Logic
 
-1. 根据 `gene_id_mapping` 建立包含原始 ID 和转换后 ID 的基准表。
-2. 以 UTF-8 编码读取基因注释 CSV，并确定注释表的基因键列。
-3. 使用转换后 ID 对输入基因表和注释表执行左连接。未命中注释的输入基因仍保留，相关字段为空。
-4. 将输出中的 `Gene ID` 恢复为用户提供的原始输入 ID，避免下游结果改变基因命名空间。
-5. 仅保留规定的功能注释字段，并按 `Gene ID` 去重。若同一输入基因出现多次，则保留第一条记录。
+1. Build a baseline table containing raw IDs and converted IDs from `gene_id_mapping`.
+2. Read the gene annotation CSV as UTF-8 and determine the annotation table's gene key
+   column.
+3. Left-join the input gene table with the annotation table using the converted IDs. Input
+   genes without annotation hits are still retained, with empty related fields.
+4. Restore `Gene ID` in the output to the original user-provided input IDs, so downstream
+   results keep the original gene namespace.
+5. Keep only the designated functional annotation fields and deduplicate by `Gene ID`. If
+   the same input gene appears multiple times, the first record is kept.
 
-## 输出结果
+## Output
 
-`get_uniprot_info()` 返回一个 `pandas.DataFrame`。根据注释表中实际存在的列，结果可包含：
+`get_uniprot_info()` returns a `pandas.DataFrame`. Depending on the columns actually present
+in the annotation table, the result may include:
 
-- `Gene ID`：原始输入基因 ID；
-- `Function`：基因或蛋白功能描述；
-- `Family`：蛋白家族信息；
-- `Domains`：蛋白结构域信息；
-- `Subcellular_location`：亚细胞定位；
-- `Gene Ontology`：GO 注释。
+- `Gene ID`: original input gene ID;
+- `Function`: gene or protein functional description;
+- `Family`: protein family information;
+- `Domains`: protein domain information;
+- `Subcellular_location`: subcellular localization;
+- `Gene Ontology`: GO annotations.
 
-除 `Gene ID` 外，源注释表中不存在的列不会被补建。模块本身不写文件；运行入口 `run_BioTheme_Agent.py`（阶段 3_Gene_annotate，驱动 `geneprofiler_driver.py`）会将返回表保存为 `geneprofiler_agent/GeneProfiler.json`，并在发生 ID 转换时另存 `gene_id_conversion_map.csv`（运行结束后发布到 `BioTheme_Agent/3_Gene_annotate/`）。
+Columns absent from the source annotation table are not fabricated (except `Gene ID`). The
+module itself writes no files; the run entry `run_BioTheme_Agent.py` (stage 3_Gene_annotate,
+which drives `geneprofiler_driver.py`) saves the returned table as
+`geneprofiler_agent/GeneProfiler.json`, and additionally saves `gene_id_conversion_map.csv`
+when an ID conversion occurred (published to `BioTheme_Agent/3_Gene_annotate/` after the
+run finishes).
 
-## 上下游关系
+## Upstream / downstream relationships
 
-上游由参考基因组解析器提供输入基因、转换映射和物种注释表。输出的基因功能注释供 Evidencemap 补充 Planteome 信息和建立基因与主题的语义映射，也供 Geneprioritizer 和主题机制链模块读取。
-
+Upstream, the reference genome resolver provides the input genes, the conversion mapping,
+and the species annotation table. The output gene functional annotations are used by
+Evidencemap to add Planteome information and build semantic gene-theme mappings, and are
+also read by Geneprioritizer and the theme-mechanism chain modules.

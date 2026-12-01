@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""跨主题 PPI 去重对基因最终排名影响的测试 —— GenePrioritizer_Agent 测试代码（2/2）。
+"""Test the effect of cross-Theme PPI dedup on final gene rankings --
+GenePrioritizer_Agent test code (2/2).
 
-流程:
-  1. 用 dedup_ppi_edges.py 把 all_themes_ppi_edges.tsv 按无序基因对去重;
-  2. 准备独立 work 目录 (geneprioritizer_agent/gene_rank.json 旧布局拷贝,
-     避免 _locate 向上搜索误取其它分析的输入);
-  3. 用同一份证据分 (gene_rank.json) 与 DE 表, 分别以
-     [raw 多重边表] / [dedup 去重边表] 跑两遍 3_Gene_Rank 的 gene_rank.py;
-  4. 三方对比: 原有结果 (out 里旧的 GenePrioritizer_Agent/3_Gene_Rank,
-     注意它是旧一次运行 —— 证据分快照与网络都不同) vs raw vs dedup,
-     输出 top-N 重合度 / Spearman 相关 / 排名变动 / RRA 显著数到对比报告。
+Flow:
+  1. Use dedup_ppi_edges.py to dedup all_themes_ppi_edges.tsv by unordered gene pair;
+  2. Prepare an isolated work directory (copy of the old geneprioritizer_agent/gene_rank.json
+     layout, to keep _locate's upward search from picking inputs of other analyses);
+  3. With the same evidence scores (gene_rank.json) and DE table, run 3_Gene_Rank's
+     gene_rank.py twice: [raw multi-edge table] / [deduped edge table];
+  4. Three-way comparison: existing results (the old GenePrioritizer_Agent/3_Gene_Rank in
+     out; note it comes from an earlier run -- different evidence-score snapshot and network)
+     vs raw vs dedup, writing top-N overlap / Spearman correlation / rank shifts / RRA
+     significance counts to a comparison report.
 
-用法:
+Usage:
   python run_dedup_test.py \
     --test-data-dir ../../../out/bnapus/test \
     --de-table ../../../input-clean-new/bnapus_test/merged_DE_results_final_DEG.csv
-(路径均可缺省为上述 bnapus/test 配置; 输出落在
- <test-data-dir>/ppi_dedup_test/ 下)
+(paths may all default to the bnapus/test configuration above; output lands under
+ <test-data-dir>/ppi_dedup_test/)
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ TOP_NS = (10, 20, 50, 100)
 
 
 def run_gene_rank(work: Path, network: Path, out_dir: Path, de_table: Path) -> None:
-    """以旧布局 work 目录为 data-root 跑一遍 scheme 3 pipeline。"""
+    """Run one pass of the scheme 3 pipeline with the old-layout work directory as data-root."""
     cmd = [
         sys.executable, str(GENE_RANK_PY),
         "--data-root", str(work),
@@ -53,19 +55,19 @@ def run_gene_rank(work: Path, network: Path, out_dir: Path, de_table: Path) -> N
     (out_dir / "gene_rank_stdout.log").write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
         (out_dir / "gene_rank_stderr.log").write_text(proc.stderr, encoding="utf-8")
-        raise RuntimeError(f"gene_rank.py 失败 (exit {proc.returncode}), 见 {out_dir}")
+        raise RuntimeError(f"gene_rank.py failed (exit {proc.returncode}), see {out_dir}")
     print(proc.stdout.strip().splitlines()[-1])
 
 
 def read_stage(path: Path, stage: int) -> dict[str, dict[str, str]]:
-    """读 stage1/stage2 CSV -> {gene_id: row}。"""
+    """Read stage1/stage2 CSV -> {gene_id: row}."""
     name = "stage1_network_ranking.csv" if stage == 1 else "stage2_final_ranking.csv"
     with path.open(encoding="utf-8", newline="") as handle:
         return {row["gene_id"]: row for row in csv.DictReader(handle)}
 
 
 def avg_ranks(values: list[float]) -> list[float]:
-    """平均秩 (并列取平均), 供 tie-corrected Spearman 使用。"""
+    """Average ranks (ties get the mean), for tie-corrected Spearman."""
     order = sorted(range(len(values)), key=lambda i: values[i])
     ranks = [0.0] * len(values)
     i = 0
@@ -81,7 +83,7 @@ def avg_ranks(values: list[float]) -> list[float]:
 
 
 def spearman(a: list[float], b: list[float]) -> float:
-    """并列校正的 Spearman 相关 (平均秩 + Pearson)。"""
+    """Tie-corrected Spearman correlation (average ranks + Pearson)."""
     if len(a) != len(b) or not a:
         return float("nan")
     ra, rb = avg_ranks(a), avg_ranks(b)
@@ -94,7 +96,7 @@ def spearman(a: list[float], b: list[float]) -> float:
 
 
 def topn_overlap(rows_a: dict, rows_b: dict, n: int) -> tuple[int, set, set]:
-    """两边按 rank 升序取前 n 的基因 id 集合重合度。"""
+    """Overlap of the top-n gene-id sets ranked ascending by rank on both sides."""
     top_a = {gid for gid, r in sorted(rows_a.items(), key=lambda kv: int(kv[1]["rank"]))[:n]}
     top_b = {gid for gid, r in sorted(rows_b.items(), key=lambda kv: int(kv[1]["rank"]))[:n]}
     return len(top_a & top_b), top_a, top_b
@@ -112,7 +114,7 @@ def degree_of(rows: dict, gid: str) -> str:
 
 def compare(name_a: str, rows_a: dict, s1_a: dict,
             name_b: str, rows_b: dict, s1_b: dict) -> dict[str, Any]:
-    """两份 stage2/stage1 结果的对比指标。"""
+    """Comparison metrics between two stage2/stage1 result sets."""
     common = sorted(set(rows_a) & set(rows_b))
     ranks_a = [float(rows_a[g]["rank"]) for g in common]
     ranks_b = [float(rows_b[g]["rank"]) for g in common]
@@ -133,19 +135,19 @@ def compare(name_a: str, rows_a: dict, s1_a: dict,
 
 def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
                  dedup_stats: dict[str, Any], original_note: str) -> None:
-    """写对比报告 markdown + 全量排名对照 CSV。"""
-    lines = ["# PPI 跨主题去重对基因最终排名的影响 — 测试报告", ""]
-    lines.append("## 1. 去重统计")
+    """Write a markdown comparison report + full rank-comparison CSV."""
+    lines = ["# Effect of cross-Theme PPI dedup on final gene rankings -- test report", ""]
+    lines.append("## 1. Dedup statistics")
     lines.append("```")
     for key, value in dedup_stats.items():
         lines.append(f"{key}: {value}")
     lines.append("```")
     lines.append("")
-    lines.append("## 2. 三方排名对比")
+    lines.append("## 2. Three-way ranking comparison")
     lines.append(f"> {original_note}")
     lines.append("")
-    lines.append("| 对比 | 公共基因数 | Spearman(排名) | " +
-                 " | ".join(f"top{n} 重合" for n in TOP_NS) +
+    lines.append("| comparison | common genes | Spearman(rank) | " +
+                 " | ".join(f"top{n} overlap" for n in TOP_NS) +
                  " | p<0.05 (A→B) | p<0.01 (A→B) |")
     lines.append("|---|---|---|" + "---|" * (len(TOP_NS) + 2))
     for cmp_result in comparisons:
@@ -155,13 +157,13 @@ def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
             f"| {cmp_result['n_common_genes']} | {cmp_result['spearman_rank']} | {ov} "
             f"| {cmp_result['sig_p05'][0]}→{cmp_result['sig_p05'][1]} "
             f"| {cmp_result['sig_p01'][0]}→{cmp_result['sig_p01'][1]} |")
-    # 三方 top20 并排
+    # Side-by-side top20 of the three-way comparison
     main_cmp = comparisons[-1] if len(comparisons) == 1 else comparisons[1]
     lines.append("")
-    lines.append(f"## 3. {main_cmp['name_a']} vs {main_cmp['name_b']} — top20 并排")
+    lines.append(f"## 3. {main_cmp['name_a']} vs {main_cmp['name_b']} -- top20 side by side")
     top_b = sorted(main_cmp["rows_b"].items(), key=lambda kv: int(kv[1]["rank"]))[:20]
     lines.append("| dedup rank | gene | display | RRA p | dedup degree | " +
-                 f"{main_cmp['name_a']} rank | {main_cmp['name_a']} degree | rank 变化 |")
+                 f"{main_cmp['name_a']} rank | {main_cmp['name_a']} degree | rank change |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for gid, row in top_b:
         other_rank = rank_of(main_cmp["rows_a"], gid)
@@ -170,7 +172,7 @@ def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
             f"| {row['rank']} | {gid} | {row['display_id']} | {row['rra_p']} "
             f"| {row['network_degree']} | {other_rank if other_rank is not None else '-'} "
             f"| {degree_of(main_cmp['s1_a'], gid) or '-'} | {delta} |")
-    # 排名变动最大的基因
+    # Genes with the largest rank shifts
     movers = []
     for gid in main_cmp["common"]:
         ra, rb = rank_of(main_cmp["rows_a"], gid), int(main_cmp["rows_b"][gid]["rank"])
@@ -178,8 +180,8 @@ def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
             movers.append((abs(ra - rb), ra - rb, gid))
     movers.sort(reverse=True)
     lines.append("")
-    lines.append(f"## 4. {main_cmp['name_a']} vs {main_cmp['name_b']} — 排名变动 top15")
-    lines.append("| gene | display | A rank | B rank | 变化 (A-B) | A degree | B degree |")
+    lines.append(f"## 4. {main_cmp['name_a']} vs {main_cmp['name_b']} -- rank shifts top15")
+    lines.append("| gene | display | A rank | B rank | change (A-B) | A degree | B degree |")
     lines.append("|---|---|---|---|---|---|---|")
     for _, diff, gid in movers[:15]:
         ra = rank_of(main_cmp["rows_a"], gid)
@@ -190,7 +192,7 @@ def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
     report = out_dir / "comparison_report.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # 全量排名对照 CSV (三方)
+    # Full rank comparison CSV (three-way)
     all_genes = sorted(set().union(*(set(c["rows_b"]) for c in comparisons))
                        | set(comparisons[0]["rows_a"]))
     csv_path = out_dir / "rank_comparison_full.csv"
@@ -223,20 +225,20 @@ def write_report(out_dir: Path, comparisons: list[dict[str, Any]],
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PPI 跨主题去重 排名影响测试")
+    parser = argparse.ArgumentParser(description="Cross-Theme PPI dedup ranking-impact test")
     parser.add_argument("--test-data-dir", default=str(REPO_ROOT / "out" / "bnapus" / "test"))
     parser.add_argument("--ppi-table", default=None,
-                        help="默认 <test-data-dir>/GenePrioritizer_Agent/1_Gene_PPI/all_themes/all_themes_ppi_edges.tsv")
+                        help="defaults to <test-data-dir>/GenePrioritizer_Agent/1_Gene_PPI/all_themes/all_themes_ppi_edges.tsv")
     parser.add_argument("--gene-rank-json", default=None,
-                        help="默认 <test-data-dir>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json")
+                        help="defaults to <test-data-dir>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json")
     parser.add_argument("--orig-rank-dir", default=None,
-                        help="默认 <test-data-dir>/GenePrioritizer_Agent/3_Gene_Rank (原有结果, 仅作参照)")
+                        help="defaults to <test-data-dir>/GenePrioritizer_Agent/3_Gene_Rank (existing results, reference only)")
     parser.add_argument("--de-table",
                         default=str(REPO_ROOT / "input-clean-new" / "bnapus_test" / "merged_DE_results_final_DEG.csv"))
     parser.add_argument("--out-dir", default=None,
-                        help="默认 <test-data-dir>/ppi_dedup_test")
+                        help="defaults to <test-data-dir>/ppi_dedup_test")
     parser.add_argument("--skip-runs", action="store_true",
-                        help="跳过两遍 gene_rank (已有结果时只重算对比)")
+                        help="skip the two gene_rank runs (recompute the comparison only when results already exist)")
     args = parser.parse_args()
 
     test_dir = Path(args.test_data_dir).resolve()
@@ -248,12 +250,12 @@ def main() -> int:
         test_dir / "GenePrioritizer_Agent" / "3_Gene_Rank")
     de_table = Path(args.de_table).resolve()
     out_dir = Path(args.out_dir) if args.out_dir else test_dir / "ppi_dedup_test"
-    for path, label in ((ppi_table, "PPI 边表"), (gene_rank_json, "gene_rank.json"),
-                        (de_table, "DE 表"), (orig_rank_dir, "原有 3_Gene_Rank 目录")):
+    for path, label in ((ppi_table, "PPI edge table"), (gene_rank_json, "gene_rank.json"),
+                        (de_table, "DE table"), (orig_rank_dir, "existing 3_Gene_Rank directory")):
         if not path.exists():
-            raise FileNotFoundError(f"{label} 不存在: {path}")
+            raise FileNotFoundError(f"{label} not found: {path}")
 
-    # ---- 1) 去重边表 -------------------------------------------------------
+    # ---- 1) dedup edge table -------------------------------------------------------
     dedup_tsv = out_dir / "all_themes_ppi_edges_dedup.tsv"
     if not args.skip_runs:
         rows = read_edge_tsv(ppi_table)
@@ -265,20 +267,22 @@ def main() -> int:
     else:
         dedup_stats = json.loads((out_dir / "dedup_stats.json").read_text(encoding="utf-8"))
 
-    # ---- 2) work 目录 (旧布局) + 两遍 gene_rank ----------------------------
+    # ---- 2) work directory (old layout) + two gene_rank runs ----------------------------
     work = out_dir / "work"
     rank_raw = out_dir / "rank_raw_multiplicity"
     rank_dedup = out_dir / "rank_dedup"
     if not args.skip_runs:
         (work / "geneprioritizer_agent").mkdir(parents=True, exist_ok=True)
         shutil.copy2(gene_rank_json, work / "geneprioritizer_agent" / "gene_rank.json")
-        run_gene_rank(work, ppi_table, rank_raw, de_table)     # 基线: 跨主题重复计数
-        run_gene_rank(work, dedup_tsv, rank_dedup, de_table)   # 测试: 去重
+        run_gene_rank(work, ppi_table, rank_raw, de_table)     # baseline: cross-Theme double counting
+        run_gene_rank(work, dedup_tsv, rank_dedup, de_table)   # test: dedup
 
-    # ---- 3) 三方对比 -------------------------------------------------------
-    note = ("注意: 原有结果是早期一次运行的快照 (证据分与网络边表均与当前不同, 见其 "
-            "run_summary.txt: 1644 节点/15351 边), orig vs new 的差异包含'网络换源'"
-            "与'证据分版本'两个混杂因素; 去重本身的净效应请看 raw vs dedup。")
+    # ---- 3) three-way comparison -------------------------------------------------------
+    note = ("Note: the existing results are a snapshot from an earlier run (both the evidence "
+            "scores and the network edge table differ from current, see its run_summary.txt: "
+            "1644 nodes/15351 edges); the orig vs new difference mixes two confounders, 'network "
+            "source swap' and 'evidence-score version'; for the net effect of dedup itself see "
+            "raw vs dedup.")
     orig_s2 = read_stage(orig_rank_dir / "stage2_final_ranking.csv", 2)
     orig_s1 = read_stage(orig_rank_dir / "stage1_network_ranking.csv", 1)
     raw_s2 = read_stage(rank_raw / "stage2_final_ranking.csv", 2)

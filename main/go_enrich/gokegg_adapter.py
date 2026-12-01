@@ -2,22 +2,25 @@
 # -*- coding: utf-8 -*-
 
 """
-gokegg 适配器（双 schema 感知）
-================================
-把 species/gokegg 下的宽表展开为本地富集分析所需的 2 列长表：
+gokegg adapter (dual-schema aware)
+===================================
+Expands the wide tables under species/gokegg into the 2-column long tables required by local
+enrichment analysis:
 
-- local_go_enrichment  需要：[go_id, gene_id]
-- local_kegg_enrichment 需要：[pathway_id, gene_id]
+- local_go_enrichment  needs: [go_id, gene_id]
+- local_kegg_enrichment needs: [pathway_id, gene_id]
 
-支持两种 schema（自动探测）：
-  1) 聚合/NCBI 宽表：gene_id, go_terms, kegg_pathway （GO/KEGG 以 ';' 拼接）
-  2) 分参考基因组宽表：protein_id, gene_id, GO, KEGG, KEGG_Pathway
-     （GO 以 ',' 拼接且字段已加引号；通路用 KEGG_Pathway 列，以 ',' 拼接）
+Two schemas are supported (auto-detected):
+  1) Aggregated/NCBI wide table: gene_id, go_terms, kegg_pathway (GO/KEGG joined by ';')
+  2) Per-reference-genome wide table: protein_id, gene_id, GO, KEGG, KEGG_Pathway
+     (GO joined by ',' with quoted fields; pathways use the KEGG_Pathway column, joined by ',')
 
-并提供多文件合并版（to_*_csv_multi）：把「分基因组 + NCBI」两份 gokegg 展开后
-concat 成一张长表，供混合命名空间（部分基因走分基因组、部分走 NCBI 兜底）的富集使用。
+Also provides multi-file merge variants (to_*_csv_multi): expanding the two gokegg tables —
+per-genome + NCBI — and concatenating them into one long table, for enrichment over mixed
+namespaces (some genes via per-genome annotation, some via the NCBI fallback).
 
-第 3 个位置参数 cache_key（旧调用方传的是 species_id，作为缓存文件名前缀）保持兼容。
+The 3rd positional argument cache_key (old callers passed species_id, used as the cache file name
+prefix) remains compatible.
 """
 
 import os
@@ -34,7 +37,7 @@ def _split_terms(value, sep: str = ";") -> List[str]:
 
 
 def _detect_schema(df: pd.DataFrame):
-    """返回 (go_col, go_sep, kegg_col, kegg_sep)；列不存在则为 None。"""
+    """Return (go_col, go_sep, kegg_col, kegg_sep); None when a column is absent."""
     cols = {str(c).strip() for c in df.columns}
     if "GO" in cols:
         go_col, go_sep = "GO", ","
@@ -58,7 +61,7 @@ def _read_gokegg(gokegg_csv: str) -> pd.DataFrame:
 
 
 def explode_gokegg_to_gene_go(gokegg_csv: str) -> pd.DataFrame:
-    """gene_id,GO/go_terms → [go_id, gene_id] 长表（自动探测列名与分隔符）。"""
+    """gene_id,GO/go_terms → [go_id, gene_id] long table (auto-detects column name and delimiter)."""
     df = _read_gokegg(gokegg_csv)
     go_col, go_sep, _, _ = _detect_schema(df)
     records = []
@@ -73,7 +76,7 @@ def explode_gokegg_to_gene_go(gokegg_csv: str) -> pd.DataFrame:
 
 
 def explode_gokegg_to_kegg(gokegg_csv: str) -> pd.DataFrame:
-    """gene_id,KEGG_Pathway/kegg_pathway → [pathway_id, gene_id] 长表。"""
+    """gene_id,KEGG_Pathway/kegg_pathway → [pathway_id, gene_id] long table."""
     df = _read_gokegg(gokegg_csv)
     _, _, kegg_col, kegg_sep = _detect_schema(df)
     records = []
@@ -88,7 +91,7 @@ def explode_gokegg_to_kegg(gokegg_csv: str) -> pd.DataFrame:
 
 
 def _cache_is_fresh(cache_path: str, source_path: str) -> bool:
-    """缓存存在且 mtime 不早于源 gokegg 文件时返回 True（可直接复用）。"""
+    """Return True when the cache exists and its mtime is not older than the source gokegg file (reusable as-is)."""
     return (os.path.exists(cache_path)
             and os.path.exists(source_path)
             and os.path.getmtime(cache_path) >= os.path.getmtime(source_path))
@@ -101,9 +104,9 @@ def _resolve_key(cache_key: Optional[str], gokegg_csv: str) -> str:
 
 
 def to_gene_go_csv(gokegg_csv: str, out_dir: str, cache_key: Optional[str] = None) -> str:
-    """展开单个 gokegg 文件的 GO 注释为 2 列 CSV 并落盘，返回路径。
+    """Expand a single gokegg file's GO annotations into a 2-column CSV on disk and return the path.
 
-    cache_key 作为缓存文件名前缀（旧调用方传 species_id，等价于缓存键）。
+    cache_key serves as the cache file name prefix (old callers passed species_id, equivalent to the cache key).
     """
     os.makedirs(out_dir, exist_ok=True)
     key = _resolve_key(cache_key, gokegg_csv)
@@ -116,7 +119,7 @@ def to_gene_go_csv(gokegg_csv: str, out_dir: str, cache_key: Optional[str] = Non
 
 
 def to_kegg_pathway_csv(gokegg_csv: str, out_dir: str, cache_key: Optional[str] = None) -> str:
-    """展开单个 gokegg 文件的 KEGG 通路为 2 列 CSV 并落盘，返回路径。"""
+    """Expand a single gokegg file's KEGG pathways into a 2-column CSV on disk and return the path."""
     os.makedirs(out_dir, exist_ok=True)
     key = _resolve_key(cache_key, gokegg_csv)
     out_path = os.path.join(out_dir, f"{key}_kegg_from_gokegg.csv")
@@ -128,7 +131,7 @@ def to_kegg_pathway_csv(gokegg_csv: str, out_dir: str, cache_key: Optional[str] 
 
 
 def to_gene_go_csv_multi(gokegg_csv_list: List[str], out_dir: str, cache_key: str) -> str:
-    """多个 gokegg 文件（如 分基因组 + NCBI）展开后 concat 为一张 GO 长表并缓存。"""
+    """Expand multiple gokegg files (e.g. per-genome + NCBI) and concat into one GO long table, cached."""
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"{cache_key}_gene_go_from_gokegg.csv")
     sources = [p for p in gokegg_csv_list if p and os.path.exists(p)]
@@ -144,7 +147,7 @@ def to_gene_go_csv_multi(gokegg_csv_list: List[str], out_dir: str, cache_key: st
 
 
 def to_kegg_pathway_csv_multi(gokegg_csv_list: List[str], out_dir: str, cache_key: str) -> str:
-    """多个 gokegg 文件展开后 concat 为一张 KEGG 长表并缓存。"""
+    """Expand multiple gokegg files and concat into one KEGG long table, cached."""
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"{cache_key}_kegg_from_gokegg.csv")
     sources = [p for p in gokegg_csv_list if p and os.path.exists(p)]

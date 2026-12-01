@@ -1,30 +1,32 @@
 # -*- coding: utf-8 -*-
 """data_loading.py — load and join all pipeline outputs for one dataset.
 
-数据集根目录支持多代布局, 统一经 resolve() 按「最新优先、旧名回退」解析:
+The dataset root supports multiple layout generations, uniformly resolved via resolve()
+by "latest first, old name fallback":
 
-  当前布局 (镜像 main/agents/ 的 <Agent>/<步骤>, 如 out/new):
+  current layout (mirrors main/agents/<Agent>/<step>, e.g. out/new):
     BioTheme_Agent/1_Enrich/             gokegg/*.json + rescue_filter/go_sig_merged.json
     BioTheme_Agent/2_Themebuild/         Thememiner.json / 01_term_table.csv / 03_module_themes.csv
     BioTheme_Agent/3_Gene_annotate/      GeneProfiler.json
     BioTheme_Agent/4_Evidence_map/       final_mapping.json / theme_gene_pairs.json
     GenePrioritizer_Agent/1_Gene_PPI/        all_themes/all_themes_ppi_edges.json
     GenePrioritizer_Agent/2_Gene_evidence/   gene_rank.json / deterministic/theme_scores.json
-    GenePrioritizer_Agent/3_Gene_Rank/       stage2_final_ranking.csv (RRA 排名, 排序感知)
-    Mechanism_Agent/03_final/               directed_network.tsv + network_summary.json (可选)
-  旧布局 (步骤归在 GenePrioritizer_Agent 下的编号目录):
+    GenePrioritizer_Agent/3_Gene_Rank/       stage2_final_ranking.csv (RRA rank, rank-aware)
+    Mechanism_Agent/03_final/               directed_network.tsv + network_summary.json (optional)
+  older layout (steps under numbered GenePrioritizer_Agent dirs):
     GenePrioritizer_Agent/1_Gene_annotate/ 2_Evidence_map/ 3_Gene_PPI/ 4_Gene_evidence/
-    GenePrioritizer_Agent/5_Gene_Rank/      (旧编号 RRA 排名, 回退)
-  更旧布局 (扁平 *_agent 目录):
+    GenePrioritizer_Agent/5_Gene_Rank/      (old numbering RRA rank, fallback)
+  oldest layout (flat *_agent dirs):
     enrich_agent/ thememiner_agent/ geneprofiler_agent/ evidence_agent/[ppi_api/]
     geneprioritizer_agent/
 
-同步自其他 agent 的排序感知更新 (2026-10):
-  - RRA 排名 (stage2_final_ranking.csv) 是全管线统一的基因优先级 (rra_rank,
-    1 = 最高), Mechanism_Agent 以其为 hub 锚定; 本 agent 同样以 rra_rank
-    排 Top-N 基因环、并在 payload 中携带 display_id。
-  - Mechanism_Agent 的 rank_boost 边只为维持 top 基因中心性而补, 无证据支持,
-    加载时单列 (rank_boost=True), 展示层绝不作机制归因。
+Rank-aware updates synced from other agents (2026-10):
+  - The RRA rank (stage2_final_ranking.csv) is the pipeline-wide gene priority (rra_rank,
+    1 = highest); Mechanism_Agent anchors its hubs on it; this agent likewise sorts the
+    Top-N gene ring by rra_rank and carries display_id in the payload.
+  - Mechanism_Agent's rank_boost edges are added only to keep top genes central and have
+    no evidence support; they are loaded in a separate category (rank_boost=True) and the
+    display layer must never use them for mechanism attribution.
 
 Quirks handled here:
   - several confidence fields are strings ("0.6950")  -> to_float()
@@ -42,12 +44,14 @@ from pathlib import Path
 
 PPI_TOP_PARTNERS = 8
 
-# 基因展示名/符号映射表（用户提供，可选）: 数据集根目录下按此文件名解析 →
-# {gene_id: {display_id, symbol, chromosome}}。display_id 用作基因节点标签
-# 与前端搜索/表格展示名（Top-N 基因 id 以 display_id 代替）；缺失时回退 gene_id。
+# Gene display-name/symbol mapping table (user-provided, optional): resolved under the
+# dataset root by these filenames -> {gene_id: {display_id, symbol, chromosome}}.
+# display_id is used as the gene node label and the front-end search/table display name
+# (Top-N gene ids replaced by display_id); falls back to gene_id when missing.
 GENE_SYMBOL_MAP_FILENAMES = ("top20_gene_symbols.csv", "gene_symbol_map.csv")
 
-# 输入子目录: 当前布局 (镜像 main/agents/) 优先, 旧编号布局/旧目录名回退
+# input subdirectories: current layout (mirrors main/agents/) first, old numbered layout /
+# old directory names as fallback
 _DIRS = {
     "enrich": ("BioTheme_Agent/1_Enrich", "enrich_agent"),
     "themes": ("BioTheme_Agent/2_Themebuild", "thememiner_agent"),
@@ -59,19 +63,21 @@ _DIRS = {
             "GenePrioritizer_Agent/3_Gene_PPI", "evidence_agent/ppi_api"),
     "rank": ("GenePrioritizer_Agent/2_Gene_evidence",
              "GenePrioritizer_Agent/4_Gene_evidence", "geneprioritizer_agent"),
-    # RRA 排名: 当前布局 3_Gene_Rank 优先, 旧编号布局 5_Gene_Rank 回退
-    # (与 Mechanism_Agent/plot_network_simple.R 的 resolve 约定一致)
+    # RRA rank: current-layout 3_Gene_Rank first, old numbered layout 5_Gene_Rank fallback
+    # (same resolve convention as Mechanism_Agent/plot_network_simple.R)
     "rra": ("GenePrioritizer_Agent/3_Gene_Rank", "GenePrioritizer_Agent/5_Gene_Rank"),
-    # Mechanism_Agent 标准输出 (可选: 未跑该阶段时 available=False)
+    # Mechanism_Agent standard output (optional: available=False when that stage did not run)
     "mechanism": ("Mechanism_Agent",),
 }
 
 
 def resolve(ds: Path, key: str, filename: str = "", mechanism_dir: str | None = None) -> Path:
-    """按「新布局优先、旧名回退」解析数据集内输入路径; 都缺失时返回新布局路径 (供报错指位)。
+    """Resolve an input path inside the dataset by "new layout first, old name fallback";
+    when all are missing, return the new-layout path (for error pointing).
 
-    mechanism_dir: 覆盖默认的 mechanism 源目录名（相对数据集根），用于把
-    Mechanism_Agent 的读取源指向另一份结果目录（如 mechanism_new）。
+    mechanism_dir: overrides the default mechanism source directory name (relative to
+    the dataset root), used to point Mechanism_Agent's reads at another result directory
+    (e.g. mechanism_new).
     """
     dirs = _DIRS[key]
     if key == "mechanism" and mechanism_dir:
@@ -183,14 +189,16 @@ def load_term_stats(ds: Path) -> tuple[dict, dict]:
 
 
 def load_term_stats_all(ds: Path, term_table: dict) -> tuple[dict, dict]:
-    """GO/KEGG 全集并集索引（审计用，方案 A Phase 2）。
+    """GO/KEGG full-set union index (for auditing, Plan A Phase 2).
 
-    与 load_term_stats 的优先级版本不同：同一 term 在多个文件出现时 genes 取并集、
-    p 值取最小、rescued 取或——优先级覆盖会让被覆盖文件中的基因丢失，导致支撑度
-    判定出现假的 unsupported。
+    Unlike load_term_stats' priority version: when the same term appears in multiple
+    files, genes take the union, p-values take the minimum, rescued takes an OR —
+    priority-based overwrite would drop genes present only in overwritten files,
+    causing false unsupported support verdicts.
 
-    rescued 判定：01_term_table.csv 的 rescued 字段优先；term_table 未覆盖的条目
-    回退为按来源判定（仅出现在 go_sig_merged 而不在 go_sig 的即视为 rescued）。
+    rescued determination: the 01_term_table.csv rescued field takes priority; entries
+    not covered by term_table fall back to source-based judgment (present only in
+    go_sig_merged but not in go_sig counts as rescued).
     """
     def _read(path_rel: str) -> list[dict]:
         fp = resolve(ds, "enrich", path_rel)
@@ -221,7 +229,7 @@ def load_term_stats_all(ds: Path, term_table: dict) -> tuple[dict, dict]:
             if tt.get("rescued") is not None:
                 rec["rescued"] = rec["rescued"] or bool(tt.get("rescued"))
             else:
-                # 来源回退：merged 独有（不在 go_sig）的条目 = rescue 阶段捞回
+                # source fallback: entries unique to merged (absent from go_sig) = rescued by the rescue stage
                 rec["rescued"] = rec["rescued"] or (source_rescued and tid not in go_sig_ids)
             rec["sources"].append(source_tag)
 
@@ -235,7 +243,7 @@ def load_term_stats_all(ds: Path, term_table: dict) -> tuple[dict, dict]:
     _merge(kegg_all, _read("gokegg/kegg_sig_terms.json"), "kegg_sig")
     _merge(kegg_all, _read("gokegg/kegg_nonsig_terms.json"), "kegg_nonsig")
 
-    # genes 转回 list 以便 JSON 化（provenance.build_term_index 会再归一化为 set）
+    # convert genes back to list for JSON serialization (provenance.build_term_index normalizes to set again)
     for rec in list(go_all.values()) + list(kegg_all.values()):
         rec["genes"] = sorted(rec["genes"])
     return go_all, kegg_all
@@ -303,8 +311,9 @@ def load_ppi_partners(ds: Path) -> tuple[dict, int, dict]:
     """all_themes_ppi_edges.json -> ({gene_id: top-8 partners sorted by score desc},
     total edge count, {sorted "g1|g2": best score across themes}).
 
-    第三个返回值是逐对最优 ESMAraPPI 分索引（同一基因对在多个共享主题下各打
-    分一次，取跨主题最大值），供基因悬浮窗 PPI 行给机制网络伙伴标注分数。
+    The third return value is a per-pair best ESMAraPPI score index (the same gene pair
+    is scored once under each shared theme; take the cross-theme maximum), used by the
+    gene hover PPI row to annotate mechanism network partner scores.
     """
     fp = resolve(ds, "ppi", "all_themes/all_themes_ppi_edges.json")
     per_gene: dict[str, list] = {}
@@ -337,18 +346,19 @@ def load_ppi_partners(ds: Path) -> tuple[dict, int, dict]:
 
 
 def load_rra_ranking(ds: Path) -> tuple[dict, int]:
-    """stage2_final_ranking.csv -> ({gene_id: {rra_rank, display_id, rra_p, 逐腿…}}, n_total)。
+    """stage2_final_ranking.csv -> ({gene_id: {rra_rank, display_id, rra_p, per-leg …}}, n_total).
 
-    RRA 排名是排序感知更新后全管线统一的基因优先级（Mechanism_Agent 以
-    top-N RRA 基因为网络锚点），也是本 agent 展示的基因位次来源。文件缺失
-    时返回空 dict（此时基因位次回退为 genes_order 顺序垫底，不再是
-    final_score 排序逻辑）。
+    The RRA rank is the pipeline-wide gene priority after the rank-aware update
+    (Mechanism_Agent anchors the network on the top-N RRA genes), and is also this
+    agent's displayed gene rank source. When the file is missing, return an empty dict
+    (gene ranks then fall back to the genes_order tail, no longer the final_score
+    sorting logic).
 
-    逐腿字段（基因悬浮窗三腿 bar + LLM mechanism_inference 输入）：
-      rank_evidence/rank_network/rank_expression  各腿在全数据集内的位次
-      evidence_raw/network_degree/expression_raw  各腿原始值（分数/度数/log2FC）
-      in_network/has_de  该腿是否参与（0 = 基因无该数据，位次垫底）
-      rra_best_k         驱动 RRA p 值的最小次序统计量条数（Kolde RRA）
+    Per-leg fields (gene hover three-leg bar + LLM mechanism_inference input):
+      rank_evidence/rank_network/rank_expression  per-leg rank within the full dataset
+      evidence_raw/network_degree/expression_raw  per-leg raw value (score/degree/log2FC)
+      in_network/has_de  whether the leg participated (0 = gene has no such data, rank sinks)
+      rra_best_k         number of order statistics driving the RRA p-value (Kolde RRA)
     """
     fp = resolve(ds, "rra", "stage2_final_ranking.csv")
     if not fp.exists():
@@ -382,19 +392,21 @@ def load_rra_ranking(ds: Path) -> tuple[dict, int]:
 def _has_cjk(s) -> bool:
     """True if the string contains CJK ideographs / kana / fullwidth forms.
 
-    HTML 输出要求全英文：文献题录里偶有非拉丁字符（如日文期刊名
-    日本植物病理學會報），据此字段级判定并做英文替换/降级。
+    HTML output must be English-only: bibliographic records occasionally contain
+    non-Latin characters (e.g. CJK ideographs/kana in journal or title fields),
+    so judge per field and substitute/degrade to English.
     """
-    return any("぀" <= ch <= "ヿ" or "一" <= ch <= "鿿"
-               or "＀" <= ch <= "￯" for ch in (s or ""))
+    return any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff"
+               or "\uff00" <= ch <= "\uffef" for ch in (s or ""))
 
 
 def _lit_summary_text(summary) -> str:
-    """Mechanism_Agent 文献 summary 字段 -> 纯文本。
+    """Mechanism_Agent literature summary field -> plain text.
 
-    新版 schema 是结构化 dict（phenotype_relevance / regulatory_findings /
-    summary 等键）；旧版是纯字符串。dict 直接 str() 会得到 Python repr（单引号
-    转义），既难读也干扰 LLM grounding，故拼成可读文本。
+    The new schema is a structured dict (phenotype_relevance / regulatory_findings /
+    summary keys); the old version is a plain string. str() on a dict yields a Python
+    repr (escaped single quotes), both hard to read and disruptive to LLM grounding,
+    so assemble it into readable text.
     """
     if summary is None:
         return ""
@@ -417,19 +429,21 @@ def _lit_summary_text(summary) -> str:
 
 
 def load_literature(ds: Path, mechanism_dir: str | None = None) -> dict:
-    """Mechanism_Agent/00_literature/*.json -> {gene_id: {papers, summary_text}}。
+    """Mechanism_Agent/00_literature/*.json -> {gene_id: {papers, summary_text}}.
 
-    每基因的检索文献（LLM 基因解释的 grounding 来源）：papers 保留检索到的
-    全部论文（v6：悬浮窗要展示全部文献的引用，Reported evidence 要总结全部
-    文献），每篇 {title, year, journal, pmid, doi, abstract}——abstract 截断到
-    ~900 字符，只进 LLM 输入（构建 HTML 前剥离，防体积膨胀），summary 截断到
-    ~900 字符。literature_summary.json 是汇总文件，跳过。
+    Per-gene retrieved literature (grounding source for LLM gene explanations): papers
+    keep all retrieved papers (v6: the hover shows citations of all literature, and
+    Reported evidence summarizes all of it), each {title, year, journal, pmid, doi,
+    abstract} — abstract truncated to ~900 chars, only fed into the LLM input (stripped
+    before HTML build to prevent size bloat), summary truncated to ~900 chars.
+    literature_summary.json is an aggregate file, skipped.
 
-    本地文献 JSON 不含 authors（个别 journal 也为空）；引用格式
-    （作者. 年份. 期刊. 文章名. doi）需要它们，故构建期经 PubMed esummary
-    批量补齐（前 3 位作者 + et al.、期刊 source），结果缓存到
-    <dataset>/Traceviz_Agent/pubmed_cache.json。网络不可用/失败时优雅降级为
-    缺失字段的引用（其余字段仍来自本地文件）。
+    Local literature JSON has no authors (some journals are empty too); the citation
+    format (author. year. journal. article title. doi) needs them, so authors and journal
+    source are backfilled at build time via PubMed esummary in batches (first 3 authors
+    + et al., journal source), cached in <dataset>/Traceviz_Agent/pubmed_cache.json.
+    When the network is unavailable or the fetch fails, gracefully degrade to citations
+    with missing fields (the other fields still come from the local files).
     """
     out: dict = {}
     lit_dir = resolve(ds, "mechanism", "00_literature", mechanism_dir=mechanism_dir)
@@ -451,8 +465,8 @@ def load_literature(ds: Path, mechanism_dir: str | None = None) -> dict:
             "journal": str(p.get("journal") or "").strip(),
             "pmid": str(p.get("pmid") or "").strip(),
             "doi": str(p.get("doi") or "").strip(),
-            # abstract 只作 LLM 总结的输入（Reported evidence 依据文章摘要），
-            # 渲染 HTML 前会被 build_trace_network._strip_lit_abstracts 剥掉
+            # the abstract only feeds the LLM summary (Reported evidence is based on article
+            # abstracts); it is stripped by build_trace_network._strip_lit_abstracts before HTML render
             "abstract": (str(p.get("abstract") or "").strip())[:900],
         } for p in (rec.get("papers") or []) if (p.get("title") or p.get("pmid"))]
         out[gid] = {
@@ -461,16 +475,16 @@ def load_literature(ds: Path, mechanism_dir: str | None = None) -> dict:
         }
     if out:
         cache = _load_pubmed_cache(ds)
-        # esummary 只接受纯数字 pmid；个别记录 pmid 字段实为 "doi:..."，
-        # 混入请求会导致整批失败，故先过滤。
+        # esummary only accepts purely numeric pmids; some records have "doi:..." in the
+        # pmid field — mixing them in would fail the whole batch, so filter first.
         all_pmids = {p["pmid"] for v in out.values() for p in v["papers"]
                      if p["pmid"] and p["pmid"].isdigit()}
-        # 本地文件缺 authors 或 journal 的 pmid 才需要（重新）取
+        # only pmids whose local file lacks authors or journal need (re)fetching
         missing = sorted(pm for pm in all_pmids
                          if pm not in cache
                          or not cache[pm].get("authors") or not cache[pm].get("journal"))
         if missing:
-            print(f"[literature] PubMed esummary 补作者/期刊：{len(missing)} 篇（缓存 {len(cache)}）")
+            print(f"[literature] PubMed esummary backfilling authors/journal: {len(missing)} papers (cache {len(cache)})")
             fetched = _pubmed_meta(missing)
             for pm, meta in fetched.items():
                 cache.setdefault(pm, {}).update(meta)
@@ -480,10 +494,11 @@ def load_literature(ds: Path, mechanism_dir: str | None = None) -> dict:
                 meta = cache.get(p["pmid"]) or {} if p["pmid"] else {}
                 p["authors"] = meta.get("authors", "")
                 if not p["journal"] and meta.get("journal"):
-                    p["journal"] = meta["journal"]   # 本地 JSON 期刊为空时回填 esummary 期刊
-                # HTML 全英文要求：非拉丁 title/journal 优先用 PubMed（英文）记录
-                # 替换；期刊无英文记录时降级为空（引用格式自动跳过缺失字段，
-                # 不在页面渲染非拉丁文字）。
+                    p["journal"] = meta["journal"]   # backfill esummary journal when the local JSON journal is empty
+                # English-only HTML requirement: non-Latin title/journal are preferably replaced
+                # with the PubMed (English) record; when the journal has no English record,
+                # degrade to empty (citation formatting skips missing fields automatically, so
+                # non-Latin text is never rendered on the page).
                 if _has_cjk(p["title"]):
                     if meta.get("title") and not _has_cjk(meta["title"]):
                         p["title"] = meta["title"]
@@ -498,7 +513,7 @@ PUBMED_CACHE_REL = "Traceviz_Agent/pubmed_cache.json"
 
 
 def _load_pubmed_cache(ds: Path) -> dict:
-    """{pmid: {"authors": str, "journal": str}}；旧版纯字符串条目按 authors-only 兼容。"""
+    """{pmid: {"authors": str, "journal": str}}; old plain-string entries are treated as authors-only for compatibility."""
     fp = ds / PUBMED_CACHE_REL
     if fp.is_file():
         try:
@@ -518,17 +533,19 @@ def _save_pubmed_cache(ds: Path, cache: dict) -> None:
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True),
                       encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001 - 缓存写失败不影响构建
-        print(f"[literature] pubmed_cache 写入失败: {exc}")
+    except Exception as exc:  # noqa: BLE001 - cache write failure does not affect the build
+        print(f"[literature] pubmed_cache write failed: {exc}")
 
 
 def _pubmed_meta(pmids: list[str]) -> dict[str, dict]:
-    """PubMed esummary 批量取作者 + 期刊 + 题名 ->
+    """PubMed esummary batch fetch of authors + journal + title ->
     {pmid: {"authors": "Wang R, Wu G, Zhang J, et al.", "journal": "Front Plant Sci",
-            "title": "..."}}。
+            "title": "..."}}.
 
-    每 50 个 pmid 一批；任何失败只跳过该批（返回已取到的部分），构建不中断。
-    title 供非拉丁（CJK）本地题录替换为英文题名（HTML 全英文要求）。
+    50 pmids per batch; any failure only skips that batch (returns what was fetched so
+    far), the build is not interrupted.
+    title allows non-Latin (CJK) local records to be replaced with English titles
+    (English-only HTML requirement).
     """
     import urllib.parse
     import urllib.request
@@ -550,17 +567,17 @@ def _pubmed_meta(pmids: list[str]) -> dict[str, dict]:
                 if names:
                     meta["authors"] = ", ".join(names[:3]) + (", et al." if len(names) > 3 else ".")
                 out[uid] = meta
-        except Exception as exc:  # noqa: BLE001 - 网络失败 -> 引用降级为无作者
-            print(f"[literature] PubMed esummary 失败（{len(chunk)} 篇, {chunk[0]}…）: {exc}")
+        except Exception as exc:  # noqa: BLE001 - network failure -> citations degrade to no authors
+            print(f"[literature] PubMed esummary failed ({len(chunk)} papers, {chunk[0]}…): {exc}")
     return out
 
 
 def load_phenotype_terms(ds: Path, mechanism_dir: str | None = None) -> list[str]:
-    """Mechanism_Agent/run_manifest.json 的 phenotype_terms -> 研究表型描述列表。
+    """Mechanism_Agent/run_manifest.json phenotype_terms -> list of studied phenotype descriptions.
 
-    基因 LLM 解释需要把 Reported evidence 文献总结与 mechanism_inference
-    锚定到「该基因与所研究表型」的关系上；缺失/解析失败时返回空表
-    （提示词侧按未提供处理）。
+    The gene LLM explanation must anchor the Reported evidence literature summary and
+    mechanism_inference to "this gene's relation to the studied phenotype"; returns an
+    empty list when missing/unparseable (the prompt side treats it as not provided).
     """
     fp = resolve(ds, "mechanism", "run_manifest.json", mechanism_dir=mechanism_dir)
     if not fp.exists():
@@ -573,11 +590,11 @@ def load_phenotype_terms(ds: Path, mechanism_dir: str | None = None) -> list[str
 
 
 def load_gene_symbol_map(ds: Path) -> dict:
-    """数据集根目录下的基因展示名/符号映射表（可选）。
+    """Gene display-name/symbol mapping table under the dataset root (optional).
 
-    解析 top20_gene_symbols.csv（列: gene_id,display_id,symbol,chromosome）→
-    {gene_id: {display_id, symbol, chromosome}}；文件缺失返回 {}。
-    display_id 供基因节点标签/搜索/表格使用；symbol 为额外展示符号。
+    Parses top20_gene_symbols.csv (columns: gene_id,display_id,symbol,chromosome) ->
+    {gene_id: {display_id, symbol, chromosome}}; returns {} when the file is missing.
+    display_id is used for gene node labels/search/table; symbol is an extra display symbol.
     """
     out: dict = {}
     for name in GENE_SYMBOL_MAP_FILENAMES:
@@ -598,13 +615,16 @@ def load_gene_symbol_map(ds: Path) -> dict:
 
 
 def load_mechanism(ds: Path, mechanism_dir: str | None = None) -> dict:
-    """Mechanism_Agent/03_final -> {available, edges, hubs, modules, stats}。
+    """Mechanism_Agent/03_final -> {available, edges, hubs, modules, stats}.
 
-    排序感知网络两层呈现（与更新后的 plot_network_simple.R 同一约定）：
-      - 证据边（evidence_types 含 clue/association/PPI 等）= 机制推断依据；
-      - rank_boost 边 = 仅为维持 top RRA 基因中心性而程序化补的引导边，
-        无任何证据支持，消费方不得作机制归因。
-    directed_network.tsv 缺失（未跑 Mechanism 阶段）时 available=False。
+    Rank-aware two-tier network presentation (same convention as the updated
+    plot_network_simple.R):
+      - evidence edges (evidence_types containing clue/association/PPI etc.) = basis of
+        mechanism inference;
+      - rank_boost edges = guidance edges added programmatically only to keep top RRA
+        genes central, with no evidence support whatsoever; consumers must not use them
+        for mechanism attribution.
+    available=False when directed_network.tsv is missing (Mechanism stage not run).
     """
     empty = {"available": False, "edges": [], "hubs": [], "modules": [],
              "stats": {}, "skipped_unranked": 0}
@@ -629,7 +649,7 @@ def load_mechanism(ds: Path, mechanism_dir: str | None = None) -> dict:
                 "logfc_consistency": (row.get("logfc_consistency") or "").strip(),
                 "verdict": (row.get("verdict") or "").strip(),
                 "hedged": to_bool(row.get("hedged")),
-                # rank_boost/RANK_BOOST 引导边：拓扑维持用，零证据（排序感知更新约定）
+                # rank_boost/RANK_BOOST guidance edges: for topology maintenance, zero evidence (rank-aware update convention)
                 "rank_boost": any("rank" in x.lower() and "boost" in x.lower() for x in ev_types),
             })
 
@@ -646,15 +666,16 @@ def load_mechanism(ds: Path, mechanism_dir: str | None = None) -> dict:
         "hubs": summary.get("hubs") or [],
         "modules": summary.get("modules") or [],
         "stats": summary.get("stats") or {},
-        "skipped_unranked": 0,   # graph_builder 按两端基因是否入 ranking 回填
+        "skipped_unranked": 0,   # backfilled by graph_builder based on whether both endpoint genes are in ranking
     }
 
 
 def load_dataset(ds_path: str | Path, mechanism_dir: str | None = None) -> dict:
-    """加载数据集全部输入。
+    """Load all dataset inputs.
 
-    mechanism_dir: 相对数据集根目录的机制结果目录名（可选）——覆盖默认的
-    Mechanism_Agent，用于指向另一份机制输出（如 mechanism_new）。
+    mechanism_dir: mechanism result directory name relative to the dataset root
+    (optional) — overrides the default Mechanism_Agent, used to point at another copy
+    of mechanism output (e.g. mechanism_new).
     """
     ds = Path(ds_path)
     if not ds.is_dir():
@@ -725,14 +746,15 @@ def load_dataset(ds_path: str | Path, mechanism_dir: str | None = None) -> dict:
     ppi_partners, ppi_edges_total, ppi_pair_best = load_ppi_partners(ds)
     gene_best_terms = load_gene_best_terms(go_stats, kegg_stats)
 
-    # 排序感知同步：RRA 排名 + Mechanism_Agent 有向网络（均可选）
+    # rank-aware sync: RRA rank + Mechanism_Agent directed network (both optional)
     rra_by_gene, rra_n_total = load_rra_ranking(ds)
-    # Mechanism_Agent 检索的逐基因文献（LLM 基因解释 grounding，可选）
+    # per-gene literature retrieved by Mechanism_Agent (grounding for LLM gene explanations, optional)
     literature_by_gene = load_literature(ds, mechanism_dir=mechanism_dir)
-    # 研究表型描述（基因 LLM 解释的表型锚定，可选）
+    # studied phenotype descriptions (phenotype anchoring for gene LLM explanations, optional)
     phenotype_terms = load_phenotype_terms(ds, mechanism_dir=mechanism_dir)
-    # 用户提供的展示名/符号映射表（可选）: 覆盖 display_id、补 symbol/chromosome；
-    # 只补充 stage2 内已有基因（不新增条目），故不影响 RRA 位次/可用性判定。
+    # user-provided display-name/symbol mapping table (optional): overrides display_id,
+    # supplements symbol/chromosome; only supplements genes already in stage2 (no new
+    # entries), so it does not affect RRA rank/availability determination.
     symbol_map = load_gene_symbol_map(ds)
     gene_meta: dict = {
         gid: {"display_id": rec.get("display_id") or "", "symbol": "", "chromosome": ""}
@@ -746,10 +768,11 @@ def load_dataset(ds_path: str | Path, mechanism_dir: str | None = None) -> dict:
         m["chromosome"] = info.get("chromosome") or ""
     mechanism = load_mechanism(ds, mechanism_dir=mechanism_dir)
 
-    # PPI 腿回填：gene_rank.json 由不含 PPI 腿的 GenePrioritizer 运行生成时
-    # （params.fusion_weights 无 ppi_support），ranking 行不带任何 ppi_* 字段，
-    # 直接读会全是 0。1_Gene_PPI/ppi_gene_features.json 是 PPI 阶段的权威
-    # 逐基因产物，按 gene_id 回填缺失字段，保证展示与数据集实际数据一致。
+    # PPI-leg backfill: when gene_rank.json was produced by a GenePrioritizer run without
+    # the PPI leg (params.fusion_weights lacks ppi_support), ranking rows carry no ppi_*
+    # fields at all and direct reads would be all zeros. 1_Gene_PPI/ppi_gene_features.json
+    # is the authoritative per-gene output of the PPI stage; backfill missing fields by
+    # gene_id so the display matches the dataset's actual data.
     ppi_backfilled = 0
     ppi_feat_fp = resolve(ds, "ppi", "ppi_gene_features.json")
     if ppi_feat_fp.exists():
@@ -804,12 +827,12 @@ def load_dataset(ds_path: str | Path, mechanism_dir: str | None = None) -> dict:
         "rra_n_total": rra_n_total,
         "gene_meta": gene_meta,
         "mechanism": mechanism,
-        # 基因悬浮窗新增输入（构建期使用，不整表内嵌进 HTML）：
-        #   ppi_pair_best      逐对最优 ESMAraPPI 分（机制网络伙伴标注分数）
-        #   literature_by_gene 逐基因检索文献（Reported evidence / Literature 行）
+        # new inputs for the gene hover (used at build time, not embedded wholesale into the HTML):
+        #   ppi_pair_best      per-pair best ESMAraPPI score (mechanism partner score annotation)
+        #   literature_by_gene per-gene retrieved literature (Reported evidence / Literature row)
         "ppi_pair_best": ppi_pair_best,
         "literature_by_gene": literature_by_gene,
-        # 研究表型描述（基因 LLM 输入的表型锚定）
+        # studied phenotype descriptions (phenotype anchoring for the gene LLM input)
         "phenotype_terms": phenotype_terms,
         "counts": {
             "genes_ranked": len(ranking),

@@ -60,9 +60,9 @@ def ensure_echarts(refresh: bool = False) -> str:
         except Exception as exc:  # noqa: BLE001 - report all chain failures
             errors.append(f"{url}: {exc}")
     if fp.exists():  # stale cache beats failure
-        print(f"[warn] echarts 下载失败，使用旧缓存 {fp}")
+        print(f"[warn] echarts download failed, using stale cache {fp}")
         return fp.read_text(encoding="utf-8")
-    raise RuntimeError("无法获取 echarts.min.js（绝不生成引用 CDN 的 HTML）：\n  " + "\n  ".join(errors))
+    raise RuntimeError("cannot obtain echarts.min.js (never generating HTML that references a CDN):\n  " + "\n  ".join(errors))
 
 
 def render_html(graph: dict, echarts_js: str, default_top: int, out_path: Path) -> Path:
@@ -83,7 +83,7 @@ def render_html(graph: dict, echarts_js: str, default_top: int, out_path: Path) 
         COUNTS=meta.get("counts", {}),
         PPI_EDGES_TOTAL=meta.get("ppi_edges_total", 0),
         FORMULAS=meta.get("formulas", {}),
-        # 方案 A：审计常量（taint/阈值不前端硬编码，从 provenance 模块注入）
+        # Plan A: audit constants (taint/thresholds are not hardcoded front-end, injected from the provenance module)
         AUDIT_DEFAULT=False,
         PROV_META=esc_json({
             "taint": prov.COMPONENT_TAINT,
@@ -94,7 +94,7 @@ def render_html(graph: dict, echarts_js: str, default_top: int, out_path: Path) 
         }),
     )
     if "</script" in echarts_js.lower():
-        raise RuntimeError("echarts.min.js 内含 '</script'，无法安全内嵌")
+        raise RuntimeError("echarts.min.js contains '</script', cannot inline safely")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
     return out_path

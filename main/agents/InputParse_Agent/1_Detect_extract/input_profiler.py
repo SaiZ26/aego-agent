@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""input_profiler.py — InputParse_Agent 核心: 输入基因表识别 + 拆分提取
+r"""input_profiler.py -- InputParse_Agent core: input gene-table identification + split/extract
 
-三类输入:
-    gene_only    只有基因 ID (单列, 或多列但无 logFC/表达量信号)
-    de           含 logFC 差异表达结果 (可带 padj / 表达量等统计列)
-    expression   无 logFC, 但有表达量列 (baseMean/TPM/FPKM/RPKM/CPM/counts ...)
+Three input types:
+    gene_only    gene IDs only (single column, or multiple columns with no logFC/expression signal)
+    de           logFC differential-expression results (may carry padj / abundance and other statistical columns)
+    expression   no logFC, but abundance columns present (baseMean/TPM/FPKM/RPKM/CPM/counts ...)
 
-判定流程 (快路径优先, LLM 只在必要时调用):
-    单列          → gene_only (零 LLM)
-    多列无信号    → gene_only, 基因列按表头识别、无命中取第一列 (零 LLM)
-    多列有信号    → detect_by_code (列画像 + 角色识别)
-                  → judge_by_llm  (表头 + 列画像 + 前 5 行 → 严格 JSON 判定)
-                  → fuse          (手动覆盖 > LLM[须过代码校验] > 代码; 类型由融合后列角色推导)
-                  → extract
+Decision flow (fast paths first; the LLM is called only when needed):
+    single column            -> gene_only (zero LLM)
+    multi-col, no signal     -> gene_only, gene column identified by header, first column if no hit (zero LLM)
+    multi-col with signal    -> detect_by_code (column profiles + role detection)
+                              -> judge_by_llm  (header + column profiles + first 5 rows -> strict JSON verdict)
+                              -> fuse          (manual override > LLM [must pass code validation] > code; type derived from fused column roles)
+                              -> extract
 
-产物 (缓存于输入文件同目录 <stem>.parsed/):
-    genes.csv             单列 gene, 去重保序 (恒生成)
-    de_table.csv          gene, logFC, padj?, baseMean? + 其余统计列原名保留 (type=de)
-    expression_table.csv  gene, expression, <其余列原名保留>          (type=expression)
-    input_profile.json    判定过程与产物清单 (缓存键: sha256 + 规则版本 + LLM 模型 + 覆盖参数)
+Outputs (cached in <stem>.parsed/ next to the input file):
+    genes.csv             single gene column, deduplicated, order preserved (always written)
+    de_table.csv          gene, logFC, padj?, baseMean? + remaining statistical columns kept under original names (type=de)
+    expression_table.csv  gene, expression, <remaining columns kept under original names>          (type=expression)
+    input_profile.json    decision process and output inventory (cache key: sha256 + rules version + LLM model + override params)
 """
 
 from __future__ import annotations
@@ -35,27 +35,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-# 列名匹配规则版本: 变更匹配规则时同步更新, 使旧缓存自动失效
+# Column-name matching rules version: update together with any rule change so old caches are invalidated automatically
 RULES_VERSION = "2026-11-27"
 
-# 表头识别 (归一化后): 常见基因列表头名
+# Header identification (normalized): common gene-list header names
 GENE_HEADER_NAMES = {"gene", "geneid", "genes", "geneids", "id", "ids",
                      "locus", "locusid", "tairid", "entrezid"}
-# padj / 表达量列名 (归一化后精确匹配 + 后缀匹配)
+# padj / abundance column names (exact match after normalization + suffix match)
 PADJ_NAMES = {"padj", "padjvalue", "fdr", "qvalue", "adjp", "adjpval", "adjpvalue", "padjval"}
 EXPR_NAMES = {"basemean", "fpkm", "tpm", "rpkm", "cpm", "count", "counts",
               "expression", "expr", "avgexpr", "meanexpr", "exprmean", "abundance"}
 EXPR_SUFFIXES = ("tpm", "fpkm", "rpkm", "cpm", "counts", "count", "expr")
 
-NUMERIC_RATIO_MIN = 0.8   # 候选 logFC/表达量列的数字可解析率下限
-SAMPLE_ROWS = 5           # LLM 判断附带的样例行数
-CELL_TRUNC = 40           # 样例单元格截断长度
-LLM_TIMEOUT = 120         # LLM 单次请求超时 (秒)
-LLM_ATTEMPTS = 2          # LLM 请求尝试次数
+NUMERIC_RATIO_MIN = 0.8   # minimum parseable-number ratio for candidate logFC/abundance columns
+SAMPLE_ROWS = 5           # sample rows attached to the LLM judgment
+CELL_TRUNC = 40           # sample cell truncation length
+LLM_TIMEOUT = 120         # per-request LLM timeout (seconds)
+LLM_ATTEMPTS = 2          # LLM request attempts
 
 
 # =========================================================
-# 列名归一化与角色匹配
+# Column-name normalization and role matching
 # =========================================================
 def _norm(name: str) -> str:
     return re.sub(r"[\s_\-\.()\[\]]+", "", name.strip().lower())
@@ -74,7 +74,7 @@ def _is_logfc(name: str) -> bool:
         return True
     if "logfc" in n or "log2fc" in n or "lfc" in n or "foldchange" in n:
         return True
-    # 沿用 run_case_batch 约定: 以 _FC 结尾的对比名列 (如 'erfVII vs WT (Hypo)_FC')
+    # Follow the run_case_batch convention: comparison columns ending in _FC (e.g. 'erfVII vs WT (Hypo)_FC')
     return n.endswith("fc") and "log" not in n
 
 
@@ -90,11 +90,11 @@ def _is_expr(name: str) -> bool:
 
 
 # =========================================================
-# 数据结构
+# Data structures
 # =========================================================
 @dataclass
 class ColumnProfile:
-    """单列画像: 名字 + 内容统计 (数字率用于过滤名为 expression 的文本列)。"""
+    """Single-column profile: name + content statistics (numeric ratio filters text columns named 'expression')."""
     index: int
     name: str
     numeric_ratio: float
@@ -112,7 +112,7 @@ class ColumnProfile:
 
 @dataclass
 class Roles:
-    """融合后的列角色 (均以列名表示)。"""
+    """Fused column roles (all expressed as column names)."""
     gene_col: str
     logfc_col: str | None = None
     padj_col: str | None = None
@@ -127,10 +127,10 @@ class Roles:
 
 
 # =========================================================
-# 文件读取 / 表头判定 / 列画像
+# File reading / header detection / column profiles
 # =========================================================
 def read_table(path: Path) -> tuple[list[list[str]], str, str]:
-    """读 CSV/TSV, 嗅探分隔符; utf-8-sig 失败回退 gbk。返回 (行, 分隔符, 编码)。"""
+    """Read CSV/TSV with delimiter sniffing; fall back to gbk when utf-8-sig fails. Returns (rows, delimiter, encoding)."""
     raw = None
     encoding = None
     for enc in ("utf-8-sig", "gbk"):
@@ -145,7 +145,7 @@ def read_table(path: Path) -> tuple[list[list[str]], str, str]:
         encoding = "utf-8(replace)"
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     if not lines:
-        raise ValueError(f"输入文件为空: {path}")
+        raise ValueError(f"Input file is empty: {path}")
     delim = "\t" if lines[0].count("\t") >= lines[0].count(",") else ","
     rows = [[c.strip() for c in row] for row in csv.reader(lines, delimiter=delim)]
     return rows, delim, encoding
@@ -156,7 +156,7 @@ def _gene_like(token: str) -> bool:
 
 
 def looks_like_header(rows: list[list[str]]) -> bool:
-    """首行是否表头: 单列用基因 ID 特征; 多列用首行/次行数字占比对比。"""
+    """Whether the first row is a header: single-column uses gene-ID traits; multi-column compares numeric ratios of row 1 vs row 2."""
     if len(rows) < 2:
         return False
     first = rows[0]
@@ -168,14 +168,14 @@ def looks_like_header(rows: list[list[str]]) -> bool:
                 and any(r and _gene_like(r[0]) for r in rows[1:]))
 
     def num_ratio(row: list[str]) -> float:
-        vals = [c for c in row[1:] if c]          # 除第一列外看数字率
+        vals = [c for c in row[1:] if c]          # numeric ratio over columns other than the first
         return sum(1 for c in vals if _try_float(c) is not None) / len(vals) if vals else 0.0
 
     return len(first) >= 2 and num_ratio(first) < 0.5 and num_ratio(first) <= num_ratio(rows[1])
 
 
 def column_profiles(rows: list[list[str]], has_header: bool) -> tuple[list[str], list[ColumnProfile]]:
-    """返回 (列名列表, 列画像列表)。无表头时列名用 col1/col2/... 占位。"""
+    """Return (column names, column profiles). Without a header, names are col1/col2/... placeholders."""
     n_cols = max(len(r) for r in rows)
     names = [rows[0][i] if has_header and i < len(rows[0]) and rows[0][i]
              else f"col{i + 1}" for i in range(n_cols)]
@@ -194,10 +194,10 @@ def column_profiles(rows: list[list[str]], has_header: bool) -> tuple[list[str],
 
 
 # =========================================================
-# 代码检测
+# Code-based detection
 # =========================================================
 def detect_by_code(names: list[str], profiles: list[ColumnProfile]) -> Roles:
-    """列名规则识别各角色列; 基因列无表头命中时取第一列。"""
+    """Identify role columns by name rules; when the gene column hits no header name, take the first column."""
     gene = next((p.name for p in profiles if _norm(p.name) in GENE_HEADER_NAMES), names[0])
     gene_idx = names.index(gene)
 
@@ -211,7 +211,7 @@ def detect_by_code(names: list[str], profiles: list[ColumnProfile]) -> Roles:
 
 
 def derive_type(roles: Roles) -> str:
-    """类型由列角色推导 (保证类型与列永远一致)。"""
+    """Derive the type from column roles (guarantees type and columns always agree)."""
     if roles.logfc_col:
         return "de"
     if roles.expr_cols:
@@ -220,10 +220,10 @@ def derive_type(roles: Roles) -> str:
 
 
 # =========================================================
-# LLM 判断
+# LLM judgment
 # =========================================================
 def _llm_env() -> tuple[str, str, str]:
-    """LLM 凭证: 进程环境变量优先, 其次 main/.env 的 GLM_*。"""
+    """LLM credentials: process environment variables first, then GLM_* from main/.env."""
     env_file = Path(__file__).resolve().parents[3] / ".env"   # main/.env
     if env_file.is_file():
         for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -236,25 +236,26 @@ def _llm_env() -> tuple[str, str, str]:
 
 
 _LLM_SYSTEM = (
-    "你是基因表格式判定助手。输入是基因 CSV/TSV 的列画像与样例行。"
-    "请判断该表属于哪类并给出各角色列名。只输出一个 JSON 对象, 字段: "
-    '{"input_type": "gene_only"|"de"|"expression", "gene_col": "列名", '
-    '"logfc_col": 列名或null, "padj_col": 列名或null, "expr_cols": [列名], '
-    '"confidence": 0~1, "reason": "一句话理由"}。'
-    "列名必须与提供的表头完全一致; 不存在的角色填 null 或 []。"
-    "logFC 列是差异表达倍数变化 (可含负值, 典型范围 -15~15); "
-    "表达量列是表达丰度 (通常全为正, 如 baseMean/TPM/FPKM/counts)。"
+    "You are a gene-table format adjudication assistant. The input is the column profiles and "
+    "sample rows of a gene CSV/TSV. "
+    "Decide which type the table is and give each role's column name. Output a single JSON object, fields: "
+    '{"input_type": "gene_only"|"de"|"expression", "gene_col": "column name", '
+    '"logfc_col": column name or null, "padj_col": column name or null, "expr_cols": [column names], '
+    '"confidence": 0~1, "reason": "one-sentence rationale"}. '
+    "Column names must exactly match the provided header; use null or [] for absent roles."
+    "The logFC column holds differential-expression fold changes (may be negative, typical range -15~15); "
+    "abundance columns hold expression abundance (usually all positive, e.g. baseMean/TPM/FPKM/counts)."
 )
 
 
 def judge_by_llm(source_name: str, delim: str, has_header: bool, n_rows: int,
                  profiles: list[ColumnProfile], sample_rows: list[list[str]],
                  code_roles: Roles, *, api_url: str, api_key: str, model: str) -> dict:
-    """调 LLM 判定输入类型与列角色。返回 {"status": "ok", "reply": ..., "reason": ...}
-    或 {"status": "unavailable"|"error", "error": ...}。"""
+    """Call the LLM to adjudicate input type and column roles. Returns {"status": "ok", "reply": ..., "reason": ...}
+    or {"status": "unavailable"|"error", "error": ...}."""
     if not (api_url and api_key and model):
-        return {"status": "unavailable", "error": "缺少 GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME"}
-    import requests  # 延迟导入: 快路径完全零依赖
+        return {"status": "unavailable", "error": "missing GLM_BASE_URL/GLM_API_KEY/GLM_MODEL_NAME"}
+    import requests  # deferred import: fast paths have zero dependencies
 
     payload = {
         "file": source_name, "delimiter": delim, "has_header": has_header,
@@ -287,18 +288,18 @@ def judge_by_llm(source_name: str, delim: str, has_header: bool, n_rows: int,
             content = resp.json()["choices"][0]["message"]["content"]
             reply = json.loads(content)
             if not isinstance(reply, dict) or "input_type" not in reply:
-                raise ValueError(f"LLM 返回缺少 input_type: {content[:200]}")
+                raise ValueError(f"LLM reply missing input_type: {content[:200]}")
             return {"status": "ok", "reply": reply}
-        except Exception as exc:  # noqa: BLE001 — 任何失败都降级, 不阻断
+        except Exception as exc:  # noqa: BLE001 -- any failure degrades, never blocks
             last_error = f"{type(exc).__name__}: {exc}"
     return {"status": "error", "error": last_error}
 
 
 # =========================================================
-# 融合: 手动覆盖 > LLM (须过代码校验) > 代码
+# Fusion: manual override > LLM (must pass code validation) > code
 # =========================================================
 def _roles_from_reply(reply: dict, name_map: dict[str, ColumnProfile]) -> tuple[Roles, list[str]]:
-    """校验 LLM 返回的每个列名 (存在 + 数字率); 非法字段丢弃并记 note。"""
+    """Validate each column name in the LLM reply (exists + numeric ratio); drop invalid fields and record notes."""
     notes: list[str] = []
 
     def valid(col: Any) -> ColumnProfile | None:
@@ -308,24 +309,24 @@ def _roles_from_reply(reply: dict, name_map: dict[str, ColumnProfile]) -> tuple[
     roles = Roles(gene_col="")
     gene_p = valid(reply.get("gene_col"))
     if gene_p is None:
-        notes.append(f"gene_col '{reply.get('gene_col')}' 非法, 保留代码结果")
+        notes.append(f"gene_col '{reply.get('gene_col')}' invalid, keeping code result")
     else:
         roles.gene_col = gene_p.name
 
     lfc = valid(reply.get("logfc_col"))
     if reply.get("logfc_col") and lfc is None:
-        notes.append(f"logfc_col '{reply['logfc_col']}' 非数字列, 已丢弃")
+        notes.append(f"logfc_col '{reply['logfc_col']}' is not a numeric column, dropped")
     roles.logfc_col = lfc.name if lfc else None
 
     padj = valid(reply.get("padj_col"))
     if reply.get("padj_col") and padj is None:
-        notes.append(f"padj_col '{reply['padj_col']}' 非数字列, 已丢弃")
+        notes.append(f"padj_col '{reply['padj_col']}' is not a numeric column, dropped")
     roles.padj_col = padj.name if padj else None
 
     for col in reply.get("expr_cols") or []:
         p = valid(col)
         if p is None:
-            notes.append(f"expr_col '{col}' 非数字列, 已丢弃")
+            notes.append(f"expr_col '{col}' is not a numeric column, dropped")
         elif p.name not in roles.expr_cols:
             roles.expr_cols.append(p.name)
     if not roles.gene_col:
@@ -335,29 +336,29 @@ def _roles_from_reply(reply: dict, name_map: dict[str, ColumnProfile]) -> tuple[
 
 def fuse(code_roles: Roles, llm_result: dict,
          name_map: dict[str, ColumnProfile]) -> tuple[Roles, str, list[str]]:
-    """融合代码与 LLM 结果。返回 (最终角色, resolution, notes)。"""
+    """Fuse code and LLM results. Returns (final roles, resolution, notes)."""
     if llm_result.get("status") != "ok":
         return code_roles, "code_only", [f"LLM {llm_result.get('status')}: "
                                          f"{llm_result.get('error', '')}"[:120]]
     llm_roles, notes = _roles_from_reply(llm_result["reply"], name_map)
     if llm_roles is None:
-        notes.append("LLM 返回无法解析出有效基因列, 完全采用代码结果")
+        notes.append("LLM reply yielded no valid gene column; falling back entirely to code result")
         return code_roles, "code_only", notes
 
     merged = Roles(gene_col=llm_roles.gene_col)
-    # logFC/padj: LLM 给出合法列则采纳 (包括代码漏判的怪名), 否则保留代码结果
+    # logFC/padj: adopt the LLM column when valid (including odd names code missed), otherwise keep the code result
     merged.logfc_col = llm_roles.logfc_col or code_roles.logfc_col
     merged.padj_col = llm_roles.padj_col or code_roles.padj_col
-    # 表达量列: 代码 ∪ LLM (去重保序)
+    # Abundance columns: code ∪ LLM (dedup, order preserved)
     merged.expr_cols = list(dict.fromkeys(code_roles.expr_cols + llm_roles.expr_cols))
     resolution = "agree" if merged == code_roles else "llm_override"
     if resolution == "llm_override":
-        notes.append(f"LLM 覆盖: {llm_result['reply'].get('reason', '')}")
+        notes.append(f"LLM override: {llm_result['reply'].get('reason', '')}")
     return merged, resolution, notes
 
 
 # =========================================================
-# 提取与写出
+# Extraction and output
 # =========================================================
 def _write_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
     with path.open("w", newline="", encoding="utf-8") as fh:
@@ -365,7 +366,7 @@ def _write_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
 
 
 def _pick_expr_primary(roles: Roles) -> str | None:
-    """主表达量列: baseMean 优先, 否则首个表达量列。"""
+    """Primary abundance column: baseMean first, otherwise the first abundance column."""
     if not roles.expr_cols:
         return None
     base = next((c for c in roles.expr_cols if _norm(c) == "basemean"), None)
@@ -374,7 +375,7 @@ def _pick_expr_primary(roles: Roles) -> str | None:
 
 def extract(rows: list[list[str]], has_header: bool, roles: Roles, final_type: str,
             out_dir: Path) -> tuple[dict, dict]:
-    """按最终角色拆分写出。返回 (outputs 路径表, stats 统计)。"""
+    """Split and write outputs by final roles. Returns (outputs path map, stats)."""
     n_cols = max(len(r) for r in rows)
     col_names = [rows[0][i] if has_header and i < len(rows[0]) and rows[0][i]
                  else f"col{i + 1}" for i in range(n_cols)]
@@ -388,7 +389,7 @@ def extract(rows: list[list[str]], has_header: bool, roles: Roles, final_type: s
     used = {gene_i, *[i for i in (logfc_i, padj_i, expr_i) if i is not None]}
     extras = [(i, col_names[i]) for i in range(n_cols) if i not in used]
 
-    # --- genes.csv: 单列 gene, 去重保序 ---
+    # --- genes.csv: single gene column, dedup, order preserved ---
     genes: list[str] = []
     seen: set[str] = set()
     n_rows_with_gene = 0
@@ -406,7 +407,7 @@ def extract(rows: list[list[str]], has_header: bool, roles: Roles, final_type: s
     outputs: dict[str, str] = {"genes_csv": str(genes_path)}
     stats: dict[str, Any] = {"n_genes": n_rows_with_gene, "n_unique_genes": len(genes)}
 
-    # --- DE 表 / 表达量表 ---
+    # --- DE table / abundance table ---
     def _rows_with_gene() -> list[list[str]]:
         return [r for r in data if len(r) > gene_i and r[gene_i]]
 
@@ -423,7 +424,7 @@ def extract(rows: list[list[str]], has_header: bool, roles: Roles, final_type: s
         for r in _rows_with_gene():
             row = [r[gene_i], r[logfc_i]]
             val = _try_float(r[logfc_i])
-            if r[gene_i] not in stats_seen:   # 统计按基因去重, 只看首次出现
+            if r[gene_i] not in stats_seen:   # stats dedup by gene, count first occurrence only
                 stats_seen.add(r[gene_i])
                 if val is not None:
                     n_lfc += 1
@@ -461,7 +462,7 @@ def extract(rows: list[list[str]], has_header: bool, roles: Roles, final_type: s
 
 
 # =========================================================
-# 缓存与主入口
+# Caching and main entry
 # =========================================================
 def _source_fingerprint(path: Path) -> dict:
     import hashlib
@@ -471,7 +472,7 @@ def _source_fingerprint(path: Path) -> dict:
 
 
 def _cache_hit(out_dir: Path, fp: dict, key_extra: dict) -> dict | None:
-    """manifest 存在且指纹/参数一致、产物齐全 → 直接复用。"""
+    """Manifest exists with matching fingerprint/params and all outputs present -> reuse directly."""
     manifest_path = out_dir / "input_profile.json"
     if not manifest_path.is_file():
         return None
@@ -498,13 +499,13 @@ def profile_input(input_path: str | Path, out_dir: str | Path | None = None, *,
                   api_url: str | None = None, api_key: str | None = None,
                   model: str | None = None, force: bool = False,
                   log: Callable[[str], None] = print) -> dict:
-    """主入口: 识别 + 拆分 + 写 manifest。返回 input_profile.json 的内容。
+    """Main entry: identify + split + write manifest. Returns the contents of input_profile.json.
 
-    手动覆盖 (input_type/gene_col/logfc_col/padj_col/expr_cols 任一给出) 时
-    跳过 LLM, resolution=manual。"""
+    With a manual override (any of input_type/gene_col/logfc_col/padj_col/expr_cols given),
+    the LLM is skipped and resolution=manual."""
     src = Path(input_path)
     if not src.is_file():
-        raise FileNotFoundError(f"输入基因文件不存在: {src}")
+        raise FileNotFoundError(f"Input gene file does not exist: {src}")
     dest = Path(out_dir) if out_dir else src.parent / f"{src.stem}.parsed"
     fp = _source_fingerprint(src)
     overrides = {"input_type": input_type, "gene_col": gene_col,
@@ -518,7 +519,7 @@ def profile_input(input_path: str | Path, out_dir: str | Path | None = None, *,
     if not force:
         cached = _cache_hit(dest, fp, cache_key)
         if cached is not None:
-            log(f"[InputParse] 缓存命中 ({dest}), --force 可强制重算")
+            log(f"[InputParse] cache hit ({dest}); use --force to recompute")
             return cached
 
     rows, delim, encoding = read_table(src)
@@ -533,20 +534,20 @@ def profile_input(input_path: str | Path, out_dir: str | Path | None = None, *,
         roles = _manual_roles(overrides, names, name_map, log)
         final_type = overrides["input_type"] or derive_type(roles)
         resolution = "manual"
-        llm_result: dict = {"status": "unavailable", "error": "手动覆盖, 跳过 LLM"}
+        llm_result: dict = {"status": "unavailable", "error": "manual override, LLM skipped"}
     elif data_cols <= 1:
         roles = Roles(gene_col=names[0])
         final_type = "gene_only"
         resolution = "single_column"
-        llm_result = {"status": "unavailable", "error": "单列输入, 跳过 LLM"}
+        llm_result = {"status": "unavailable", "error": "single-column input, LLM skipped"}
     else:
         code_roles = detect_by_code(names, profiles)
         if not code_roles.logfc_col and not code_roles.expr_cols:
             roles = code_roles
             final_type = "gene_only"
             resolution = "no_signal"
-            llm_result = {"status": "unavailable", "error": "多列但无 logFC/表达量信号, 跳过 LLM"}
-            log("[InputParse] 未发现 logFC / 表达量列 → 按纯基因表处理 (零 LLM)")
+            llm_result = {"status": "unavailable", "error": "multiple columns but no logFC/abundance signal, LLM skipped"}
+            log("[InputParse] no logFC / abundance column found -> treating as a pure gene table (zero LLM)")
         else:
             llm_result = (judge_by_llm(
                 src.name, delim, has_header, len(rows) - int(has_header), profiles,
@@ -560,11 +561,11 @@ def profile_input(input_path: str | Path, out_dir: str | Path | None = None, *,
             final_type = derive_type(roles)
 
     if roles.gene_col not in names:
-        raise ValueError(f"基因列 '{roles.gene_col}' 不在表头中: {names}")
+        raise ValueError(f"Gene column '{roles.gene_col}' not in header: {names}")
     if final_type == "de" and not roles.logfc_col:
-        raise ValueError("type=de 需要指定 logFC 列 (--logfc_col)")
+        raise ValueError("type=de requires a logFC column (--logfc_col)")
     if final_type == "expression" and not roles.expr_cols:
-        raise ValueError("type=expression 需要指定表达量列 (--expr_cols)")
+        raise ValueError("type=expression requires abundance columns (--expr_cols)")
 
     dest.mkdir(parents=True, exist_ok=True)
     outputs, stats = extract(rows, has_header, roles, final_type, dest)
@@ -601,34 +602,34 @@ def profile_input(input_path: str | Path, out_dir: str | Path | None = None, *,
     if roles.padj_col:
         role_desc.append(f"padj ← '{roles.padj_col}'")
     if primary_expr := _pick_expr_primary(roles):
-        role_desc.append(f"表达量 ← '{primary_expr}'")
+        role_desc.append(f"abundance <- '{primary_expr}'")
     log(f"[InputParse] {'; '.join(role_desc)}")
-    log(f"[InputParse] 产物: {', '.join(Path(v).name for v in outputs.values())}"
+    log(f"[InputParse] outputs: {', '.join(Path(v).name for v in outputs.values())}"
         f" + input_profile.json ({dest})")
     return manifest
 
 
 def _manual_roles(overrides: dict, names: list[str],
                   name_map: dict[str, ColumnProfile], log: Callable[[str], None]) -> Roles:
-    """手动覆盖: 校验列存在后直接采用; 缺省项回退表头规则。"""
+    """Manual override: adopt directly after validating the columns exist; missing items fall back to header rules."""
     def must(col: str | None, role: str, numeric: bool) -> str | None:
         if col is None:
             return None
         p = name_map.get(_norm(col))
         if p is None:
-            raise ValueError(f"{role} 列 '{col}' 不在表头中: {names}")
+            raise ValueError(f"{role} column '{col}' not in header: {names}")
         if numeric and not p.numeric_ok():
-            raise ValueError(f"{role} 列 '{col}' 数字可解析率过低 ({p.numeric_ratio:.0%})")
+            raise ValueError(f"{role} column '{col}' numeric parse ratio too low ({p.numeric_ratio:.0%})")
         return p.name
 
-    gene_col = must(overrides["gene_col"], "基因", numeric=False) or names[0]
+    gene_col = must(overrides["gene_col"], "gene", numeric=False) or names[0]
     expr_list = ([c.strip() for c in overrides["expr_cols"].split(",") if c.strip()]
                  if overrides["expr_cols"] else None)
     roles = Roles(
         gene_col=gene_col,
         logfc_col=must(overrides["logfc_col"], "logFC", numeric=True),
         padj_col=must(overrides["padj_col"], "padj", numeric=True),
-        expr_cols=[c for c in (must(c, "表达量", numeric=True) for c in (expr_list or [])) if c],
+        expr_cols=[c for c in (must(c, "abundance", numeric=True) for c in (expr_list or [])) if c],
     )
     if not overrides["gene_col"] or not overrides["logfc_col"] and not overrides["expr_cols"]:
         base = detect_by_code(names, list(name_map.values()))
@@ -644,22 +645,22 @@ def _manual_roles(overrides: dict, names: list[str],
 # =========================================================
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="识别输入基因表类型 (gene_only/de/expression) 并拆分提取")
-    parser.add_argument("--input_genes", required=True, help="输入基因 CSV/TSV")
+        description="Identify input gene-table type (gene_only/de/expression) and split/extract")
+    parser.add_argument("--input_genes", required=True, help="input gene CSV/TSV")
     parser.add_argument("--out_dir", default=None,
-                        help="产物目录 (默认 <输入目录>/<文件名>.parsed/)")
+                        help="output directory (default <input dir>/<filename>.parsed/)")
     parser.add_argument("--input_type", choices=["gene_only", "de", "expression"],
-                        default=None, help="手动指定类型 (默认自动判定)")
-    parser.add_argument("--gene_col", default=None, help="手动指定基因列名")
-    parser.add_argument("--logfc_col", default=None, help="手动指定 logFC 列名")
-    parser.add_argument("--padj_col", default=None, help="手动指定 padj/FDR 列名")
+                        default=None, help="manual type (default: auto-detected)")
+    parser.add_argument("--gene_col", default=None, help="manual gene column name")
+    parser.add_argument("--logfc_col", default=None, help="manual logFC column name")
+    parser.add_argument("--padj_col", default=None, help="manual padj/FDR column name")
     parser.add_argument("--expr_cols", default=None,
-                        help="手动指定表达量列名 (逗号分隔)")
-    parser.add_argument("--no_llm", action="store_true", help="关闭 LLM 判断 (仅代码规则)")
-    parser.add_argument("--api_url", default=None, help="覆盖 GLM_BASE_URL")
-    parser.add_argument("--api_key", default=None, help="覆盖 GLM_API_KEY")
-    parser.add_argument("--llm_model", default=None, help="覆盖 GLM_MODEL_NAME")
-    parser.add_argument("--force", action="store_true", help="忽略缓存强制重算")
+                        help="manual abundance column names (comma-separated)")
+    parser.add_argument("--no_llm", action="store_true", help="disable LLM judgment (code rules only)")
+    parser.add_argument("--api_url", default=None, help="override GLM_BASE_URL")
+    parser.add_argument("--api_key", default=None, help="override GLM_API_KEY")
+    parser.add_argument("--llm_model", default=None, help="override GLM_MODEL_NAME")
+    parser.add_argument("--force", action="store_true", help="ignore cache and recompute")
     return parser
 
 
