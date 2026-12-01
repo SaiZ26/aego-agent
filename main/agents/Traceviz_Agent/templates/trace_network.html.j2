@@ -1,0 +1,1634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gene Provenance Network</title>
+<style>
+/* Single light theme: all text black + Arial (per user requirement — black text
+   rules out a dark surface, so the Light/Dark toggle was removed). */
+:root{
+  color-scheme:light;
+  --page:#f9f9f7; --surface:#fcfcfb;
+  --ink:#000000; --ink2:#000000; --muted:#000000;
+  --grid:#e1e0d9; --hairline:rgba(11,11,11,.10);
+  --edge:#808080; --chipbg:#f0efec;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--page); color:var(--ink);
+  font-family:Arial,Helvetica,sans-serif;
+  font-size:14px; display:flex; flex-direction:column;
+}
+header{
+  padding:8px 16px; border-bottom:1px solid var(--grid); background:var(--surface);
+}
+header h1{font-size:15px; margin:0; font-weight:600}
+.filterbar{
+  display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+  padding:7px 16px; border-bottom:1px solid var(--grid); background:var(--surface);
+}
+.filterbar label{font-size:12px; color:var(--ink2)}
+.filterbar select,.filterbar input[type="search"]{
+  background:var(--surface); color:var(--ink); border:1px solid var(--grid);
+  border-radius:6px; padding:4px 8px; font-size:13px;
+}
+.filterbar input[type="search"]{width:170px}
+button{
+  background:var(--surface); color:var(--ink); border:1px solid var(--grid);
+  border-radius:6px; padding:4px 10px; font-size:13px; cursor:pointer;
+}
+button:hover{border-color:var(--muted)}
+button:disabled{cursor:default; opacity:.5}
+.filterbar .msg{font-size:12px; color:#d62728}
+.hint{font-size:12px; color:var(--muted); margin-left:auto}
+#tableViewWrap{display:none; border-bottom:1px solid var(--grid); background:var(--surface); padding:10px 16px; max-height:320px; overflow:auto}
+#tableViewWrap.show{display:block}
+main{flex:1; min-height:0; position:relative}
+#chart{position:absolute; inset:0}
+/* ---- centered floating modal ---- */
+#modalBackdrop{
+  position:fixed; inset:0; background:rgba(0,0,0,.42); display:none;
+  z-index:50; align-items:center; justify-content:center; padding:24px;
+}
+#modalBackdrop.show{display:flex}
+#modal{
+  background:var(--surface); border:1px solid var(--grid); border-radius:10px;
+  width:100%; max-width:780px; max-height:84vh;
+  display:flex; flex-direction:column;
+  box-shadow:0 14px 44px rgba(0,0,0,.28);
+}
+#modalHead{
+  display:flex; align-items:flex-start; justify-content:space-between; gap:12px;
+  padding:12px 18px 8px; border-bottom:1px solid var(--grid);
+}
+#modalTitle{font-size:15px; font-weight:600; min-width:0; word-break:break-word}
+#modalSub{font-size:12px; color:var(--muted); margin-top:2px; word-break:break-all}
+#modalClose{
+  flex:none; font-size:15px; line-height:1; padding:4px 10px; border-radius:6px;
+  background:var(--surface); color:var(--ink2); border:1px solid var(--grid); cursor:pointer;
+}
+#modalClose:hover{color:var(--ink); border-color:var(--muted)}
+#modalBody{overflow-y:auto; padding:12px 18px 28px}
+/* ---- gene overview card (mockup style) ---- */
+#modal.gene-view #modalHead > div:first-child{flex:1;text-align:center}
+#modal.gene-view #modalTitle{font-size:16px;font-weight:700}
+#modal.gene-view #modalSub{color:var(--ink);margin-top:3px}
+.gcard{display:flex;flex-direction:column;gap:16px}
+.rra-line{font-size:13px;line-height:1.55}
+.rra-line b{font-weight:700}
+.rra-note{font-size:12.5px;color:var(--muted);line-height:1.5;margin-top:2px}
+.legrow{display:flex;flex-direction:column;gap:3px;margin-top:10px}
+.leg-label{display:flex;align-items:center;gap:7px;font-size:13px}
+.leg-label .swatch{width:11px;height:11px;border-radius:3px;flex:none}
+.leg-label .lname{font-weight:700}
+.leg-label .lrank{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums}
+.leg-track{height:8px;border-radius:4px;background:#ecebe7;overflow:hidden}
+.leg-fill{height:100%;border-radius:4px}
+.leg-caps{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
+.chip.mini{font-size:11px;padding:0 7px;margin:0 0 0 6px}
+.anno{display:grid;grid-template-columns:170px 1fr;gap:5px 10px;font-size:13px}
+.anno .k{font-weight:700}
+.anno .v{color:var(--ink);word-break:break-word}
+.lit-line{font-size:12.5px;line-height:1.55;color:var(--ink)}
+.lit-head{font-size:13px;font-weight:700;margin-top:6px}
+.mech-head{font-size:13px;font-weight:700}
+.mech-text{font-size:13px;line-height:1.7}
+footer{
+  padding:5px 16px; border-top:1px solid var(--grid); background:var(--surface);
+  font-size:12px; color:var(--muted); display:flex; gap:16px; flex-wrap:wrap;
+}
+section.sec{margin-bottom:14px}
+section.sec > h3{
+  font-size:12px; font-weight:600; color:var(--ink2); letter-spacing:.04em;
+  border-bottom:1px solid var(--grid); padding-bottom:4px; margin:0 0 8px;
+}
+.kv{display:grid; grid-template-columns:150px 1fr; gap:3px 10px; font-size:13px}
+.kv .k{color:var(--muted)}
+.kv .v{color:var(--ink); word-break:break-all}
+.chip{
+  display:inline-block; font-size:12px; padding:1px 9px; margin:2px 3px 2px 0;
+  background:var(--chipbg); border:1px solid var(--hairline); border-radius:10px;
+  color:var(--ink2); word-break:break-all;
+}
+a.chip, button.chip{cursor:pointer; color:var(--ink)}
+a.chip:hover, button.chip:hover{border-color:var(--muted)}
+.badge{
+  display:inline-block; font-size:11px; padding:0 7px; border-radius:9px;
+  border:1px solid var(--hairline); color:var(--ink2); background:var(--chipbg);
+}
+.badge.ok{border-color:#0ca30c; color:#000000}
+.note{font-size:12px; color:var(--muted); line-height:1.6}
+table{border-collapse:collapse; width:100%; font-size:12px}
+th,td{padding:4px 7px; border-bottom:1px solid var(--grid); text-align:left; vertical-align:top}
+th{color:var(--ink2); font-weight:600; white-space:nowrap}
+td.num,th.num{font-variant-numeric:tabular-nums; white-space:nowrap}
+td.click{cursor:pointer; color:var(--ink); font-weight:600}
+td.click:hover{border-bottom:1px solid var(--muted)}
+.scroll-x{overflow-x:auto}
+details{margin:6px 0; font-size:12px; color:var(--ink2)}
+details summary{cursor:pointer; color:var(--muted); padding:2px 0}
+details pre{
+  white-space:pre-wrap; word-break:break-all; margin:4px 0; padding:8px;
+  background:var(--chipbg); border-radius:6px; font-size:12px; color:var(--ink);
+}
+.llm-text{
+  font-size:13px; line-height:1.7; color:var(--ink);
+  background:var(--chipbg); border-left:3px solid var(--muted); border-radius:0 6px 6px 0;
+  padding:8px 10px; margin:4px 0;
+}
+/* ---- popup building blocks (unified style for score / edge / theme / PPI
+     popups; body text uniformly 13px — font size stays consistent across
+     popups per user requirement) ---- */
+.fbox{
+  background:#ffffff; border:1px solid var(--hairline); border-radius:8px;
+  padding:8px 12px; margin:8px 0; font-size:13px; line-height:1.6;
+}
+.pop-head{font-size:13px; font-weight:700; line-height:1.5; margin:6px 0 4px}
+.pop-note{font-size:13px; line-height:1.6; margin:2px 0 4px}
+.divider{border-top:1px dashed var(--grid); margin:14px 0}
+.bar-row{margin:8px 0}
+.bar-label{display:flex; align-items:center; gap:6px; font-size:13px; margin-bottom:3px}
+.bar-label .bval{margin-left:auto; font-weight:700; font-variant-numeric:tabular-nums}
+.bar-track{height:8px; border-radius:4px; background:#ecebe7; overflow:hidden}
+.bar-fill{height:100%; border-radius:4px; background:#2a78d6}
+a.lnk{color:var(--ink); text-decoration:underline dotted; text-underline-offset:2px}
+.ev-list{margin:2px 0 0; padding:0; list-style:none; font-size:13px; line-height:1.8}
+#ppiMini{width:100%; height:300px; margin-top:8px}
+/* ---- audit mode (plan A) ---- */
+sup.prov-l, sup.prov-s{
+  font-size:9px; font-weight:700; padding:0 2px; border-radius:2px; margin-left:2px;
+}
+sup.prov-l{color:#B25C00; background:rgba(230,159,0,.18)}
+sup.prov-s{color:#005A8F; background:rgba(0,114,178,.14)}
+.audit-flags{margin:4px 0}
+.audit-flags .flag{
+  display:inline-block; font-size:11px; padding:1px 8px; margin:2px 4px 2px 0;
+  border:1px solid #D55E00; color:#D55E00; border-radius:9px; background:rgba(213,94,0,.07);
+}
+.audit-ok{font-size:12px; color:var(--muted)}
+.audit-intro{
+  font-size:12.5px; line-height:1.6; color:var(--ink);
+  background:var(--chipbg); border-left:3px solid #CC79A7; border-radius:0 6px 6px 0;
+  padding:8px 10px; margin:0 0 10px;
+}
+.tabs{display:flex; gap:6px; margin:0 0 10px; flex-wrap:wrap}
+.tabs button{padding:3px 12px}
+.tabs button.active{border-color:#CC79A7; font-weight:600}
+.dep-note{font-size:11.5px; color:var(--muted); margin-top:6px; line-height:1.5}
+</style>
+</head>
+<body>
+<header><h1>Gene Provenance Network</h1></header>
+
+<div class="filterbar">
+  <label for="topN">Genes</label>
+  <select id="topN">
+    <option value="10">Top 10</option>
+    <option value="20">Top 20</option>
+    <option value="50">Top 50</option>
+    <option value="-1">All</option>
+    <option value="single">Single gene</option>
+  </select>
+  <label for="search">Search</label>
+  <input type="search" id="search" list="geneList" placeholder="pick a gene" disabled>
+  <button id="btnSearch" title="Search this gene and rebuild the single-gene network" disabled>Enter</button>
+  <span id="searchMsg" class="msg"></span>
+  <datalist id="geneList"></datalist>
+  <button id="btnTable">Data table</button>
+  <label style="font-size:12px;color:var(--ink2);cursor:pointer">
+    <input type="checkbox" id="auditToggle"> Audit mode
+  </label>
+  <button id="auditReportBtn">Audit report</button>
+  <span class="hint">Click a node or a gene–theme link for details &middot; Scroll to zoom &middot; Drag to pan</span>
+</div>
+
+<div id="tableViewWrap"><div class="scroll-x" id="tableView"></div></div>
+
+<main><div id="chart"></div></main>
+
+<div id="modalBackdrop">
+  <div id="modal" role="dialog" aria-modal="true">
+    <div id="modalHead">
+      <div style="min-width:0">
+        <div id="modalTitle"></div>
+        <div id="modalSub"></div>
+      </div>
+      <button id="modalClose" title="Close">&#215;</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<footer><span id="statusMain"></span><span id="statusSel"></span></footer>
+
+<script type="application/json" id="tv-data">{{ DATA_JSON }}</script>
+<script type="application/json" id="tv-prov">{{ PROV_META }}</script>
+<script>{{ ECHARTS_JS }}</script>
+<script>
+'use strict';
+/* ============================ data & palette ============================ */
+const DATA = JSON.parse(document.getElementById('tv-data').textContent);
+const META = DATA.meta, COUNTS = META.counts;
+const CATS = DATA.categories.map(function(c){return c.name;});
+/* Category shapes & colours (user-specified edge/node design):
+   Gene blue circle · Evidence score GREEN TRIANGLE · PPI degree YELLOW DIAMOND ·
+   Theme #E77BA3 SQUARE · GO/KEGG GREEN SQUARE (merged single node) ·
+   Literature GREY SQUARE (per-gene reported-evidence card) ·
+   Mechanism RED TRIANGLE (per-gene mechanism card). Shape encodes the
+   category, colour reinforces it; legend + labels + detail panels + data
+   table remain the secondary encodings. */
+const SYM = ['circle','triangle','diamond','rect','rect','rect','triangle'];
+const PALETTE = ['#2a78d6','#1baf7a','#eda100','#E77BA3','#008300','#9e9e9e','#d62728'];
+const FONT = 'Arial, Helvetica, sans-serif';
+const EDGE_WIDTH = 1.5;   /* uniform width for every edge */
+const EDGE_COLOR = '#808080'; /* uniform color for every edge */
+const EDGE_OPACITY = 0.35; /* lowered so the lines render lighter */
+
+/* ---- audit mode (plan A): colour = information source, shape keeps encoding
+   the node category (the per-category symbols stay untouched). Okabe-Ito subset,
+   checked for deuteranopia/protanopia/tritanopia. ---- */
+const PROV_COLORS = {
+  llm:         '#E69F00',  /* orange */
+  hybrid:      '#CC79A7',  /* violet-red */
+  statistical: '#0072B2',  /* blue */
+  derived:     '#999999'   /* grey */
+};
+const PROV_LABEL = {
+  llm: 'LLM judgement',
+  hybrid: 'LLM scope + statistics',
+  statistical: 'Statistical',
+  derived: 'Derived / config'
+};
+const PROV_ORDER = ['llm', 'hybrid', 'statistical', 'derived'];
+const SUPPORT_STYLE = {
+  corroborated: {type: 'solid',  color: '#0072B2'},
+  weak:         {type: 'dashed', color: '#E69F00'},
+  unsupported:  {type: 'dotted', color: '#D55E00'},
+  unknown:      {type: 'dotted', color: '#BBBBBB'}
+};
+const SUP_MARK = {corroborated: '✓', weak: '~', unsupported: '✗', unknown: '?'};
+let AUDIT_MODE = false;                 /* toggled by the "Audit mode" checkbox */
+const PROV_META = JSON.parse(document.getElementById('tv-prov').textContent);
+const TAINT = PROV_META.taint || {};
+const AUDIT = DATA.audit || null;       /* absent in pre-audit builds */
+
+const nodesById = {};
+DATA.nodes.forEach(function(n){ nodesById[n.id] = n; });
+const themeAggs = {}; /* themeId -> merged gokegg node id */
+DATA.edges.forEach(function(e){
+  if (e.etype !== 'theme_terms') return;
+  themeAggs[e.source.split(':')[1]] = e.target;
+});
+/* (geneId, themeId) -> gene_theme edge (support level for audit marks) */
+const supportByPair = {};
+DATA.edges.forEach(function(e){
+  if (e.etype !== 'gene_theme') return;
+  const gid = e.source.split(':')[1];
+  const tid = e.target.split(':')[1];
+  supportByPair[gid + ' ' + tid] = e;
+});
+/* ============================ state ============================ */
+const state = {
+  topN: [10, 20, 50, -1].indexOf({{ DEFAULT_TOP }}) >= 0 ? {{ DEFAULT_TOP }} : 20,
+  single: false,      /* Single-gene mode: search enabled, one gene's subgraph */
+  singleGene: null,   /* defaults to the top-1 gene until the user searches */
+  selected: null,
+  lastNodes: [],
+  lastLinks: 0
+};
+
+/* ============================ helpers ============================ */
+const $ = function(id){ return document.getElementById(id); };
+function cssVar(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+function f3(v){ return (v == null || isNaN(v)) ? '—' : Number(v).toFixed(3); }
+/* gene display label: prefer the user-provided display_id (top20_gene_symbols.csv);
+   fall back to the raw gene_id when unmapped. gene_id stays the canonical key. */
+function geneLabel(gid){
+  const n = nodesById['gene:' + gid];
+  const disp = n && n.payload && n.payload.display_id;
+  return (disp && disp !== gid) ? disp : gid;
+}
+function fSci(v){ return (v == null || isNaN(v)) ? '—' : Number(v).toExponential(2); }
+function fInt(v){ return (v == null || isNaN(v)) ? '—' : String(Math.round(Number(v))); }
+
+function el(tag, cls, text){
+  const d = document.createElement(tag);
+  if (cls) d.className = cls;
+  if (text != null) d.textContent = text;
+  return d;
+}
+function sec(parent, title){
+  const s = el('section', 'sec');
+  s.appendChild(el('h3', null, title));
+  parent.appendChild(s);
+  return s;
+}
+function kvRow(grid, k, v){
+  grid.appendChild(el('div', 'k', k));
+  grid.appendChild(el('div', 'v', v == null || v === '' ? '—' : String(v)));
+}
+function chip(parent, text, onClick){
+  let c;
+  if (onClick) {
+    c = el('a', 'chip');
+    c.addEventListener('click', function(ev){ ev.preventDefault(); onClick(); });
+  } else {
+    c = el('span', 'chip');
+  }
+  c.textContent = text;
+  parent.appendChild(c);
+  return c;
+}
+/* cell content: string | number | {t, click, num}; header: same + {html} (static
+   trusted markup only, used for the L/S provenance superscripts) */
+function mkTable(parent, headers, rows){
+  const wrap = el('div', 'scroll-x');
+  const t = el('table');
+  const trh = el('tr');
+  headers.forEach(function(h){
+    const th = el('th', h.num ? 'num' : null, h.html ? null : (h.t != null ? h.t : h));
+    if (h.html) th.innerHTML = h.html;
+    trh.appendChild(th);
+  });
+  t.appendChild(trh);
+  rows.forEach(function(row){
+    const tr = el('tr');
+    row.forEach(function(cell){
+      const opt = (cell && typeof cell === 'object') ? cell : {t: cell};
+      const td = el('td', opt.num ? 'num' : (opt.click ? 'click' : null));
+      if (opt.click) {
+        td.addEventListener('click', opt.click);
+        td.style.userSelect = 'none';
+      }
+      td.textContent = (opt.t == null || opt.t === '') ? '—' : String(opt.t);
+      tr.appendChild(td);
+    });
+    t.appendChild(tr);
+  });
+  wrap.appendChild(t);
+  parent.appendChild(wrap);
+  return t;
+}
+
+/* Citation format (user-specified): authors. year. journal. title. doi:xxx.
+   Authors/doi are backfilled at build time via PubMed esummary + the local
+   literature JSON; missing fields are skipped automatically. */
+function fmtCitation(ref){
+  const parts = [];
+  if (ref.authors) parts.push(String(ref.authors).replace(/\.\s*$/, '') + '.');
+  if (ref.year) parts.push(ref.year + '.');
+  if (ref.journal) parts.push(ref.journal + '.');
+  if (ref.title) parts.push(ref.title + (/[.!?]$/.test(ref.title) ? '' : '.'));
+  if (ref.doi) parts.push('doi: ' + ref.doi);
+  return parts.join(' ') || (ref.title || '');
+}
+/* Score row: label (clickable) + right-aligned value + 8px score bar
+   (Evidence score popup style) */
+function barRow(parent, label, val, onClick){
+  const row = el('div', 'bar-row');
+  const lab = el('div', 'bar-label');
+  if (onClick) {
+    const a = el('a', 'lnk', label);
+    a.href = '#';
+    a.addEventListener('click', function(ev){ ev.preventDefault(); onClick(); });
+    lab.appendChild(a);
+  } else {
+    lab.appendChild(el('span', null, label));
+  }
+  lab.appendChild(el('span', 'bval', f3(val)));
+  row.appendChild(lab);
+  const track = el('div', 'bar-track');
+  const fill = el('div', 'bar-fill');
+  fill.style.width = Math.max(0, Math.min(1, Number(val) || 0)) * 100 + '%';
+  track.appendChild(fill);
+  row.appendChild(track);
+  parent.appendChild(row);
+  return row;
+}
+/* view_similarities key -> display name (Relevance section of the Evidence
+   score popup) */
+const VIEW_LABELS = {function: 'Function text similarity', go: 'GO annotation similarity'};
+
+/* ============================ visible subgraph ============================ */
+function visibleGenes(){
+  if (state.single) {
+    const g = state.singleGene || DATA.genes_order[0];
+    return new Set(g ? [g] : []);
+  }
+  return new Set(state.topN < 0 ? DATA.genes_order : DATA.genes_order.slice(0, state.topN));
+}
+function visibleIds(genes){
+  const ids = new Set();
+  genes.forEach(function(g){
+    ids.add('gene:' + g);
+    /* display-layer merge: each gene connects to only the Score + PPI nodes */
+    ids.add('comp:' + g + ':score');
+    ids.add('comp:' + g + ':ppi');
+    /* new link design: genes with an LLM explanation also get lit/mech card
+   nodes (only the top-N LLM genes) */
+    if (nodesById['lit:' + g]) ids.add('lit:' + g);
+    if (nodesById['mech:' + g]) ids.add('mech:' + g);
+    (DATA.gene_themes[g] || []).forEach(function(t){
+      ids.add('theme:' + t);
+      const ag = themeAggs[t];
+      if (ag) ids.add(ag);
+    });
+  });
+  return ids;
+}
+/* Every edge carries the same style: it only encodes the association between
+   its two nodes. Direction (arrow) follows gene → score → theme → GO/KEGG. */
+
+/* ============================ radial layout ============================
+   Genes on the inner ring, component nodes on ring 2 (at their gene's angle),
+   themes on ring 3, GO/KEGG aggregates on the outermost ring. */
+function polar(r, a){ return {x: Math.round(r * Math.cos(a)), y: Math.round(r * Math.sin(a))}; }
+function radialPositions(genes){
+  const pos = {};
+  const arr = DATA.genes_order.filter(function(g){ return genes.has(g); });
+  const n = Math.max(arr.length, 1);
+  const R1 = Math.max(200, arr.length * 30 / (2 * Math.PI));
+  const R2 = R1 + 180;
+  const R3 = R2 + 210;
+  const R4 = R3 + 170;
+  const geneAngle = {};
+  arr.forEach(function(g, i){
+    const a = -Math.PI / 2 + 2 * Math.PI * i / n;
+    geneAngle[g] = a;
+    pos['gene:' + g] = polar(R1, a);
+    pos['comp:' + g + ':score'] = polar(R2, a - 0.16);
+    pos['comp:' + g + ':ppi']   = polar(R2, a + 0.16);
+    /* card nodes (lit left / mech right) sit next to Score/PPI near the gene
+   angle */
+    if (nodesById['lit:' + g])  pos['lit:' + g]  = polar(R2, a - 0.36);
+    if (nodesById['mech:' + g]) pos['mech:' + g] = polar(R2, a + 0.36);
+  });
+  const themes = [];
+  arr.forEach(function(g){
+    (DATA.gene_themes[g] || []).forEach(function(t){ if (themes.indexOf(t) < 0) themes.push(t); });
+  });
+  themes.sort();
+  const m = Math.max(themes.length, 1);
+  const themeAngle = {};
+  themes.forEach(function(t, j){
+    const a = -Math.PI / 2 + 2 * Math.PI * (j + 0.5) / m;
+    themeAngle[t] = a;
+    pos['theme:' + t] = polar(R3, a);
+    const ag = themeAggs[t];
+    if (ag) pos[ag] = polar(R4, a);
+  });
+  return pos;
+}
+
+/* ============================ ECharts ============================ */
+let chart = null;
+function buildOption(){
+  const genes = visibleGenes();
+  const ids = visibleIds(genes);
+  const pos = radialPositions(genes);
+  const nodes = DATA.nodes.filter(function(n){ return ids.has(n.id); }).map(function(n){
+    const p = pos[n.id] || {x: 0, y: 0};
+    /* audit mode: colour yields to information source; shapes keep encoding
+       the category, so both readings coexist. */
+    let color = PALETTE[n.category], borderColor = cssVar('--surface'), borderWidth = 1;
+    if (AUDIT_MODE) {
+      color = PROV_COLORS[n.prov] || '#999999';
+      if (n.category === 0 && typeof n.dep === 'number') {
+        /* gene node: border width encodes the LLM dependency of final_score */
+        borderColor = PROV_COLORS.llm;
+        borderWidth = +(0.5 + 3.5 * n.dep).toFixed(2);
+      }
+      if (n.flag) {   /* theme carrying statistical-grounding flags */
+        borderColor = '#D55E00';
+        borderWidth = 3;
+      }
+    }
+    return {
+      id: n.id, name: n.name, category: n.category,
+      symbolSize: n.symbolSize, symbol: SYM[n.category], value: n.value,
+      x: p.x, y: p.y,
+      label: n.label,
+      itemStyle: {color: color, borderColor: borderColor, borderWidth: borderWidth}
+    };
+  });
+  state.lastNodes = nodes;
+  const links = DATA.edges.filter(function(e){ return ids.has(e.source) && ids.has(e.target); })
+    .map(function(e){
+      /* normal mode: uniform grey, except gene_theme confidence width (1.0–4.0px);
+         card_link edges (mechanism→gene / mechanism→literature / literature→gene)
+         keep the same uniform style — they only state the card association;
+         audit mode: statistical-support style for LLM-asserted gene→theme links,
+         other edges recoloured by provenance and dimmed. */
+      const ls = {width: EDGE_WIDTH, color: EDGE_COLOR, opacity: EDGE_OPACITY, curveness: 0};
+      if (e.etype === 'gene_theme' && e.lineStyle && e.lineStyle.width) {
+        ls.width = e.lineStyle.width;
+      }
+      if (e.etype === 'mechanism' && e.lineStyle) {
+        /* top-N gene interaction edge: evidence edges solid red / rank_boost dashed
+   light grey (set at build time) */
+        Object.keys(e.lineStyle).forEach(function(k){ ls[k] = e.lineStyle[k]; });
+      }
+      if (AUDIT_MODE) {
+        if (e.etype === 'gene_theme') {
+          const s = SUPPORT_STYLE[e.sup] || SUPPORT_STYLE.unknown;
+          ls.type = s.type;
+          ls.color = s.color;
+          ls.opacity = e.flag ? 1.0 : 0.75;
+          if (e.flag) ls.width = Math.max(ls.width, 3);
+        } else {
+          ls.color = PROV_COLORS[e.prov] || '#CCCCCC';
+          ls.opacity = 0.35;
+          if (e.etype === 'mechanism' && e.rb) ls.type = 'dashed';
+        }
+      }
+      const lk = {source: e.source, target: e.target, value: e.value, etype: e.etype,
+                  rel: e.rel, relation: e.relation, tier: e.tier, rb: e.rb, ev: e.ev,
+                  sup: e.sup, flag: e.flag, prov: e.prov, lineStyle: ls};
+      if (e.symbol) lk.symbol = e.symbol;   /* mechanism interaction edges are undirected: no arrows on either end */
+      return lk;
+    });
+  state.lastLinks = links.length;
+  return {
+    backgroundColor: 'transparent',
+    legend: {
+      /* legend markers use the same symbol shape as the nodes themselves;
+         audit mode swaps the key from node category to information source */
+      data: AUDIT_MODE
+        ? PROV_ORDER.map(function(p){ return {name: PROV_LABEL[p], icon: 'circle',
+            itemStyle: {color: PROV_COLORS[p]}}; })
+        : CATS.map(function(name, i){ return {name: name, icon: SYM[i]}; }),
+      bottom: 6,
+      textStyle: {color: cssVar('--ink2'), fontSize: 12, fontFamily: FONT},
+      inactiveColor: '#b0b0b0'
+    },
+    tooltip: {
+      trigger: 'item',
+      backgroundColor: cssVar('--surface'),
+      borderColor: cssVar('--grid'),
+      textStyle: {color: cssVar('--ink'), fontSize: 12, fontFamily: FONT},
+      formatter: tooltipFmt,
+      /* Hover tooltip: for gene nodes the tooltip always appears to the left of
+         the cursor (other nodes/edges keep the right-side adaptive default).
+         Unrelated: the detail panel after a node click is a centered modal. */
+      position: tooltipPosition
+    },
+    series: [{
+      type: 'graph', layout: 'none', roam: true, draggable: true,
+      categories: DATA.categories.map(function(c, i){
+        return {name: c.name, itemStyle: {color: PALETTE[i]}};
+      }),
+      data: nodes, links: links,
+      edgeSymbol: ['none', 'arrow'],   /* directed: gene → score → theme → GO/KEGG */
+      edgeSymbolSize: 8,
+      emphasis: {focus: 'adjacency', scale: 1.12,
+                 label: {show: true, fontSize: 12, fontFamily: FONT},
+                 lineStyle: {width: EDGE_WIDTH}},
+      label: {color: cssVar('--muted'), fontSize: 11, position: 'right', fontFamily: FONT},
+      labelLayout: {hideOverlap: true},
+      itemStyle: {borderColor: cssVar('--surface'), borderWidth: 1},
+      lineStyle: {color: EDGE_COLOR, width: EDGE_WIDTH, opacity: EDGE_OPACITY},
+      scaleLimit: {min: 0.15, max: 8},
+      cursor: 'pointer'
+    }]
+  };
+}
+/* Hover tooltip positioning: gene nodes anchor at a fixed gap
+   (LEFT_CURSOR_GAP px) to the left of the cursor; other nodes/edges keep the
+   default right-side adaptive position. Affects hover tooltips only, not the
+   centered detail modal. */
+const LEFT_CURSOR_GAP = 14;
+function tooltipPosition(pos, params, dom, rect, size){
+  if (params && params.dataType === 'node') {
+    const n = nodesById[params.data && params.data.id];
+    if (n && n.category === 0) {   /* Gene category: place the tip left of the cursor */
+      const contentW = (size && size.contentSize) ? size.contentSize[0] : 0;
+      const viewW = (size && size.viewSize) ? size.viewSize[0]
+                  : (document.documentElement.clientWidth || 0);
+      let x = pos[0] - LEFT_CURSOR_GAP - contentW;   /* left edge flush against the cursor's left side */
+      if (x < 0) x = 0;                              /* clamp to the left edge when it would overflow */
+      return [x, pos[1]];
+    }
+  }
+  return [pos[0] + 12, pos[1] + 12];   /* default: right-side adaptive */
+}
+
+function tooltipFmt(p){
+  if (p.dataType === 'edge') {
+    /* edges only state the association between the two nodes; card links name
+       the card relation; in audit mode the LLM-asserted gene→theme links
+       additionally show their support level */
+    const s = nodesById[p.data.source], t = nodesById[p.data.target];
+    let out = esc(s ? s.name : p.data.source) + ' → ' + esc(t ? t.name : p.data.target);
+    if (p.data.etype === 'card_link' && p.data.rel) {
+      out += '<br/>' + esc(p.data.rel);
+    }
+    if (p.data.etype === 'mechanism') {
+      /* top-N gene interaction edge: relation/tier/evidence types; rank_boost
+   notes zero evidence */
+      out += '<br/>' + esc(p.data.relation || 'undirected') + ' · ' + esc(p.data.tier || '—');
+      if (p.data.ev && p.data.ev.length) {
+        out += '<br/>evidence: ' + esc(p.data.ev.join(', '));
+      }
+      if (p.data.rb) {
+        out += '<br/><i>rank-boost edge (no evidence; keeps top genes central)</i>';
+      }
+    }
+    if (p.data.etype === 'gene_theme') {
+      out += '<br/>confidence ' + f3(p.data.value) + ' · click the link for mapping details';
+      if (AUDIT_MODE && p.data.sup) {
+        out += '<br/>support: ' + esc(p.data.sup)
+             + (p.data.flag ? ' · <b style="color:#D55E00">flagged (no enrichment hit)</b>' : '');
+      }
+    }
+    return out;
+  }
+  const n = nodesById[p.data.id];
+  if (!n) return esc(p.name);
+  const pl = n.payload || {};
+  let line = '';
+  if (n.category === 0) line = 'RRA rank #' + pl.rank + ' · final ' + f3(pl.final_score);
+  else if (n.category === 1) {   /* Score = relevance + theme_evidence (merged node) */
+    const a = pl.analysis || {};
+    line = 'relevance ' + f3(a.gene_relevance && a.gene_relevance.score)
+         + ' · theme_evidence ' + f3(a.theme_evidence && a.theme_evidence.score);
+  }
+  else if (n.category === 2) line = 'degree ' + (pl.degree != null ? fInt(pl.degree) : f3(pl.score));
+  else if (n.category === 3) line = 'weight ' + f3(pl.weight) + ' · ' + fInt(pl.gene_count) + ' genes';
+  else if (n.category === 4) line = fInt(pl.go && pl.go.count) + ' GO · ' + fInt(pl.kegg && pl.kegg.count) + ' KEGG';
+  else if (n.category === 5) line = (pl.display_id || pl.gene_id) + ' · reported evidence';
+  else if (n.category === 6) line = (pl.display_id || pl.gene_id) + ' · mechanism inference';
+  return '<b>' + esc(p.name) + '</b><br/>' + esc(CATS[n.category]) + '<br/>' + esc(line);
+}
+function refreshChart(){
+  if (!chart) return;
+  chart.setOption(buildOption(), {notMerge: true});
+  updateStatus();
+}
+function highlightNode(id){
+  if (!chart) return;
+  chart.dispatchAction({type: 'downplay', seriesIndex: 0});
+  const idx = state.lastNodes.findIndex(function(n){ return n.id === id; });
+  if (idx >= 0) chart.dispatchAction({type: 'highlight', seriesIndex: 0, dataIndex: idx});
+}
+
+/* ============================ detail modal ============================ */
+const modalBody = $('modalBody');
+function openModal(id){
+  killPpiChart();   /* destroy the mini PPI network together with the popup content (no dangling
+   instance) */
+  const n = nodesById[id];
+  $('modalTitle').textContent = n.name;
+  /* component-node modals show no sub line (title already names the part) */
+  $('modalSub').textContent = id.indexOf('comp:') === 0 ? '' : CATS[n.category] + ' · ' + id;
+  /* gene / literature / mechanism card modals use the mockup overview layout
+     (centered title) */
+  $('modal').classList.toggle('gene-view',
+    id.indexOf('gene:') === 0 || id.indexOf('lit:') === 0 || id.indexOf('mech:') === 0);
+  modalBody.innerHTML = '';
+  $('modalBackdrop').classList.add('show');
+}
+function closeModal(){
+  killPpiChart();
+  $('modalBackdrop').classList.remove('show');
+  state.selected = null;
+  updateStatus();
+}
+/* most-significant enriched GO/KEGG term for a gene: "GO:0006950 response to stress (padj=7.23e-11)" */
+function bestTerm(t){
+  if (!t || !t.term_id) return '—';
+  return t.term_id + ' ' + (t.name || '') + (t.p_adjusted != null ? ' (padj=' + fSci(t.p_adjusted) + ')' : '');
+}
+
+/* Six kinds of gene information (GO term / KEGG term / protein function /
+   domains / family / subcellular location) — taken from the gene node
+   payload (annotations + most-significant enriched terms); entries without
+   content are simply not shown (no empty labels). */
+function geneEvidenceRows(gp){
+  const pr = (gp && gp.profiler) || {};
+  const rows = [];
+  const go = bestTerm(gp.go_best);
+  if (go !== '—') rows.push(['GO term', go]);
+  const kegg = gp.kegg_best ? bestTerm(gp.kegg_best)
+                            : ((pr.kegg_pathway || []).join('; ') || null);
+  if (kegg && kegg !== '—') rows.push(['KEGG term', kegg]);
+  if (gp.function) rows.push(['Protein function', gp.function]);
+  if ((pr.domains || []).length) rows.push(['Protein domains', pr.domains.join('; ')]);
+  if ((pr.family || []).length) rows.push(['Protein family', pr.family.join('; ')]);
+  if ((pr.subcellular_location || []).length) {
+    rows.push(['Subcellular location', pr.subcellular_location.join('; ')]);
+  }
+  return rows;
+}
+/* Render the six gene-information kinds: numbered=true uses the "(n) label;"
+   form (Gene-theme Evidence list), otherwise plain label rows (the ▲ list of
+   the Evidence score popup). */
+function evidenceAnno(parent, gp, numbered){
+  const rows = geneEvidenceRows(gp);
+  if (!rows.length) {
+    parent.appendChild(el('div', 'pop-note',
+      'No GO/KEGG term, protein function, domains, family or subcellular-location annotation is available for this gene.'));
+    return;
+  }
+  const anno = el('div', 'anno');
+  rows.forEach(function(r, i){
+    anno.appendChild(el('div', 'k', numbered
+      ? '(' + (i + 1) + ') ' + r[0] + (i < rows.length - 1 ? ';' : '')
+      : r[0]));
+    anno.appendChild(el('div', 'v', r[1]));
+  });
+  parent.appendChild(anno);
+}
+
+/* ---- gene overview card helpers (mockup style) ---- */
+const LEG_META = {
+  evidence:   {name: 'Evidence score',                color: '#4a7fb5',
+               metric: function(raw){ return raw == null ? '—' : Number(raw).toFixed(3) + ' score'; }},
+  network:    {name: 'PPI network degree',            color: '#5b8c4a',
+               metric: function(raw){ return raw == null ? '—' : Math.round(Number(raw)) + ' partners'; }},
+  expression: {name: 'Expression (log2 fold change)', color: '#d9776f',
+               metric: function(raw){ return raw == null ? '—' : Number(raw).toFixed(2) + ' log2FC'; }}
+};
+function fmtRank(v){
+  return (v == null || isNaN(v) || Number(v) <= 0) ? '—'
+       : '#' + Math.round(Number(v)).toLocaleString('en-US');
+}
+function fmtPct(p){
+  if (p == null || isNaN(p)) return null;
+  return p >= 10 ? Math.round(p) + '%' : (p >= 1 ? p.toFixed(1) + '%' : p.toFixed(2) + '%');
+}
+function fmtP(v){
+  if (v == null || isNaN(v)) return '—';
+  v = Number(v);
+  if (v > 0 && v < 0.001) return v.toExponential(1);   /* 1.1e-4 style (mockup) */
+  if (v >= 0.01) return v.toFixed(3);
+  return v.toPrecision(2);
+}
+/* one RRA leg row: colour swatch + bold label (+ no data / not used chip) +
+   right-aligned rank, 8px score bar, "top X% of N" + raw metric caption */
+function legBar(parent, leg, nTotal){
+  const meta = LEG_META[leg.leg] || {name: leg.leg, color: '#999999',
+                                     metric: function(){ return '—'; }};
+  const row = el('div', 'legrow');
+  const label = el('div', 'leg-label');
+  const sw = el('span', 'swatch');
+  sw.style.background = meta.color;
+  label.appendChild(sw);
+  label.appendChild(el('span', 'lname', meta.name));
+  if (!leg.available) label.appendChild(el('span', 'chip mini', 'no data'));
+  else if (!leg.used) label.appendChild(el('span', 'chip mini', 'not used'));
+  label.appendChild(el('span', 'lrank', fmtRank(leg.rank)));
+  row.appendChild(label);
+  const track = el('div', 'leg-track');
+  const fill = el('div', 'leg-fill');
+  fill.style.background = meta.color;
+  if (leg.available && leg.rank && nTotal) {
+    fill.style.width = Math.max(1.5, (1 - leg.rank / nTotal) * 100).toFixed(2) + '%';
+  } else {
+    fill.style.width = '0%';
+    fill.style.opacity = '0.25';
+  }
+  track.appendChild(fill);
+  row.appendChild(track);
+  const pct = (leg.available && leg.rank && nTotal) ? fmtPct(leg.rank / nTotal * 100) : null;
+  const caps = el('div', 'leg-caps');
+  caps.appendChild(el('span', null, pct != null
+    ? 'top ' + pct + ' of ' + Number(nTotal).toLocaleString('en-US')
+    : 'no ranking data'));
+  caps.appendChild(el('span', null, meta.metric(leg.raw)));
+  row.appendChild(caps);
+  parent.appendChild(row);
+  return row;
+}
+
+/* Everything from the gene card's "Top-confidence theme row" downwards
+   (annotation rows + literature rows + mechanism inference). With
+   includeTopTheme=false it starts at the function-annotation row — the form
+   used by the mechanism node popup. */
+function geneLowerCard(card, pl, includeTopTheme){
+  const llm = pl.llm || {};
+  const pr = pl.profiler || {};
+
+  /* ---- gene annotations (bold-label rows; "—" when empty) ---- */
+  const anno = el('div', 'anno');
+  card.appendChild(anno);
+  function annoRow(k, v){
+    anno.appendChild(el('div', 'k', k));
+    anno.appendChild(el('div', 'v', (v == null || v === '') ? '—' : String(v)));
+  }
+  if (includeTopTheme) {
+    annoRow('Top-confidence theme', pl.top_conf_theme_id
+      ? pl.top_conf_theme_id + (pl.top_conf_theme_name ? ' ' + pl.top_conf_theme_name : '') +
+        (pl.top_conf_theme_confidence != null ? ' (Confidence=' + Number(pl.top_conf_theme_confidence).toFixed(2) + ')' : '')
+      : null);
+  }
+  annoRow('Gene function annotation',
+    llm.function_annotation || pl.function || (pr.domains || []).join('; ') || null);
+  annoRow('GO term', bestTerm(pl.go_best));
+  annoRow('KEGG term', pl.kegg_best ? bestTerm(pl.kegg_best)
+                                    : ((pr.kegg_pathway || []).join('; ') || null));
+  if ((pl.partners || []).length) {
+    annoRow('PPI network', 'exhibits significant PPI associations with genes ' +
+      pl.partners.map(function(p){
+        return (p.display && p.display !== p.gene ? p.display : p.gene) +
+               ' (' + Number(p.score).toFixed(4) + ')';
+      }).join(', '));
+  }
+  if (llm.reported_evidence) annoRow('Reported evidence', llm.reported_evidence);
+
+  /* literature lines: only the references actually cited in Reported evidence /
+     mechanism inference (build-time filter + renumbering); entries are verbatim
+     from the retrieval data, in the user-specified citation format
+     (authors. year. journal. title. doi) */
+  if ((llm.literature || []).length) {
+    card.appendChild(el('div', 'lit-head', 'References'));
+    (llm.literature || []).forEach(function(ref){
+      card.appendChild(el('div', 'lit-line', '[' + ref.ref + '] ' + fmtCitation(ref)));
+    });
+  }
+
+  /* ---- final block: LLM mechanism inference (one concise sentence) ---- */
+  const mechBox = el('div');
+  card.appendChild(mechBox);
+  if (llm.mechanism_inference) {
+    mechBox.appendChild(el('div', 'mech-head', 'Mechanism inference by LLM:'));
+    mechBox.appendChild(el('div', 'mech-text', llm.mechanism_inference));
+  } else {
+    mechBox.appendChild(el('div', 'note', META.llm_genes
+      ? '(LLM mechanism inference is generated for the top ' + META.llm_genes + ' genes only)'
+      : '(not generated: built with --no-llm)'));
+  }
+}
+
+function renderGene(id){
+  const pl = nodesById[id].payload;
+  /* mockup header: centered "Overview of <gene_id>" + display name subline */
+  $('modalTitle').textContent = 'Overview of ' + pl.gene_id;
+  $('modalSub').textContent = pl.display_id || '';
+
+  const card = el('div', 'gcard');
+  modalBody.appendChild(card);
+
+  /* ---- RRA block: bold rank headline + static explainer + three leg bars ---- */
+  const rraBox = el('div');
+  card.appendChild(rraBox);
+  if (pl.rra && pl.rra.n_total) {
+    const head = el('div', 'rra-line');
+    head.appendChild(el('b', null,
+      'RRA (Robust Rank Aggregation) rank: ' + fmtRank(pl.rra_rank) +
+      ' (RRA p = ' + fmtP(pl.rra.p) + ')'));
+    rraBox.appendChild(head);
+    rraBox.appendChild(el('div', 'rra-note',
+      'RRA combines three independent rankings, encompassing the rankings based on ' +
+      'Evidence, PPI support, and Expression (log2 fold change).'));
+    (pl.rra.legs || []).forEach(function(leg){ legBar(rraBox, leg, pl.rra.n_total); });
+  } else {
+    rraBox.appendChild(el('div', 'note', 'RRA ranking not available for this gene.'));
+  }
+
+  geneLowerCard(card, pl, true);
+}
+
+/* Literature node (grey square) popup: shows the gene card's Reported
+   evidence content */
+function renderLit(id){
+  const pl = nodesById[id].payload;
+  const gp = nodesById['gene:' + pl.gene_id].payload;
+  const llm = gp.llm || {};
+  $('modalTitle').textContent = 'Literature · ' + (gp.display_id || gp.gene_id);
+  $('modalSub').textContent = 'reported evidence card';
+
+  const card = el('div', 'gcard');
+  modalBody.appendChild(card);
+  const anno = el('div', 'anno');
+  card.appendChild(anno);
+  function annoRow(k, v){
+    anno.appendChild(el('div', 'k', k));
+    anno.appendChild(el('div', 'v', (v == null || v === '') ? '—' : String(v)));
+  }
+  annoRow('Gene', gp.display_id || gp.gene_id);
+  annoRow('Reported evidence', llm.reported_evidence || null);
+  if ((llm.literature || []).length) {
+    card.appendChild(el('div', 'lit-head', 'References'));
+    (llm.literature || []).forEach(function(ref){
+      card.appendChild(el('div', 'lit-line', '[' + ref.ref + '] ' + fmtCitation(ref)));
+    });
+  }
+  if (!llm.reported_evidence && !(llm.literature || []).length) {
+    card.appendChild(el('div', 'note',
+      'No reported evidence or reference was kept for this gene.'));
+  }
+}
+
+/* Mechanism node (red triangle) popup: the gene card content below the
+   top-confidence theme */
+function renderMech(id){
+  const pl = nodesById[id].payload;
+  const gp = nodesById['gene:' + pl.gene_id].payload;
+  $('modalTitle').textContent = 'Mechanism · ' + (gp.display_id || gp.gene_id);
+  $('modalSub').textContent = 'gene card below the top-confidence theme';
+
+  const card = el('div', 'gcard');
+  modalBody.appendChild(card);
+  geneLowerCard(card, gp, false);
+}
+
+/* Evidence score popup (mockup style): header formula box + ▲ gene
+   information list + Relevance to the phenotype (per-view similarity bars +
+   formula box) + Theme score from N theme links (per-theme ✓ score rows +
+   formula box). Body text uniformly 13px. */
+function renderScore(id){
+  const pl = nodesById[id].payload;
+  const gid = pl.gene_id;
+  const a = pl.analysis || {};
+  const gr = pl.gene_relevance || {};
+  const fw = pl.fusion_weights || {};
+  const wR = fw.gene_relevance != null ? fw.gene_relevance : 0.5;
+  const wT = fw.theme_evidence != null ? fw.theme_evidence : 0.5;
+  const vs = gr.view_similarities || {};
+  const rows = pl.terms || [];
+  const evA = a.theme_evidence || {};
+
+  /* header formula box */
+  const box = el('div', 'fbox');
+  box.appendChild(el('div', null,
+    'evidence score = ' + Number(wR) + ' × relevance + ' + Number(wT) + ' × theme'));
+  const scoreLine = el('div');
+  scoreLine.appendChild(el('b', null, 'score = ' + f3(a.final_score)));
+  box.appendChild(scoreLine);
+  modalBody.appendChild(box);
+
+  /* ▲ gene information list: the evidence types entering the gene–target
+     trait relevance assessment — shows the gene's actual annotations
+     (GO/KEGG/function/domains/family/subcellular location); entries without
+     content are not shown */
+  const triHead = el('div', 'pop-head');
+  const tri = el('span', null, '▲ ');
+  tri.style.color = PALETTE[1];
+  triHead.appendChild(tri);
+  triHead.appendChild(document.createTextNode(
+    'Gene information for evaluating gene–target trait relevance:'));
+  modalBody.appendChild(triHead);
+  const gnode = nodesById['gene:' + gid];
+  evidenceAnno(modalBody, (gnode && gnode.payload) || {}, false);
+
+  /* Relevance to the phenotype: per-view similarity bars + formula box */
+  modalBody.appendChild(el('div', 'pop-head', 'Relevance to the phenotype'));
+  Object.keys(vs).forEach(function(k){
+    barRow(modalBody, VIEW_LABELS[k] ||
+      (k.charAt(0).toUpperCase() + k.slice(1) + ' similarity'), vs[k]);
+  });
+  const relBox = el('div', 'fbox');
+  relBox.appendChild(el('div', null, 'relevance = mean ' + f3(gr.mean_similarity) +
+    ' × coverage ' + (gr.evidence_coefficient != null
+      ? Number(gr.evidence_coefficient).toFixed(2) : '—') +
+    ' = ' + f3(gr.score)));
+  modalBody.appendChild(relBox);
+
+  modalBody.appendChild(el('div', 'divider'));
+
+  /* Theme score from N theme links: per-theme ✓ score rows
+   (theme_confidence_score) + formula box */
+  modalBody.appendChild(el('div', 'pop-head',
+    'Theme score from ' + rows.length + ' theme links'));
+  const tcs = rows.map(function(r){ return r.theme_confidence_score; });
+  rows.forEach(function(r){
+    const e = AUDIT_MODE ? supportByPair[gid + ' ' + r.theme_id] : null;
+    barRow(modalBody,
+      '✓ ' + (r.theme_name || r.theme_id) + (e ? '  ' + (SUP_MARK[e.sup] || '?') : ''),
+      r.theme_confidence_score,
+      function(){ showNode('theme:' + r.theme_id); });
+  });
+  const strongest = tcs.length ? Math.max.apply(null, tcs) : null;
+  const average = tcs.length
+    ? tcs.reduce(function(s, v){ return s + v; }, 0) / tcs.length : null;
+  const themeBox = el('div', 'fbox');
+  themeBox.appendChild(el('div', null, 'theme score = 0.7 × strongest ' + f3(strongest) +
+    ' + 0.30 × average ' + f3(average) + ' = ' + f3(evA.score)));
+  modalBody.appendChild(themeBox);
+}
+
+/* PPI degree popup: Degree of <gene> = the RRA network-leg connectivity
+   score, plus a mini PPI network centred on the gene (the centre node shows
+   the gene id; partners are drawn as plain nodes). */
+let ppiChart = null;
+function killPpiChart(){
+  if (ppiChart) { try { ppiChart.dispose(); } catch (e) {} ppiChart = null; }
+}
+function renderPpi(id){
+  const pl = nodesById[id].payload;
+  const lab = geneLabel(pl.gene_id);
+  $('modalTitle').textContent = 'PPI degree';
+  $('modalSub').textContent = '';
+
+  modalBody.appendChild(el('div', 'pop-head',
+    'Degree of ' + lab + ' = ' + (pl.degree != null ? fInt(pl.degree) : '—')));
+  modalBody.appendChild(el('div', 'pop-note',
+    'PPI connectivity degree of this gene — the network leg (rank_network) of the RRA ranking.'
+    + (pl.score != null ? ' ppi_support ' + f3(pl.score) + '.' : '')));
+
+  const partners = pl.partners || [];
+  if (!partners.length) {
+    modalBody.appendChild(el('div', 'note', 'No PPI partners found for this gene.'));
+    return;
+  }
+  const mini = el('div');
+  mini.id = 'ppiMini';
+  modalBody.appendChild(mini);
+  /* partners on a circle around the centre gene; only the centre node is
+   labelled */
+  const R = 120;
+  const data = [{
+    name: lab, x: 0, y: 0, symbolSize: 46, symbol: 'circle',
+    itemStyle: {color: PALETTE[0]},
+    label: {show: true, fontSize: 12, fontFamily: FONT, color: '#000000', position: 'inside'}
+  }];
+  const links = [];
+  partners.forEach(function(p, i){
+    const ang = -Math.PI / 2 + 2 * Math.PI * i / partners.length;
+    data.push({
+      name: geneLabel(p.gene), x: Math.round(R * Math.cos(ang)), y: Math.round(R * Math.sin(ang)),
+      symbolSize: 20, symbol: 'circle',
+      itemStyle: {color: PALETTE[2]},
+      label: {show: false}
+    });
+    links.push({source: 0, target: i + 1});
+  });
+  ppiChart = echarts.init(mini, null, {renderer: 'canvas'});
+  ppiChart.setOption({
+    backgroundColor: 'transparent',
+    tooltip: {show: true, confine: true,
+      textStyle: {color: cssVar('--ink'), fontSize: 12, fontFamily: FONT}},
+    series: [{
+      type: 'graph', layout: 'none', roam: true, data: data, links: links,
+      edgeSymbol: ['none', 'none'],
+      lineStyle: {color: EDGE_COLOR, width: EDGE_WIDTH, opacity: 0.5},
+      label: {show: false},
+      emphasis: {focus: 'adjacency', scale: 1.1},
+      scaleLimit: {min: 0.5, max: 4}
+    }]
+  });
+}
+
+/* statistical-grounding audit section of a theme modal (plan A) */
+function themeAuditSection(parent, a){
+  if (!a) return;
+  const s = sec(parent, 'Statistical grounding');
+  if (a.flags && a.flags.length) {
+    const w = el('div', 'audit-flags');
+    a.flags.forEach(function(f){ w.appendChild(el('span', 'flag', f)); });
+    s.appendChild(w);
+  } else {
+    s.appendChild(el('div', 'audit-ok', 'no statistical-grounding flags'));
+  }
+  const g = el('div', 'kv');
+  kvRow(g, 'terms', a.n_terms);
+  kvRow(g, 'significant', a.n_sig + ' (' + Math.round((a.sig_ratio || 0) * 100) + '%)');
+  kvRow(g, 'rescued', a.n_rescued + ' (' + Math.round((a.rescued_ratio || 0) * 100) + '%)');
+  kvRow(g, 'semantic similarity', a.semantic_similarity == null ? '—' : a.semantic_similarity.toFixed(3));
+  const cg = el('div', 'k', null);
+  cg.innerHTML = 'theme confidence <sup class="prov-l">L</sup>';
+  g.appendChild(cg);
+  g.appendChild(el('div', 'v', a.theme_confidence == null ? '—' : a.theme_confidence.toFixed(3)));
+  s.appendChild(g);
+}
+
+/* Theme popup (mockup style): theme name + term-count line + GO/KEGG terms
+   (only terms mapped in this analysis) + one-sentence LLM summary + the
+   table of mapped member genes. */
+function renderTheme(id){
+  const pl = nodesById[id].payload;
+  const ag = themeAggs[pl.theme_id];
+  const gk = (ag && nodesById[ag] && nodesById[ag].payload) || {};
+  const goN = (gk.go && gk.go.count) || 0;
+  const keggN = (gk.kegg && gk.kegg.count) || 0;
+
+  $('modalTitle').textContent = 'Theme: ' + (pl.name_en || pl.theme_id);
+  $('modalSub').textContent = pl.theme_id;
+
+  /* term-count line */
+  modalBody.appendChild(el('div', 'pop-head',
+    'Generation: Based on GO terms (' + goN + ') and KEGG terms (' + keggN + ')'));
+
+  /* GO/KEGG terms list: chips show term_id, hover reveals the name, click
+   opens the gokegg node details */
+  function termChips(label, group){
+    modalBody.appendChild(el('div', 'pop-head', label));
+    const wrap = el('div');
+    const terms = (group && group.terms) || [];
+    if (!terms.length) wrap.appendChild(el('span', 'note', '—'));
+    terms.forEach(function(t){
+      const c = chip(wrap, t.term_id, ag ? function(){ showNode(ag); } : null);
+      if (t.name) c.title = t.name;
+    });
+    modalBody.appendChild(wrap);
+  }
+  termChips('GO terms:', gk.go);
+  termChips('KEGG terms:', gk.kegg);
+
+  /* LLM interpretation (GLM): one-sentence summary + Core terms */
+  const s3 = el('div');
+  s3.appendChild(el('div', 'pop-head', 'LLM interpretation (GLM)'));
+  if (pl.llm && pl.llm.theme_explanation) {
+    s3.appendChild(el('div', 'llm-text', pl.llm.theme_explanation));
+    if (Array.isArray(pl.llm.core_terms) && pl.llm.core_terms.length) {
+      const w = el('div');
+      w.appendChild(el('span', 'note', 'Core terms: '));
+      pl.llm.core_terms.forEach(function(tid){
+        chip(w, tid, ag ? function(){ showNode(ag); } : null);
+      });
+      s3.appendChild(w);
+    }
+  } else {
+    s3.appendChild(el('div', 'note',
+      '(not generated: built with --no-llm, or the LLM call failed and fell back)'));
+  }
+  modalBody.appendChild(s3);
+
+  /* genes mapped in this theme */
+  const members = pl.member_genes || [];
+  const s4 = el('div');
+  s4.appendChild(el('div', 'pop-head', 'Member genes (' + members.length + ')'));
+  mkTable(s4,
+    [{t:'Rank',num:true},{t:'Gene'},{t:'final',num:true},{t:'confidence',num:true}],
+    members.map(function(m){
+      return [
+        m.in_ranking ? {t: '#' + m.rank, num: true} : {t: 'unranked', num: true},
+        {t: m.display_id || m.gene_id, click: function(){ showNode('gene:' + m.gene_id); }},
+        {t: f3(m.final_score), num: true},
+        {t: f3(m.confidence), num: true}
+      ];
+    })
+  );
+  modalBody.appendChild(s4);
+
+  /* audit info is only shown additionally in Audit mode (the normal popup
+   content matches the mockup) */
+  if (AUDIT_MODE) themeAuditSection(modalBody, pl.audit);
+}
+
+/* GO/KEGG merged node (green square) popup: detail tables of the former
+   go:/kegg: nodes combined into one. */
+function renderGokegg(id){
+  const pl = nodesById[id].payload;
+  $('modalTitle').textContent = pl.theme_id + ' GO/KEGG terms';
+  $('modalSub').textContent = pl.theme_name || '';
+
+  /* ---- GO term details ---- */
+  const s1 = sec(modalBody, 'GO terms (' + (pl.go ? pl.go.count : 0) + ')');
+  mkTable(s1,
+    [{t:'ID'},{t:'Name'},{t:'source'},
+     {html:'p_value<sup class="prov-s">S</sup>',num:true},
+     {html:'p_adjusted<sup class="prov-s">S</sup>',num:true},
+     {html:'term_size<sup class="prov-s">S</sup>',num:true},
+     {t:'intersect',num:true},{t:'n_gene',num:true},{t:'rescued'}],
+    ((pl.go && pl.go.terms) || []).map(function(t){
+      return [
+        t.term_id,
+        t.name,
+        t.source || '—',
+        {t: fSci(t.p_value), num: true},
+        {t: fSci(t.p_adjusted), num: true},
+        {t: fInt(t.term_size), num: true},
+        {t: fInt(t.intersection_size), num: true},
+        {t: fInt(t.n_gene), num: true},
+        t.rescued ? {t: '✓ rescued'} : {t: '—'}
+      ];
+    })
+  );
+  const d = el('details');
+  d.appendChild(el('summary', null, 'Gene list per term'));
+  ((pl.go && pl.go.terms) || []).forEach(function(t){
+    const row = el('div');
+    row.appendChild(el('b', null, t.term_id + ' (' + (t.genes || []).length + '): '));
+    row.appendChild(el('span', 'note', (t.genes || []).join(' / ')));
+    d.appendChild(row);
+  });
+  s1.appendChild(d);
+
+  /* ---- KEGG term details ---- */
+  const s2 = sec(modalBody, 'KEGG terms (' + (pl.kegg ? pl.kegg.count : 0) + ')');
+  if (pl.kegg && pl.kegg.count) {
+    const tbl = mkTable(s2,
+      [{t:'ID'},{t:'Name'},
+       {html:'p_value<sup class="prov-s">S</sup>',num:true},
+       {html:'p_adjusted<sup class="prov-s">S</sup>',num:true},
+       {html:'term_size<sup class="prov-s">S</sup>',num:true},
+       {t:'intersect',num:true},{t:'genes in theme',num:true},
+       {html:'provenance'}],
+      (pl.kegg.terms || []).map(function(t){
+        return [
+          t.term_id,
+          t.name,
+          {t: fSci(t.p_value), num: true},
+          {t: fSci(t.p_adjusted), num: true},
+          {t: fInt(t.term_size), num: true},
+          {t: fInt(t.intersection_size), num: true},
+          {t: fInt(t.n_gene_in_theme), num: true},
+          t.anchor ? {t: '⚓ anchor (L)'} : {t: 'enrichment (S)'}
+        ];
+      })
+    );
+    /* anchor rows (LLM-chosen via Thememiner) get a light orange wash */
+    (pl.kegg.terms || []).forEach(function(t, i){
+      if (t.anchor && tbl.rows[i + 1]) tbl.rows[i + 1].style.background = 'rgba(230,159,0,.10)';
+    });
+    const dk = el('details');
+    dk.appendChild(el('summary', null, 'Theme-hit genes per pathway'));
+    (pl.kegg.terms || []).forEach(function(t){
+      const row = el('div');
+      row.appendChild(el('b', null, t.term_id + ' (' + (t.hit_genes || []).length + '): '));
+      row.appendChild(el('span', 'note', (t.hit_genes || []).join(' / ')));
+      dk.appendChild(row);
+    });
+    s2.appendChild(dk);
+  } else {
+    s2.appendChild(el('div', 'note', 'No KEGG terms mapped in this theme.'));
+  }
+}
+
+/* gene-theme link click popup (mockup style): mapping score table (Gene |
+   Theme | Confidence | Source | Evidence📄) + numbered Evidence list (six
+   kinds of evidence labels). */
+const SOURCE_LABELS = {
+  Stage1_core_term: 'Direct',
+  Stage2_semantic_best: 'Semantic',
+  Stage1_unassigned_semantic: 'Semantic'
+};
+function showEdge(e){
+  const gid = e.source.split(':')[1];
+  const tid = e.target.split(':')[1];
+  if (!nodesById['gene:' + gid] || !nodesById['theme:' + tid]) return;
+  state.selected = e.source + ' → ' + e.target;
+  killPpiChart();
+  $('modal').classList.remove('gene-view');
+  $('modalTitle').textContent = 'Gene-theme mapping score';
+  const tn = nodesById['theme:' + tid];
+  $('modalSub').textContent = geneLabel(gid) + ' ↔ ' + tid +
+    (tn && tn.name ? ' ' + tn.name : '');
+  modalBody.innerHTML = '';
+  $('modalBackdrop').classList.add('show');
+
+  const gp = nodesById['gene:' + gid].payload;
+  const ts = (gp.themes_slim || []).find(function(t){ return t.theme_id === tid; }) || {};
+  const conf = ts.confidence != null ? ts.confidence : e.value;
+
+  /* mapping score table */
+  modalBody.appendChild(el('div', 'pop-head', 'Gene-theme mapping score:'));
+  const evBox = el('div');
+  const tbl = mkTable(modalBody,
+    [{t:'Gene'},{t:'Theme'},{t:'Confidence',num:true},{t:'Source'},{t:'Evidence'}],
+    [[
+      {t: geneLabel(gid), click: function(){ showNode('gene:' + gid); }},
+      {t: tid + (tn && tn.name ? ' ' + tn.name : ''),
+       click: function(){ showNode('theme:' + tid); }},
+      {t: f3(conf), num: true},
+      {t: SOURCE_LABELS[ts.mapping_source] || ts.mapping_source || '—'},
+      {t: '📄', click: function(){
+         evBox.style.display = evBox.style.display === 'none' ? '' : 'none';
+       }}
+    ]]
+  );
+  tbl.rows[1].cells[4].style.color = '#2a78d6';   /* 📄 icon in link blue (mockup) */
+
+  /* numbered Evidence list: shows the gene's actual annotations (same source
+     as the ▲ list in the Evidence score popup); entries without content are
+     not shown */
+  modalBody.appendChild(el('div', 'divider'));
+  evBox.appendChild(el('div', 'pop-head', 'Evidence:'));
+  evidenceAnno(evBox, gp, true);
+  modalBody.appendChild(evBox);
+  modalBody.scrollTop = 0;
+  updateStatus();
+}
+
+function showNode(id){
+  if (!nodesById[id]) return;
+  state.selected = id;
+  openModal(id);
+  modalBody.innerHTML = '';
+  if (id.indexOf('gene:') === 0) renderGene(id);
+  else if (id.indexOf('comp:') === 0) {
+    const kind = id.split(':')[2];
+    if (kind === 'score') renderScore(id);   /* merged node: relevance + theme_evidence */
+    else renderPpi(id);
+  }
+  else if (id.indexOf('lit:') === 0) renderLit(id);      /* literature card: Reported evidence */
+  else if (id.indexOf('mech:') === 0) renderMech(id);    /* mechanism card: lower half of the gene card */
+  else if (id.indexOf('theme:') === 0) renderTheme(id);
+  else if (id.indexOf('gokegg:') === 0) renderGokegg(id);  /* GO/KEGG merged node */
+  modalBody.scrollTop = 0;
+  highlightNode(id);
+  updateStatus();
+}
+
+/* ============================ data table ============================ */
+function rebuildTable(){
+  const genes = visibleGenes();
+  const wrap = $('tableView');
+  wrap.innerHTML = '';
+  const rows = [];
+  genes.forEach(function(g){
+    const n = nodesById['gene:' + g];
+    if (!n) return;
+    const pl = n.payload;
+    rows.push([
+      {t: '#' + pl.rank, num: true},
+      /* Top-N gene ids shown as display_id ('Gene' column); the raw gene_id keeps
+   its own column for traceability */
+      {t: (pl.display_id || pl.gene_id), click: function(){ showNode('gene:' + pl.gene_id); }},
+      pl.gene_id,
+      {t: f3(pl.final_score), num: true},
+      {t: f3(pl.relevance_score), num: true},
+      {t: f3(pl.theme_evidence_score), num: true},
+      {t: f3(pl.ppi_support), num: true},
+      pl.mech ? {t: pl.mech.degree || 0, num: true} : {t: '—', num: true},
+      pl.top_conf_theme_id ? {t: pl.top_conf_theme_id, click: function(){ showNode('theme:' + pl.top_conf_theme_id); }} : '—',
+      pl.evidence_category || '—'
+    ]);
+  });
+  mkTable(wrap,
+    [{t:'RRA rank',num:true},{t:'Gene'},{t:'Gene ID'},{t:'final',num:true},
+     {t:'relevance',num:true},{t:'theme_evidence',num:true},{t:'ppi_support',num:true},
+     {t:'mech deg',num:true},{t:'Top-confidence theme'},{t:'Evidence category'}],
+    rows);
+}
+
+/* ============================ status bar ============================ */
+function updateStatus(){
+  let main = 'Showing ' + state.lastNodes.length + ' nodes / '
+    + state.lastLinks + ' edges · full graph ' + COUNTS.nodes + ' / ' + COUNTS.edges;
+  const ra = META.rank_aware;
+  if (ra && ra.rra_available) main += ' · order by RRA rank';
+  if (COUNTS.mech_cards) {
+    main += ' · mechanism/literature cards ' + COUNTS.mech_cards
+          + ' (mechanism→gene / mechanism→literature / literature→gene)';
+  }
+  $('statusMain').textContent = main;
+  $('statusSel').textContent = state.selected ? ('Selected: ' + state.selected) : '';
+}
+
+/* ============================ audit report (plan A) ============================ */
+/* jump to a gene from an audit-report row: close the panel, switch to
+   Single-gene mode, rebuild, open the gene modal */
+function focusGene(g){
+  closeModal();
+  state.single = true;
+  state.singleGene = g;
+  $('topN').value = 'single';
+  $('search').disabled = false;
+  $('btnSearch').disabled = false;
+  $('search').value = g;
+  $('searchMsg').textContent = '';
+  refreshChart(); rebuildTable();
+  showNode('gene:' + g);
+}
+
+const AUDIT_INTRO =
+  'This network mixes two kinds of information. Statistical elements come from ' +
+  'enrichment tests and interaction databases. LLM elements — theme clustering, ' +
+  'theme naming, and every gene→theme confidence — are model judgements. ' +
+  'Audit mode recolours the graph by information source and marks each LLM-asserted ' +
+  'gene→theme link with whether any enriched term in that theme actually contains ' +
+  'the gene. Dotted red links are assertions the enrichment data does not support. ' +
+  'Unsupported ≠ wrong: it only means the claim has no independent evidence inside ' +
+  'this pipeline. Mechanism cards (red triangles) and literature cards (grey ' +
+  'squares) materialize the LLM-written gene cards: their content is model ' +
+  'judgement grounded in retrieved papers and pipeline statistics. The top-gene ' +
+  'gene-to-gene links come from the Mechanism_Agent network: solid red links carry ' +
+  'literature/database evidence, while grey dashed rank-boost links are programmatic ' +
+  'edge additions with zero evidence that only keep the top genes central.';
+
+function showAuditReport(){
+  if (!AUDIT) return;
+  $('modal').classList.remove('gene-view');   /* audit report uses the default layout */
+  $('modalTitle').textContent = 'Audit report';
+  $('modalSub').textContent = 'LLM decisions vs enrichment statistics — zero LLM calls at build time';
+  modalBody.innerHTML = '';
+  modalBody.appendChild(el('div', 'audit-intro', AUDIT_INTRO));
+
+  const tabs = el('div', 'tabs');
+  const body = el('div');
+  modalBody.appendChild(tabs);
+  modalBody.appendChild(body);
+  const names = ['Flagged assertions', 'Theme grounding', 'Gene LLM-dependency'];
+  const renderers = [renderFlaggedTab, renderThemeTab, renderDepTab];
+  names.forEach(function(name, i){
+    const b = el('button', null, name);
+    if (i === 0) b.classList.add('active');
+    b.addEventListener('click', function(){
+      tabs.querySelectorAll('button').forEach(function(x){ x.classList.remove('active'); });
+      b.classList.add('active');
+      body.innerHTML = '';
+      renderers[i](body);
+    });
+    tabs.appendChild(b);
+  });
+  renderFlaggedTab(body);
+  $('modalBackdrop').classList.add('show');
+}
+
+/* Tab 1 — flagged: high-confidence gene→theme assertions with zero enrichment hit */
+function renderFlaggedTab(parent){
+  const fl = (AUDIT.flagged_edges || []);
+  if (!fl.length) {
+    parent.appendChild(el('div', 'audit-ok',
+      'No high-confidence (≥' + PROV_META.flag_confidence + ') assertion lacks enrichment support.'));
+    return;
+  }
+  mkTable(parent,
+    [{t:'gene'},{t:'theme'},{t:'confidence',num:true},{t:'terms checked',num:true},
+     {t:'sig hits',num:true},{t:'weak hits',num:true}],
+    fl.map(function(e){
+      return [
+        {t: e.display || e.gene, click: function(){ focusGene(e.gene); }},
+        {t: e.theme, click: function(){ closeModal(); showNode('theme:' + e.theme); }},
+        {t: e.confidence.toFixed(2), num: true},
+        {t: e.n_checked, num: true},
+        {t: e.n_sig, num: true},
+        {t: e.n_weak, num: true}
+      ];
+    })
+  );
+  parent.appendChild(el('div', 'note',
+    'Sorted by confidence (desc), capped at 200 rows. Click a gene to inspect it in Single-gene mode.'));
+}
+
+/* Tab 2 — theme grounding */
+function renderThemeTab(parent){
+  const rows = Object.keys(AUDIT.themes || {}).sort().map(function(tid){
+    const a = AUDIT.themes[tid];
+    const tn = nodesById['theme:' + tid];
+    return [
+      {t: tid, click: function(){ closeModal(); showNode('theme:' + tid); }},
+      tn ? tn.name : '—',
+      {t: a.n_terms, num: true},
+      {t: Math.round((a.sig_ratio || 0) * 100) + '%', num: true},
+      {t: Math.round((a.rescued_ratio || 0) * 100) + '%', num: true},
+      {t: a.semantic_similarity == null ? '—' : a.semantic_similarity.toFixed(2), num: true},
+      {t: a.theme_confidence == null ? '—' : a.theme_confidence.toFixed(2), num: true},
+      a.coherent == null ? '—' : String(a.coherent),
+      {t: (a.flags || []).join(', ') || '—'}
+    ];
+  });
+  mkTable(parent,
+    [{t:'theme'},{t:'label'},{t:'#terms',num:true},{t:'sig%',num:true},{t:'rescued%',num:true},
+     {t:'sem.sim',num:true},{t:'conf (L)',num:true},{t:'coherent (L)'},{t:'flags'}],
+    rows);
+  parent.appendChild(el('div', 'note',
+    'rescue-heavy = >' + Math.round(0.5 * 100) + '% rescued terms; confidence-similarity-gap = conf ≥ 0.7 while semantic similarity < 0.3.'));
+}
+
+/* Tab 3 — per-gene LLM dependency, full ranking sorted by dependency desc */
+function renderDepTab(parent){
+  const genes = DATA.nodes.filter(function(n){ return n.category === 0 && typeof n.dep === 'number'; })
+    .sort(function(a, b){ return b.dep - a.dep; });
+  mkTable(parent,
+    [{t:'RRA rank',num:true},{t:'gene'},{t:'final',num:true},{t:'dep',num:true},
+     {t:'relevance',num:true},{t:'evidence',num:true},{t:'PPI',num:true}],
+    genes.map(function(n){
+      const pl = n.payload;
+      return [
+        {t: '#' + pl.rank, num: true},
+        {t: pl.display_id || pl.gene_id, click: function(){ focusGene(pl.gene_id); }},
+        {t: f3(pl.final_score), num: true},
+        {t: n.dep.toFixed(2), num: true},
+        {t: f3(pl.relevance_score), num: true},
+        {t: f3(pl.theme_evidence_score), num: true},
+        {t: f3(pl.ppi_support), num: true}
+      ];
+    })
+  );
+  const d = AUDIT.llm_dependency;
+  parent.appendChild(el('div', 'dep-note',
+    'dep = Σ wᵢ·sᵢ·taintᵢ / Σ wᵢ·sᵢ with taint ' +
+    Object.keys(TAINT).map(function(k){ return k + ' ' + TAINT[k]; }).join(', ') +
+    '. Whole ranking: mean ' + d.mean.toFixed(2) + ' · median ' + d.median.toFixed(2) +
+    ' · p90 ' + d.p90.toFixed(2) + '. Taint values are build-time constants from build_meta.json, not hardcoded here.'));
+}
+
+/* ============================ init ============================ */
+function init(){
+  const dl = $('geneList');
+  DATA.genes_order.forEach(function(g){
+    /* datalist offers the display label; doSearch() maps it back to the gene_id */
+    const n = nodesById['gene:' + g];
+    const disp = (n && n.payload && n.payload.display_id) || g;
+    const o = el('option'); o.value = disp; dl.appendChild(o);
+  });
+  $('topN').value = String(state.topN);
+  $('topN').addEventListener('change', function(){
+    if (this.value === 'single') {
+      state.single = true;
+      $('search').disabled = false;
+      $('btnSearch').disabled = false;
+      /* no gene searched yet -> default to the top-1 gene's network */
+    } else {
+      state.single = false;
+      state.singleGene = null;
+      $('search').disabled = true;
+      $('btnSearch').disabled = true;
+      $('search').value = '';
+      state.topN = parseInt(this.value, 10);
+    }
+    setMsg('');
+    refreshChart(); rebuildTable();
+  });
+  /* gene lookup: match on gene_id OR the user-provided display_id/symbol, so a
+     search like "WRKY40" resolves to its underlying gene_id. Priority:
+     exact -> unique prefix -> unique substring (either direction, so pasted ids
+     carrying an isoform suffix like ".1" or a "GeneID:" prefix still match). */
+  function geneTokens(g){
+    const n = nodesById['gene:' + g];
+    const pl = (n && n.payload) || {};
+    return [g, pl.display_id, pl.symbol].filter(function(x){ return x; }).map(function(x){
+      return String(x).toUpperCase();
+    });
+  }
+  function matchGene(q){
+    q = (q || '').trim().toUpperCase();
+    if (!q) return {hit: null, n: 0};
+    const exact = DATA.genes_order.filter(function(g){ return geneTokens(g).indexOf(q) >= 0; });
+    if (exact.length === 1) return {hit: exact[0], n: 1};
+    if (exact.length > 1) return {hit: null, n: exact.length};
+    const pre = DATA.genes_order.filter(function(g){
+      return geneTokens(g).some(function(tk){ return tk.lastIndexOf(q, 0) === 0; });
+    });
+    if (pre.length === 1) return {hit: pre[0], n: 1};
+    if (pre.length > 1) return {hit: null, n: pre.length};
+    const sub = DATA.genes_order.filter(function(g){
+      return geneTokens(g).some(function(tk){ return tk.indexOf(q) >= 0 || q.indexOf(tk) >= 0; });
+    });
+    if (sub.length === 1) return {hit: sub[0], n: 1};
+    return {hit: null, n: sub.length};
+  }
+  let msgTimer = null;
+  function setMsg(t){
+    const m = $('searchMsg');
+    m.textContent = t;
+    if (msgTimer) { clearTimeout(msgTimer); msgTimer = null; }
+    if (t) msgTimer = setTimeout(function(){ m.textContent = ''; }, 4000);
+  }
+  function doSearch(){
+    if (!state.single) return;
+    const inp = $('search');
+    const r = matchGene(inp.value);
+    if (!r.hit) {
+      setMsg(r.n > 1 ? (r.n + ' genes match — type more') : 'gene not in this network');
+      return;
+    }
+    setMsg('');
+    inp.value = r.hit;
+    state.singleGene = r.hit;
+    refreshChart(); rebuildTable();
+    showNode('gene:' + r.hit);
+  }
+  $('btnSearch').addEventListener('click', doSearch);
+  $('search').addEventListener('keydown', function(ev){
+    if (ev.key === 'Enter') { ev.preventDefault(); doSearch(); }
+  });
+  $('search').addEventListener('change', doSearch);
+  $('btnTable').addEventListener('click', function(){
+    const w = $('tableViewWrap');
+    w.classList.toggle('show');
+    if (w.classList.contains('show')) rebuildTable();
+  });
+  /* audit mode: recolour by information source, same layout (no coordinate jump) */
+  if (AUDIT) {
+    $('auditToggle').addEventListener('change', function(){
+      AUDIT_MODE = this.checked;
+      refreshChart();
+    });
+    $('auditReportBtn').addEventListener('click', showAuditReport);
+  } else {
+    $('auditToggle').disabled = true;
+    $('auditReportBtn').disabled = true;
+  }
+  $('modalClose').addEventListener('click', closeModal);
+  $('modalBackdrop').addEventListener('click', function(ev){
+    if (ev.target === $('modalBackdrop')) closeModal();
+  });
+  document.addEventListener('keydown', function(ev){
+    if (ev.key === 'Escape') closeModal();
+  });
+  chart = echarts.init($('chart'), null, {renderer: 'canvas'});
+  chart.on('click', function(params){
+    if (params.dataType === 'node') showNode(params.data.id);
+    /* gene→theme links are clickable: opens the mapping score + evidence list
+   (mockup, 2nd figure) */
+    else if (params.dataType === 'edge' && params.data.etype === 'gene_theme') showEdge(params.data);
+  });
+  window.addEventListener('resize', function(){ chart && chart.resize(); });
+  refreshChart();
+  rebuildTable();
+}
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>

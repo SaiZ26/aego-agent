@@ -1,0 +1,34 @@
+# secrets — never commit or package
+main/.env
+main/agents/GenePrioritizer_Agent/1_Gene_PPI/.api_keys
+*.pem
+
+# python artifacts
+__pycache__/
+*.pyc
+*.pyo
+
+# pipeline outputs and caches
+out*/
+!examples/**/out*/
+*.parsed/
+main/go_graph/.thememiner_cache/
+main/go_enrich/cache/
+main/species/obo_cache/
+main/species/wang_sv_cache/
+main/species/evidence_embedding_cache/
+main/species/gene_rank_embedding_cache/
+
+# large data assets distributed separately (see README, Data assets)
+main/embedding_model/
+main/species/gokegg/
+main/species/gene-info/
+main/species/id_xref/
+main/species/ara/
+main/species/ara.tar.gz
+
+# editor / OS noise
+.DS_Store
+*.swp
+*~
+.continue/

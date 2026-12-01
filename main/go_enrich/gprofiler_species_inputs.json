@@ -1,0 +1,152 @@
+{
+  "3702": {
+    "name": "Arabidopsis thaliana",
+    "organism_code": "athaliana",
+    "sample_genes": [
+      "AT1G01010",
+      "AT1G01020",
+      "AT1G01030",
+      "AT1G01040",
+      "AT1G01050"
+    ],
+    "gene_id_format": "AGI locus (ATxGxxxxx)",
+    "sample_hits": 1,
+    "valid": true,
+    "note": "organism=athaliana 可用，样本基因命中 1 条 GO 结果"
+  },
+  "39947": {
+    "name": "Oryza sativa (Rice)",
+    "organism_code": "osativa",
+    "sample_genes": [
+      "Os01g0100100",
+      "Os01g0100200",
+      "Os01g0100400",
+      "Os01g0100500",
+      "Os01g0100600"
+    ],
+    "gene_id_format": "RAP (Osxxgxxxxxxx)",
+    "sample_hits": 5,
+    "valid": true,
+    "note": "organism=osativa 可用，样本基因命中 5 条 GO 结果"
+  },
+  "4072": {
+    "name": "Capsicum annuum (Pepper)",
+    "organism_code": "cannuum",
+    "sample_genes": [
+      "T459_00001",
+      "T459_00002",
+      "T459_00003",
+      "T459_00004",
+      "T459_00005"
+    ],
+    "gene_id_format": "Pepper Zunla-1 (T459_xxxxx)",
+    "sample_hits": 11,
+    "valid": true,
+    "note": "organism=cannuum 可用，样本基因命中 11 条 GO 结果"
+  },
+  "3847": {
+    "name": "Glycine max (Soybean)",
+    "organism_code": "gmax",
+    "sample_genes": [
+      "GLYMA_01G000100",
+      "GLYMA_01G000200",
+      "GLYMA_01G000300",
+      "GLYMA_01G000400",
+      "GLYMA_01G000500"
+    ],
+    "gene_id_format": "Glyma (GLYMA_xxGxxxxxx)",
+    "sample_hits": 12,
+    "valid": true,
+    "note": "organism=gmax 可用，样本基因命中 12 条 GO 结果"
+  },
+  "3635": {
+    "name": "Gossypium hirsutum (Cotton)",
+    "organism_code": null,
+    "sample_genes": [
+      "LOC107936969",
+      "LOC107939228",
+      "LOC107936994",
+      "LOC107936957",
+      "LOC107936949"
+    ],
+    "gene_id_format": "NCBI Gene (LOCxxxxxxx)",
+    "sample_hits": -1,
+    "valid": false,
+    "note": "未找到有效 organism code（taxid 不在 organisms_list 且候选 code 探测失败）"
+  },
+  "3708": {
+    "name": "Brassica napus (Rape)",
+    "organism_code": "bnapus",
+    "sample_genes": [
+      "A10p00010_BnaDAR",
+      "A10p00020_BnaDAR",
+      "A10p00030_BnaDAR",
+      "A10p00040_BnaDAR",
+      "A10p00050_BnaDAR"
+    ],
+    "gene_id_format": "other (A10p00010_BnaDAR)",
+    "sample_hits": 0,
+    "valid": false,
+    "note": "organism=bnapus 已识别，但样本基因(other (A10p00010_BnaDAR))未命中，可能需其它 ID 格式"
+  },
+  "4565": {
+    "name": "Triticum aestivum (Wheat)",
+    "organism_code": "taweebil",
+    "sample_genes": [
+      "LOC123183831",
+      "LOC123183847",
+      "LOC123183883",
+      "LOC123183899",
+      "LOC123183920"
+    ],
+    "gene_id_format": "NCBI Gene (LOCxxxxxxx)",
+    "sample_hits": 0,
+    "valid": false,
+    "note": "organism=taweebil 已识别，但样本基因(NCBI Gene (LOCxxxxxxx))未命中，可能需其它 ID 格式"
+  },
+  "4081": {
+    "name": "Solanum lycopersicum (Tomato)",
+    "organism_code": "slycopersicum",
+    "sample_genes": [
+      "GAD3",
+      "LOC101263636",
+      "sos1",
+      "LOC101263144",
+      "LOC101247456"
+    ],
+    "gene_id_format": "other (GAD3)",
+    "sample_hits": 0,
+    "valid": false,
+    "note": "organism=slycopersicum 已识别，但样本基因(other (GAD3))未命中，可能需其它 ID 格式"
+  },
+  "4113": {
+    "name": "Solanum tuberosum (Potato)",
+    "organism_code": "strh8903916",
+    "sample_genes": [
+      "LOC102578245",
+      "LOC107059702",
+      "LOC107059723",
+      "LOC102578572",
+      "LOC107059737"
+    ],
+    "gene_id_format": "NCBI Gene (LOCxxxxxxx)",
+    "sample_hits": 0,
+    "valid": false,
+    "note": "organism=strh8903916 已识别，但样本基因(NCBI Gene (LOCxxxxxxx))未命中，可能需其它 ID 格式"
+  },
+  "4577": {
+    "name": "Zea mays (Maize)",
+    "organism_code": "zmays",
+    "sample_genes": [
+      "LOC103644366",
+      "LOC100382519",
+      "LOC103649349",
+      "LOC115032971",
+      "LOC103630223"
+    ],
+    "gene_id_format": "NCBI Gene (LOCxxxxxxx)",
+    "sample_hits": 0,
+    "valid": false,
+    "note": "organism=zmays 已识别，但样本基因(NCBI Gene (LOCxxxxxxx))未命中，可能需其它 ID 格式"
+  }
+}

@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite it as Supplementary Software of the
+  accompanying manuscript, using the metadata below (fill authors and the
+  Zenodo DOI after archiving the tagged release).
+title: 'AEGO: a four-stage LLM agent pipeline for gene-list mechanism mining'
+type: software
+authors:
+  - family-names: '[fill author family name]'
+    given-names: '[fill author given name]'
+    orcid: '[fill ORCID iD]'
+version: 1.0.0
+date-released: '2026-11-16'
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.XXXXXXX   # replace with the DOI issued by Zenodo
+    description: 'Versioned archive of this release'
+repository-code: 'https://github.com/[fill org]/aego-agent'
+abstract: >-
+  Multi-agent pipeline (BioTheme, GenePrioritizer, Mechanism, Traceviz) that
+  converts a gene list into literature-grounded mechanistic hypotheses:
+  LLM-curated theme mining, PPI + evidence fusion ranking with robust rank
+  aggregation, directed evidence-tagged regulatory networks, and interactive
+  traceability visualization.
+keywords:
+  - multi-agent
+  - large language models
+  - gene prioritization
+  - regulatory network
+  - functional enrichment
+license: MIT

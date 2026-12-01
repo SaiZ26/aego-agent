@@ -1,0 +1,39 @@
+﻿species_id,species_latin,genome_token,reference_genome
+3635,Gossypium hirsutum,TM1_CRI,TM-1 genome (CRI/CSIRO assembly)
+3635,Gossypium hirsutum,TM1_HAU,TM-1 genome (HAU assembly)
+3635,Gossypium hirsutum,TM1_NBI,TM-1 genome (NBI/BGI assembly)
+3635,Gossypium hirsutum,TM1_UTX,TM-1 genome (UTX assembly)
+3635,Gossypium hirsutum,TM1_WHU,TM-1 genome (WHU assembly)
+3635,Gossypium hirsutum,TM1_ZJU,TM-1 genome (ZJU assembly)
+3635,Gossypium hirsutum,NCBI,NCBI reference genome
+3702,Arabidopsis thaliana,NCBI,NCBI reference genome
+3708,Brassica napus,Darmor.v10,DarmorBZ v10
+3708,Brassica napus,Darmor.v4.1,DarmorBZ v4.1
+3708,Brassica napus,ZS11.v0,ZS11 v0
+3708,Brassica napus,NCBI,NCBI reference genome
+3847,Glycine max,Williams82.a1.v1,Williams 82 a1 / gnm1 (Glyma 1.0)
+3847,Glycine max,Williams82.a2.v1,Williams 82 a2 (Glyma 2.0)
+3847,Glycine max,Williams82.a4.v1,Williams 82 a4 / gnm4 (Glyma 4.0)
+3847,Glycine max,NCBI,NCBI reference genome
+39947,Oryza sativa subsp. japonica,osa1_r7,MSU RGAP reference genome
+39947,Oryza sativa subsp. japonica,NCBI,RAP-DB / IRGSP osa1 release 7
+4072,Capsicum annuum,Capsicum.annuum.L_Zunla-1_v2.0,Zunla-1 v2.0
+4072,Capsicum annuum,Capsicum.annuum.var.glabriusculum_Chiltepin_v2.0,Chiltepin v2.0
+4072,Capsicum annuum,Pepper.v.1.55,Pepper v1.55 (CM334)
+4072,Capsicum annuum,Zunla-1_v3.0.genome,Zunla-1 v3.0
+4072,Capsicum annuum,NCBI,NCBI reference genome
+4081,Solanum lycopersicum,SL2.5,SL2.5 (ITAG2.4)
+4081,Solanum lycopersicum,SL3.0,SL3.0 (ITAG3.x)
+4081,Solanum lycopersicum,SL4.0,SL4.0 (ITAG4.0)
+4081,Solanum lycopersicum,SL5.0,SL5.0 (ITAG4.1)
+4081,Solanum lycopersicum,NCBI,NCBI reference genome
+4113,Solanum tuberosum,DM_v6.1,DM v6.1 (S. tuberosum Phureja DM1-3)
+4113,Solanum tuberosum,PGSC_DM_v3.4,PGSC DM v3.4
+4113,Solanum tuberosum,NCBI,NCBI reference genome
+4565,Triticum aestivum,iwgsc_refseqv1.0_HighConf_2017Mar13,IWGSC RefSeq v1.0 (2017 high confidence)
+4565,Triticum aestivum,iwgsc_refseqv1.1_HC_20170706,IWGSC RefSeq v1.1 (2017 high confidence)
+4565,Triticum aestivum,iwgsc_refseqv2.1_HC,IWGSC RefSeq v2.1 (high confidence)
+4565,Triticum aestivum,NCBI,NCBI reference genome
+4577,Zea mays,Zm-B73-REFERENCE-GRAMENE-4.0_Zm00001d.2,B73 RefGen_v4 (Zm00001d)
+4577,Zea mays,Zm-B73-REFERENCE-NAM-5.0_Zm00001eb.1,B73 NAM-5.0 (Zm00001eb)
+4577,Zea mays,NCBI,NCBI reference genome

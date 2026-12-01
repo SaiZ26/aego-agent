@@ -1,0 +1,38 @@
+species_id,species_latin,genome_token,ppi_species,ppi_version
+3635,Gossypium hirsutum,TM1_CRI,ghir,TM1_CRI
+3635,Gossypium hirsutum,TM1_HAU,ghir,TM1_HAU
+3635,Gossypium hirsutum,TM1_NBI,ghir,TM1_NBI
+3635,Gossypium hirsutum,TM1_UTX,ghir,TM1_UTX
+3635,Gossypium hirsutum,TM1_WHU,ghir,TM1_WHU
+3635,Gossypium hirsutum,TM1_ZJU,ghir,TM1_ZJU
+3635,Gossypium hirsutum,NCBI,ghir,Ghir_v2.1.NCBI
+3702,Arabidopsis thaliana,NCBI,athaliana,TAIR10.1.NCBI
+3708,Brassica napus,Darmor.v10,bnapus,Darmor.v10
+3708,Brassica napus,Darmor.v4.1,bnapus,Darmor.v4.1
+3708,Brassica napus,ZS11.v0,bnapus,ZS11.v0
+3708,Brassica napus,NCBI,bnapus,Darmor-bzh_v10.NCBI
+3847,Glycine max,Williams82.a1.v1,gmax,Williams82.a1.v1
+3847,Glycine max,Williams82.a2.v1,gmax,Williams82.a2.v1
+3847,Glycine max,Williams82.a4.v1,gmax,Williams82.a4.v1
+3847,Glycine max,NCBI,gmax,Wm82_v2.1.NCBI
+39947,Oryza sativa subsp. japonica,osa1_r7,osativa,osa1_r7
+39947,Oryza sativa subsp. japonica,NCBI,osativa,IRGSP_Build4.0.NCBI
+4072,Capsicum annuum,Capsicum.annuum.L_Zunla-1_v2.0,cannum,Zunla-1_v2.0
+4072,Capsicum annuum,Capsicum.annuum.var.glabriusculum_Chiltepin_v2.0,cannum,Chiltepin_v2.0
+4072,Capsicum annuum,Pepper.v.1.55,cannum,Pepper_v1.55
+4072,Capsicum annuum,Zunla-1_v3.0.genome,cannum,Zunla-1_v3.0
+4072,Capsicum annuum,NCBI,cannum,Capsicum_ASM51225v2.NCBI
+4081,Solanum lycopersicum,SL2.5,slyc,SL2.5
+4081,Solanum lycopersicum,SL3.0,slyc,SL3.0
+4081,Solanum lycopersicum,SL4.0,slyc,SL4.0
+4081,Solanum lycopersicum,SL5.0,slyc,SL5.0
+4081,Solanum lycopersicum,NCBI,slyc,SL3.0.NCBI
+4113,Solanum tuberosum,DM_v6.1,stuber,DM_v6.1
+4113,Solanum tuberosum,PGSC_DM_v3.4,stuber,PGSC_DM_v3.4
+4113,Solanum tuberosum,NCBI,stuber,SolTub_3.0.NCBI
+4565,Triticum aestivum,iwgsc_refseqv1.0_HighConf_2017Mar13,taestiv,iwgsc_refseqv1.0
+4565,Triticum aestivum,iwgsc_refseqv2.1_HC,taestiv,iwgsc_refseqv2.1
+4565,Triticum aestivum,NCBI,taestiv,IWGSC_RefSeq_v2.1.NCBI
+4577,Zea mays,Zm-B73-REFERENCE-GRAMENE-4.0_Zm00001d.2,zmays,B73-GRAMENE-4.0
+4577,Zea mays,Zm-B73-REFERENCE-NAM-5.0_Zm00001eb.1,zmays,B73-NAM-5.0
+4577,Zea mays,NCBI,zmays,B73-NAM-5.0.NCBI

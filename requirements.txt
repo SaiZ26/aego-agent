@@ -1,0 +1,20 @@
+# new-aego-agent (AEGO pipeline) Python dependencies
+# Tested with Python 3.10.19 (any >= 3.10 should work).
+# Install: pip install -r requirements.txt
+#
+# torch: pick the wheel matching your platform/CUDA from
+# https://pytorch.org/get-started/locally/ (CPU-only works; used for
+# MedCPT text embeddings only). All other pins below are the exact
+# versions used to produce the manuscript results.
+
+python-dotenv==1.2.2
+jinja2==3.1.6
+matplotlib==3.10.7
+networkx==3.4.2
+numpy==2.2.6
+pandas==2.3.3
+requests==2.32.5
+scipy==1.15.3
+torch==2.6.0
+transformers==5.2.0
+urllib3==2.5.0

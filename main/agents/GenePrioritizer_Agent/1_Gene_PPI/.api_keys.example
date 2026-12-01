@@ -1,0 +1,7 @@
+# PPI API 部署/密钥配对表: 每行 '<base_url> <api_key>' (兼容只写 key 的旧格式)
+# 复制本文件为同目录 .api_keys 并填入申请到的端点与密钥:
+#     cp .api_keys.example .api_keys
+# 首个配对行即默认端点; 换端点用 PPI_API_URL 或 --api-url,
+# key 会自动按 URL 配对选取。切勿将填好的 .api_keys 提交或打包。
+https://yanglab.hzau.edu.cn/test_ppi ppi_your_api_key_here
+# http://<内网直连端点> ppi_your_api_key_here
