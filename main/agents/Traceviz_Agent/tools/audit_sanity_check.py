@@ -18,7 +18,8 @@ from pathlib import Path
 
 # relative locations of input files inside the dataset (matching data_loading._DIRS, current layout)
 RANK_REL = "GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json"
-GO_DIR_REL = "BioTheme_Agent/1_Enrich"
+GO_DIR_REL = "BioTheme_Agent/2_Enrich"
+GO_DIR_FALLBACKS = ("BioTheme_Agent/1_Enrich", "enrich_agent")
 TERM_FILES = [
     "gokegg/go_nonsig_terms.json",
     "gokegg/go_highlighted_terms.json",
@@ -41,7 +42,7 @@ def main(out_dir):
     genes = [r["gene_id"] for r in rank["ranking"]]
 
     universe_raw, universe_norm = set(), set()
-    go_dir = out / GO_DIR_REL
+    go_dir = next((out / rel for rel in (GO_DIR_REL, *GO_DIR_FALLBACKS) if (out / rel).is_dir()), out / GO_DIR_REL)
     for f in TERM_FILES:
         p = go_dir / f
         if not p.exists():

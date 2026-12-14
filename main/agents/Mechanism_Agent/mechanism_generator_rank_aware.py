@@ -93,7 +93,7 @@ SCHEMA_VERSION = "gene-regulatory-network-v2"
 # either layout generation can be analyzed directly.
 _INPUT_DIRS = {
     # Candidate order: current new layout -> pre-reorganization old numbered layout -> flat old directory names (old runs still analyzable)
-    "evidence": ("BioTheme_Agent/4_Evidence_map",
+    "evidence": ("BioTheme_Agent/5_Evidence_map", "BioTheme_Agent/4_Evidence_map",
                  "GenePrioritizer_Agent/2_Evidence_map", "evidence_agent"),
     "ppi": ("GenePrioritizer_Agent/1_Gene_PPI",
             "GenePrioritizer_Agent/3_Gene_PPI", "evidence_agent/ppi_api"),
@@ -101,7 +101,7 @@ _INPUT_DIRS = {
              "GenePrioritizer_Agent/4_Gene_evidence", "geneprioritizer_agent"),
     "rank_csv": ("GenePrioritizer_Agent/3_Gene_Rank",
                  "GenePrioritizer_Agent/5_Gene_Rank", "gene_rank_agent"),
-    "themes": ("BioTheme_Agent/2_Themebuild", "thememiner_agent"),
+    "themes": ("BioTheme_Agent/3_Themebuild", "BioTheme_Agent/2_Themebuild", "thememiner_agent"),
 }
 
 

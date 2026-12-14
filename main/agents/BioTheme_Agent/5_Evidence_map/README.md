@@ -5,7 +5,7 @@ Maps GO/KEGG enrichment terms + thememiner module partitioning into
 mechanism. **Deterministic + semantic, no LLM.**
 
 Entry script: [`run_BioTheme_Agent.py`](../../../run_BioTheme_Agent.py) at the
-repo root (stage 4_Evidence_map, a thin adapter layer that builds argv and calls
+repo root (stage 5_Evidence_map, a thin adapter layer that builds argv and calls
 `evidence_map.main()`). In the pipeline this is the `biotheme` stage.
 
 ---
@@ -59,7 +59,7 @@ to generate the npz for the target species.
 
 ## How to run
 
-### Option A · `run_BioTheme_Agent.py` (standalone or with the BioTheme four stages)
+### Option A · `run_BioTheme_Agent.py` (standalone or with all five BioTheme stages)
 
 ```bash
 python3 run_BioTheme_Agent.py --output_name out/canola/SSR/DEG__...

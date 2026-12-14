@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""input_profiler.py -- InputParse_Agent core: input gene-table identification + split/extract
+r"""input_profiler.py -- BioTheme_Agent/1_Detect_extract core: input gene-table identification + split/extract
 
 Three input types:
     gene_only    gene IDs only (single column, or multiple columns with no logFC/expression signal)
@@ -674,7 +674,7 @@ def main(argv: list[str] | None = None) -> None:
         use_llm=not args.no_llm, api_url=args.api_url, api_key=args.api_key,
         model=args.llm_model, force=args.force,
     )
-    print(f"[timing] InputParse_Agent/1_Detect_extract\t{time.perf_counter() - t0:.1f}")
+    print(f"[timing] BioTheme_Agent/1_Detect_extract\t{time.perf_counter() - t0:.1f}")
 
 
 if __name__ == "__main__":

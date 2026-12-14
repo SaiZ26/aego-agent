@@ -388,7 +388,7 @@ class Enrich:
             run_kegg_rescue,
         )
 
-        # This file lives in main/agents/BioTheme_Agent/1_Enrich/; parents[3] is main/
+        # This file lives in main/agents/BioTheme_Agent/2_Enrich/; parents[3] is main/
         # (the vocabulary lives in main/go_graph/; parents[2] points to main/agents/
         #  which is an invalid internal default, usually overridden at runtime by the
         #  driver's go_obo_path)

@@ -11,7 +11,7 @@ Mechanism edges, and LLM explanations into an interactive ECharts network
 
 Inputs (new layout preferred, old numbering/flat legacy names as automatic
 fallback; handled by data_loading.resolve):
-    <output>/BioTheme_Agent/{1_Enrich,2_Themebuild,3_Gene_annotate,4_Evidence_map}/
+    <output>/BioTheme_Agent/{1_Detect_extract,2_Enrich,3_Themebuild,4_Gene_annotate,5_Evidence_map}/
     <output>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json    network skeleton starting point
     <output>/GenePrioritizer_Agent/3_Gene_Rank/stage2_final_ranking.csv  RRA ranking
     <output>/GenePrioritizer_Agent/1_Gene_PPI/                       PPI edges (optional)

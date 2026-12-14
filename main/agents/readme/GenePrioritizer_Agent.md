@@ -3,7 +3,7 @@
 > Source location: `main/agents/GenePrioritizer_Agent/`, with three step subdirectories:
 > `1_Gene_PPI/` (external PPI prediction), `2_Gene_evidence/` (deterministic two-factor scoring), `3_Gene_Rank/` (RRA multi-signal ranking)
 > Entry script: `run_GenePrioritizer_Agent.py`
-> (Gene annotation and three-stage evidence mapping have been merged into BioTheme_Agent's `3_Gene_annotate/` and `4_Evidence_map/`;
+> (Gene annotation and three-stage evidence mapping have been merged into BioTheme_Agent's `4_Gene_annotate/` and `5_Evidence_map/`;
 > see [BioTheme_Agent.md](BioTheme_Agent.md) for details)
 
 ## 1. Overall Responsibility
@@ -27,8 +27,8 @@ from Step 2 scoring and serves only as network evidence for Step 3 and Mechanism
   `build_ppi_features.py` (**`check=True`: when any theme's PPI failure makes run_theme_ppi return exit code 2,
   the whole agent aborts and step2/step3 are not executed**).
 - Each step prints `[timing] GenePrioritizer_Agent/<step> <seconds>` for pipeline aggregation.
-- **Precondition checks**: `Thememiner.json` (from BioTheme `2_Themebuild/` or the legacy `thememiner_agent/`) and
-  `theme_mappings_result.json` (from BioTheme `4_Evidence_map/` or the legacy `evidence_agent/`) must exist,
+- **Precondition checks**: `Thememiner.json` (from BioTheme `3_Themebuild/` or the legacy `2_Themebuild/` / `thememiner_agent/`) and
+  `theme_mappings_result.json` (from BioTheme `5_Evidence_map/` or the legacy `4_Evidence_map/` / `evidence_agent/`) must exist,
   otherwise the user is prompted to run `run_BioTheme_Agent.py` first. Step 3 also has one auto-repair: when the
   legacy name `gene_rank.json` is missing but the new layout `GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json`
   exists, it is automatically renamed back to the legacy name before continuing.
@@ -36,8 +36,8 @@ from Step 2 scoring and serves only as network evidence for Step 3 and Mechanism
   to disk under legacy names to chain steps — **before** each step, `_adopt_legacy_layout` (ascending order) moves
   new-layout results back to legacy names for cache resumption; after the step finishes, `_publish_agent_layout`
   (descending order) publishes them uniformly to the new layout:
-  `enrich_agent`→`BioTheme_Agent/1_Enrich`, `thememiner_agent`→`BioTheme_Agent/2_Themebuild`,
-  `evidence_agent`→`BioTheme_Agent/4_Evidence_map`, `evidence_agent/ppi_api`→`GenePrioritizer_Agent/1_Gene_PPI`,
+  `enrich_agent`→`BioTheme_Agent/2_Enrich`, `thememiner_agent`→`BioTheme_Agent/3_Themebuild`,
+  `evidence_agent`→`BioTheme_Agent/5_Evidence_map`, `evidence_agent/ppi_api`→`GenePrioritizer_Agent/1_Gene_PPI`,
   `geneprioritizer_agent`→`GenePrioritizer_Agent/2_Gene_evidence`,
   `gene_rank_agent`→`GenePrioritizer_Agent/3_Gene_Rank`.
 
@@ -64,7 +64,7 @@ from Step 2 scoring and serves only as network evidence for Step 3 and Mechanism
 
 #### 1a. `run_theme_ppi.py` — all-vs-all prediction of mapped genes per theme
 
-- **Input**: BioTheme `4_Evidence_map/theme_mappings_result.json` (member genes per theme); themes with
+- **Input**: BioTheme `5_Evidence_map/theme_mappings_result.json` (member genes per theme); themes with
   fewer than 2 mapped genes are skipped directly.
 - **PPI API**: `https://yanglab.hzau.edu.cn/test_ppi` (self-hosted plant PPI inference service, **not STRING/BioGRID**);
   Bearer auth (`PPI_API_KEY` environment variable > the first **non-empty, non-`#` comment** line of the same-directory
@@ -203,14 +203,14 @@ the `Signals` dataclass does not pre-normalize).
 
 ```
 BioTheme_Agent (prerequisite, must run first)
-  ├─ 4_Evidence_map/theme_mappings_result.json ──→ Step1 all-vs-all per-theme PPI
+  ├─ 5_Evidence_map/theme_mappings_result.json ──→ Step1 all-vs-all per-theme PPI
   │                                                     ↓
   │                                        all_themes_ppi_edges.tsv + ppi_gene_features.json
-  ├─ 4_Evidence_map/final_mapping.json ──┐                        │(network leg)
-  ├─ 2_Themebuild/Thememiner.json ───────┼─→ Step2 two-factor scoring ────┤
-  ├─ 1_Enrich/gokegg/*.json ─────────────┤        ↓               │
-  └─ 4_Evidence_map/genes_with_planteome_annotations.json ──┘ gene_rank.json
-  └─ 4_Evidence_map/theme_gene_pairs.json → Step2 top-conf theme annotations (see step2 for details)
+  ├─ 5_Evidence_map/final_mapping.json ──┐                        │(network leg)
+  ├─ 3_Themebuild/Thememiner.json ───────┼─→ Step2 two-factor scoring ────┤
+  ├─ 2_Enrich/gokegg/*.json ─────────────┤        ↓               │
+  └─ 5_Evidence_map/genes_with_planteome_annotations.json ──┘ gene_rank.json
+  └─ 5_Evidence_map/theme_gene_pairs.json → Step2 top-conf theme annotations (see step2 for details)
 External DE table ──→ Step3 expression leg ←───────────────┴──────────────┘
                               ↓
                  Step3 RRA (evidence + network + expression)

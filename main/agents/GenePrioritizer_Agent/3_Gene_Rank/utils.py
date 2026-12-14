@@ -191,7 +191,7 @@ def _fallback_logfc(path: Path) -> Dict[str, float]:
     li = next((i for i, h in enumerate(header)
                if "logfc" in h.replace("_", "").replace(" ", "")), None)
     if li is None:
-        # InputParse_Agent expression-table fallback: without logFC, the canonical expression
+        # BioTheme_Agent/1_Detect_extract expression-table fallback: without logFC, the canonical expression
         # column (abundance) substitutes for logFC values in the expression leg (ranked by |value| descending)
         li = next((i for i, h in enumerate(header) if h == "expression"), None)
     if li is None:

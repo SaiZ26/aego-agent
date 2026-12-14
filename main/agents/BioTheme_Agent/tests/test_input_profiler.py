@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""InputParse_Agent unit tests (LLM mocked via monkeypatch, no network).
+"""BioTheme_Agent/1_Detect_extract unit tests (LLM mocked via monkeypatch, no network).
 
-Run: python -m pytest main/agents/InputParse_Agent/tests -q
+Run: python -m pytest main/agents/BioTheme_Agent/tests -q
 """
 
 from __future__ import annotations

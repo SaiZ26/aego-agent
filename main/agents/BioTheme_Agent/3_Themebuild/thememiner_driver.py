@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""2_Themebuild driver: build ThemeMiner themes from the merged GO/KEGG enrichment JSON.
+r"""3_Themebuild driver: build ThemeMiner themes from the merged GO/KEGG enrichment JSON.
 
 Migrated from main/run_thememiner.py (the old driver was deleted); orchestration + caching
 logic live in the same directory as the three step analysis modules
@@ -11,7 +11,7 @@ layout directory name; run_BioTheme_Agent.py republishes everything into the new
 layout after running).
 
 Standalone usage:
-    python main/agents/BioTheme_Agent/2_Themebuild/thememiner_driver.py ^
+    python main/agents/BioTheme_Agent/3_Themebuild/thememiner_driver.py ^
       --output_name out\M_vs_CK_analysis ^
       --input_genes input\bnapus\SSR\M_vs_CK_filtered_genes.csv
 
@@ -34,7 +34,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-# This module lives under main/agents/BioTheme_Agent/2_Themebuild/, main/ is four levels up;
+# This module lives under main/agents/BioTheme_Agent/3_Themebuild/, main/ is four levels up;
 # the three step modules are imported via importlib with absolute dotted paths, which requires
 # main/ on sys.path.
 MAIN_DIR = Path(__file__).resolve().parents[3]
@@ -205,9 +205,9 @@ def run_thememiner(config: dict[str, Any]) -> dict[str, Any]:
     # (LLM theme naming + writing Thememiner.json). All three steps use theme_dir as the
     # workspace, with input paths passed in by run_thememiner. Directories starting with a
     # digit cannot be written in import statements, so absolute dotted paths via importlib.
-    step1 = importlib.import_module("agents.BioTheme_Agent.2_Themebuild.step1_kappa_clustering")
-    step2 = importlib.import_module("agents.BioTheme_Agent.2_Themebuild.step2_core_terms")
-    step3 = importlib.import_module("agents.BioTheme_Agent.2_Themebuild.step3_llm_theme")
+    step1 = importlib.import_module("agents.BioTheme_Agent.3_Themebuild.step1_kappa_clustering")
+    step2 = importlib.import_module("agents.BioTheme_Agent.3_Themebuild.step2_core_terms")
+    step3 = importlib.import_module("agents.BioTheme_Agent.3_Themebuild.step3_llm_theme")
     step1.run(
         outdir=str(theme_dir), go_path=str(go_path), kegg_path=str(kegg_path),
         resolution=config.get("resolution"), kappa_edge=config.get("kappa_edge"),

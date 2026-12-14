@@ -52,10 +52,10 @@ in the annotation table, the result may include:
 - `Gene Ontology`: GO annotations.
 
 Columns absent from the source annotation table are not fabricated (except `Gene ID`). The
-module itself writes no files; the run entry `run_BioTheme_Agent.py` (stage 3_Gene_annotate,
+module itself writes no files; the run entry `run_BioTheme_Agent.py` (stage 4_Gene_annotate,
 which drives `geneprofiler_driver.py`) saves the returned table as
 `geneprofiler_agent/GeneProfiler.json`, and additionally saves `gene_id_conversion_map.csv`
-when an ID conversion occurred (published to `BioTheme_Agent/3_Gene_annotate/` after the
+when an ID conversion occurred (published to `BioTheme_Agent/4_Gene_annotate/` after the
 run finishes).
 
 ## Upstream / downstream relationships

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""3_Gene_annotate driver: run gene ID resolution + functional annotation from a raw gene CSV.
+r"""4_Gene_annotate driver: run gene ID resolution + functional annotation from a raw gene CSV.
 
 Migrated from main/run_geneprofiler.py (the old driver was deleted); orchestration logic
 lives in the same directory as the analysis class
-agents/BioTheme_Agent/3_Gene_annotate/gene_annotation.py (GeneProfiler). Artifacts land in
+agents/BioTheme_Agent/4_Gene_annotate/gene_annotation.py (GeneProfiler). Artifacts land in
 <output_name>/geneprofiler_agent/ (old-layout directory name; run_BioTheme_Agent.py
-republishes everything into the new layout BioTheme_Agent/3_Gene_annotate/ after running):
+republishes everything into the new layout BioTheme_Agent/4_Gene_annotate/ after running):
 GeneProfiler.json (gene functional annotation table) and gene_id_conversion_map.csv (ID
 conversion table).
 
 Standalone usage:
-    python main/agents/BioTheme_Agent/3_Gene_annotate/geneprofiler_driver.py ^
+    python main/agents/BioTheme_Agent/4_Gene_annotate/geneprofiler_driver.py ^
       --input_genes input\bnapus\SSR\M_vs_CK_filtered_genes.csv ^
       --output_name out\M_vs_CK_analysis ^
       --species_id 3708 ^

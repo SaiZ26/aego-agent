@@ -32,13 +32,14 @@ Input gene CSV (+ background phenotype YAML, DE table optional)
         ▼
 ┌─────────────────────┐   ┌──────────────────────┐   ┌────────────────────┐   ┌──────────────────┐
 │ BioTheme_Agent      │   │ GenePrioritizer_     │   │ Mechanism_Agent    │   │ Traceviz_Agent   │
-│ 1_Enrich enrichment │──▶│ Agent                │──▶│ Evidence graph +   │──▶│ Provenance       │
-│ 2_Themebuild themes │   │ 1_Gene_PPI PPI       │   │ directional clues  │   │ network HTML     │
-│ 3_Gene_annotate     │   │ 2_Gene_evidence      │   │ Literature expand  │   │ (self-contained  │
-│ 4_Evidence_map      │   │ 3_Gene_Rank RRA      │   │ Generator/Reviewer │   │ ECharts) + LLM   │
-└─────────────────────┘   └──────────────────────┘   │ enforce/assemble   │   │ audit + Plan A   │
-        │                          │                 └────────────────────┘   │ annotation layer │
-        └──────────────────────────┴───────────────────────────┬────────────┴──────────────────┘
+│ 1_Detect_extract    │──▶│ Agent                │──▶│ Evidence graph +   │──▶│ Provenance       │
+│ 2_Enrich enrichment │   │ 1_Gene_PPI PPI       │   │ directional clues  │   │ network HTML     │
+│ 3_Themebuild themes │   │ 2_Gene_evidence      │   │ Literature expand  │   │ (self-contained  │
+│ 4_Gene_annotate     │   │ 3_Gene_Rank RRA      │   │ Generator/Reviewer │   │ ECharts) + LLM   │
+│ 5_Evidence_map      │   │                      │   │ enforce/assemble   │   │ audit + Plan A   │
+└─────────────────────┘   └──────────────────────┘   └────────────────────┘   │ annotation layer │
+        │                          │                           │              └──────────────────┘
+        └──────────────────────────┴───────────────────────────┴──────────────────┘
                                                              ▼
                                              <output_name>/ mirrored per-agent subdirectories
                                              + pipeline.log + timing_summary.{json,md}
@@ -46,7 +47,7 @@ Input gene CSV (+ background phenotype YAML, DE table optional)
 
 | Stage | Runner | Core deliverables | LLM usage |
 |---|---|---|---|
-| BioTheme | `run_BioTheme_Agent.py` | `2_Themebuild/Thememiner.json`, `4_Evidence_map/{final_mapping,theme_gene_pairs}.json` | Theme naming (step3); theme confidence scoring when `--experiment_context` is set |
+| BioTheme | `run_BioTheme_Agent.py` | `1_Detect_extract/input_profile.json`, `3_Themebuild/Thememiner.json`, `5_Evidence_map/{final_mapping,theme_gene_pairs}.json` | Input column judgment (step1, multi-column numeric only); theme naming (step3); theme confidence scoring when `--experiment_context` is set |
 | GenePrioritizer | `run_GenePrioritizer_Agent.py` | `3_Gene_Rank/stage2_final_ranking.csv` (RRA ranking), `2_Gene_evidence/gene_rank.json` | None by default (only `--reason` generates Top-50 rationale text, never used in ranking) |
 | Mechanism | `run_Mechanism_Agent.py` | `03_final/directed_network.tsv + mechanism_text.md` | Generator/Reviewer/Narrator/global synthesis; literature filtering and summarization |
 | Traceviz | `run_Traceviz_Agent.py` | `trace_network.html` (self-contained offline) | Theme/gene node explanations (cached, incremental) |
@@ -107,11 +108,19 @@ Mechanism and Traceviz lack this mechanism and are **read-side adaptive**: when 
 
 ## 3. Stage 1 BioTheme_Agent
 
-**Responsibility**: turn a list of differentially expressed genes into "statistically supported functional themes + a confidence-bearing mapping from every gene to themes".
+**Responsibility**: detect and split the input gene table, then turn the gene list into "statistically supported functional themes + a confidence-bearing mapping from every gene to themes".
 
-### 3.1 1_Enrich: Local GO/KEGG Enrichment Analysis
+### 3.1 1_Detect_extract: Input Gene Table Detection and Split Extraction
 
-Code: `agents/BioTheme_Agent/1_Enrich/{enrich_driver.py, enrich.py, rescue.py, gosim/, medcpt.py}`; data: `main/species/gokegg/`, `main/species/obo_cache/`.
+Code: `agents/BioTheme_Agent/1_Detect_extract/input_profiler.py`.
+
+1. **Format detection (fast path first)**: reads CSV/TSV (`utf-8-sig` / `gbk` fallback), sniffs delimiter and header. Single-column or multi-column tables with no numeric signal resolve directly to `gene_only` with **zero LLM calls**.
+2. **Fused code + LLM judgment**: multi-column tables with numeric signal run deterministic column profiling + optional LLM judgment (`GLM_*` from `main/.env`, disabled with `--no_input_llm` / `--no_llm`; failures degrade cleanly to code rules) and fuse under `manual override > validated LLM > code`.
+3. **Split & cache**: writes `genes.csv`, optional `de_table.csv` (`gene, logFC, padj?, baseMean?`) or `expression_table.csv` (`gene, expression`), and `input_profile.json` into `<input_dir>/<stem>.parsed/` (keyed by source sha256 + rule version + model + overrides); publishes a manifest copy to `<out>/BioTheme_Agent/1_Detect_extract/input_profile.json` for downstream auto-discovery (`de_table.csv` → GenePrioritizer + Mechanism; `expression_table.csv` → GenePrioritizer only).
+
+### 3.2 2_Enrich: Local GO/KEGG Enrichment Analysis
+
+Code: `agents/BioTheme_Agent/2_Enrich/{enrich_driver.py, enrich.py, rescue.py, gosim/, medcpt.py}`; data: `main/species/gokegg/`, `main/species/obo_cache/`.
 
 Flow (enrich_driver runs in order):
 
@@ -133,13 +142,13 @@ Flow (enrich_driver runs in order):
    - **Semantic gate**: GO uses Wang semantic similarity (`gosim/wang.py`, edge-weight-propagation term-DAG graph similarity, IC-independent; formulas in `SUPPLEMENT_FACTS.md` §1, cached in `main/species/wang_sv_cache/`) ≥ **0.70**; KEGG uses MedCPT sentence-vector cosine ≥ **0.844**;
    - **Gene gate**: DAVID-style kappa statistic ≥ **0.35**. Kappa is computed on the **DEG list universe (0/1 gene vectors with N=|G|)**, measuring the overlap strength of the two terms' hit genes;
    - Passing both gates → merged into `rescue_filter/go_sig_merged.json`, but **`significant:false` is retained** — never impersonating statistical significance.
-7. **Outputs** (`<out>/BioTheme_Agent/1_Enrich/gokegg/`): `go_sig_terms.json`, `go_nonsig_terms.json`, `go_highlighted_terms.json`, `kegg_sig_terms.json`, `kegg_nonsig_terms.json`, `rescue_filter/go_sig_merged.json`. Each term record carries `{native, name, description, p_value, p_adjusted, term_size, intersection_size, genes, significant, source}`.
+7. **Outputs** (`<out>/BioTheme_Agent/2_Enrich/gokegg/`): `go_sig_terms.json`, `go_nonsig_terms.json`, `go_highlighted_terms.json`, `kegg_sig_terms.json`, `kegg_nonsig_terms.json`, `rescue_filter/go_sig_merged.json`. Each term record carries `{native, name, description, p_value, p_adjusted, term_size, intersection_size, genes, significant, source}`.
 
-### 3.2 2_Themebuild: Theme (Functional Module) Construction
+### 3.3 3_Themebuild: Theme (Functional Module) Construction
 
-Code: `agents/BioTheme_Agent/2_Themebuild/{thememiner_driver.py, step1_kappa_clustering.py, step2_core_terms.py, step3_llm_theme.py}`.
+Code: `agents/BioTheme_Agent/3_Themebuild/{thememiner_driver.py, step1_kappa_clustering.py, step2_core_terms.py, step3_llm_theme.py}`.
 
-- **step1 kappa clustering**: all candidate terms from the previous step are nodes; the DAVID kappa between terms (0/1 gene vectors, universe = DEG list) is the edge weight; edges are built at **kappa ≥ 0.30**; Louvain community detection yields initial modules, followed by **recursive subdivision** (re-cluster within each module until stable), producing modules `M01…Mnn`; terms that fit no module go into the "unassigned module" **M00** (M00 is not a theme, only a backfill pool — see 3.4).
+- **step1 kappa clustering**: all candidate terms from the previous step are nodes; the DAVID kappa between terms (0/1 gene vectors, universe = DEG list) is the edge weight; edges are built at **kappa ≥ 0.30**; Louvain community detection yields initial modules, followed by **recursive subdivision** (re-cluster within each module until stable), producing modules `M01…Mnn`; terms that fit no module go into the "unassigned module" **M00** (M00 is not a theme, only a backfill pool — see 3.5).
 - **step2 core term selection**: each term in a module gets a composite dedup score
 
   ```
@@ -153,15 +162,15 @@ Code: `agents/BioTheme_Agent/2_Themebuild/{thememiner_driver.py, step1_kappa_clu
   - `01_term_table.csv`: details of all terms (module/description/source/category/p_value/p_adjusted/significant/rescued/genes, genes separated by `/`)
   - `03_module_themes.csv`: module-level labels (label_en/label_zh/coherent/n_core/best_p_adjusted/rationale)
 
-### 3.3 3_Gene_annotate: Gene Functional Annotation (GeneProfiler)
+### 3.4 4_Gene_annotate: Gene Functional Annotation (GeneProfiler)
 
-Code: `agents/BioTheme_Agent/3_Gene_annotate/geneprofiler_driver.py + gene_annotation.py`.
+Code: `agents/BioTheme_Agent/4_Gene_annotate/geneprofiler_driver.py + gene_annotation.py`.
 
-For every gene resolved in step 1, a functional profile is generated by joining tables, with KEGG pathway annotations appended. Output is a **column-oriented JSON** `GeneProfiler.json`: `{Gene ID, Function, Family, Domains, Subcellular_location, Gene Ontology, KEGG pathway}`, with multi-values separated by `" | "` (KEGG entries further separated by `;`). This annotation is the annotation foundation for later semantic scoring (gene_relevance) and mechanism clue mining (§5.3).
+For every gene resolved from the input gene list, a functional profile is generated by joining tables, with KEGG pathway annotations appended. Output is a **column-oriented JSON** `GeneProfiler.json`: `{Gene ID, Function, Family, Domains, Subcellular_location, Gene Ontology, KEGG pathway}`, with multi-values separated by `" | "` (KEGG entries further separated by `;`). This annotation is the annotation foundation for later semantic scoring (gene_relevance) and mechanism clue mining (§5.3).
 
-### 3.4 4_Evidence_map: Three-Stage Gene→Theme Mapping
+### 3.5 5_Evidence_map: Three-Stage Gene→Theme Mapping
 
-Code: `agents/BioTheme_Agent/4_Evidence_map/evidence_map.py`. The goal is to find a theme assignment for **every input gene** with an interpretable confidence. The three stages run in priority order and are naturally non-overlapping:
+Code: `agents/BioTheme_Agent/5_Evidence_map/evidence_map.py`. The goal is to find a theme assignment for **every input gene** with an interpretable confidence. The three stages run in priority order and are naturally non-overlapping:
 
 | Stage | Name | Logic |
 |---|---|---|
@@ -190,7 +199,7 @@ Code: `agents/BioTheme_Agent/4_Evidence_map/evidence_map.py`. The goal is to fin
   i.e. core-term mappings have a **floor of 0.75**, asymptotically approaching 1.0 as evidence accumulates.
 - **Planteome injection**: plant phenotype ontology annotations from `main/species/planteome/` participate in mapping; genes with Planteome evidence are recorded with the 0.85 coefficient.
 
-**Outputs** (`4_Evidence_map/`):
+**Outputs** (`5_Evidence_map/`):
 
 - `final_mapping.json`: `{genes: [{Gene ID, matches: [{theme_id, confidence, rationale, mapping_source, evidence_terms, semantic_score}]}]}`
 - `theme_gene_pairs.json`: per-theme `{theme_id, Gene ID(space-separated), theme_confidence, theme_confidence_mode, mean_gene_confidence, core_term_similarity, llm_relevance_score}`
@@ -229,7 +238,7 @@ Code: `agents/BioTheme_Agent/4_Evidence_map/evidence_map.py`. The goal is to fin
 
 Code: `agents/GenePrioritizer_Agent/2_Gene_evidence/evidence_score.py` (SCORE_VERSION=`deterministic-medcpt-twofactor-v3`). **Zero LLM throughout except for optional `--reason`**, so scoring is fully reproducible.
 
-**Deterministic MedCPT encoder** (same conventions as `1_Enrich/medcpt.py`): random seed 0 + `torch.use_deterministic_algorithms(True)`; masked-mean pooling + L2 normalization; batch 64, max_len 256; text hash → npz embedding cache (reused across runs).
+**Deterministic MedCPT encoder** (same conventions as `2_Enrich/medcpt.py`): random seed 0 + `torch.use_deterministic_algorithms(True)`; masked-mean pooling + L2 normalization; batch 64, max_len 256; text hash → npz embedding cache (reused across runs).
 
 **Theme anchors**: a theme's anchor text = the **standard names of its GO/KEGG terms themselves** (a `term_name_map` is built from the enrichment term files, priority highlighted>sig>nosig, first-name-wins) — **deterministic, not using LLM theme names**. If a term exists but its name cannot be found, an error is raised immediately (to prevent anchors silently disappearing).
 
@@ -243,7 +252,7 @@ Theme side:
 
 Gene side (gene_relevance, "how relevant this gene's annotations are to the research context"):
   Each annotation view (Function/GO/…) is cosined against the background text → view_similarities
-  relevance = mean(view_similarities) × annotation_coefficient    # coefficient table in §3.4
+  relevance = mean(view_similarities) × annotation_coefficient    # coefficient table in §3.5
 
 Gene × theme (theme_evidence, "how much evidence the theme mapping gives this gene"):
   theme_evidence = 0.70 × max_i(confidence_i × theme_weight_i)
@@ -297,7 +306,7 @@ Code: `agents/Mechanism_Agent/mechanism_generator_rank_aware.py` (~4500 lines, `
 ### 5.1 Analysis Scope and Inputs
 
 - Scope priority: `--gene_ids` > `--input_genes` CSV > **RRA top-N** (default 20); plus `--top_families` (top N families by summed family final_score, all genes of those families).
-- Inputs (read-side adaptive layout): Thememiner.json, 4_Evidence_map annotations/mappings, PPI edges (optional), gene_rank.json, stage2_final_ranking.csv, background YAML, DE table (optional).
+- Inputs (read-side adaptive layout): Thememiner.json, 5_Evidence_map annotations/mappings, PPI edges (optional), gene_rank.json, stage2_final_ranking.csv, background YAML, DE table (optional).
 - `max_genes=300` cap; `--dry_run` only emits the batching plan (0 LLM calls).
 
 ### 5.2 Evidence Graph (Citable Evidence IDs)
@@ -423,7 +432,7 @@ Code: `agents/Traceviz_Agent/{build_trace_network.py, data_loading.py, graph_bui
 
 ### 6.1 Data Loading (data_loading.py)
 
-- **Multi-generation layout fallback**: `resolve()` walks the `_DIRS` table "new layout (mirrors main/agents) → legacy numbering → flat legacy name" and takes the first existing path (e.g. enrich: `BioTheme_Agent/1_Enrich` → `enrich_agent`).
+- **Multi-generation layout fallback**: `resolve()` walks the `_DIRS` table "new layout (mirrors main/agents) → legacy numbering → flat legacy name" and takes the first existing path (e.g. enrich: `BioTheme_Agent/2_Enrich` → `BioTheme_Agent/1_Enrich` → `enrich_agent`).
 - **GO/KEGG dual indexes**: `load_term_stats` (priority version: go_sig_merged → go_nonsig → go_highlighted; kegg_sig → kegg_nonsig) for display; `load_term_stats_all` (**union version**: genes take the union, p takes the minimum, rescued takes OR, with `01_term_table`'s rescued field taking precedence) **exclusively for auditing** — priority-based overrides would drop genes from overridden files, creating false "unsupported" labels.
 - **PPI partners**: `all_themes_ppi_edges.json` → top-8 partners per gene (same partner across themes takes the highest score + theme list ≤6) + a `pair_best` per-pair best-score index (max of the pair's scores across themes).
 - **RRA ranking**: `stage2_final_ranking.csv` loaded with all fields (three-leg ranks/raw values/rra_best_k…); when missing, falls back to genes_order at the bottom.
@@ -523,11 +532,11 @@ Structural validation before rendering; any failure raises and aborts: ① gene 
 
 ### 7.2 MedCPT Sentence Vector Encoder
 
-`BioTheme_Agent/1_Enrich/medcpt.py`: a **deterministic wrapper** around the BioTerm library's MedCPT model (seed 0, deterministic algorithms, masked-mean + L2, batch 64, max_len 256), with text-hash npz caching. Shared by 1_Enrich (KEGG semantic gate), 4_Evidence_map (semantic mapping), and 2_Gene_evidence (background/anchor/annotation encoding); embedding caches are also centralized in `main/species/{evidence_embedding_cache, gene_rank_embedding_cache}`.
+`BioTheme_Agent/2_Enrich/medcpt.py`: a **deterministic wrapper** around the BioTerm library's MedCPT model (seed 0, deterministic algorithms, masked-mean + L2, batch 64, max_len 256), with text-hash npz caching. Shared by 2_Enrich (KEGG semantic gate), 5_Evidence_map (semantic mapping), and 2_Gene_evidence (background/anchor/annotation encoding); embedding caches are also centralized in `main/species/{evidence_embedding_cache, gene_rank_embedding_cache}`.
 
 ### 7.3 GO Semantic Similarity (gosim)
 
-`BioTheme_Agent/1_Enrich/gosim/{wang.py, ic.py}`: **Wang graph semantic similarity** (edge-weight propagation over the term-DAG, S-value aggregation; actually used by the pipeline), cached in `main/species/wang_sv_cache/`. Used by the rescue v5 semantic gate (≥0.70). `ic.py` additionally implements four IC-type similarities (Resnik/Lin/Rel/Jiang), **exported but unused by the pipeline**. Full formulas in `SUPPLEMENT_FACTS.md` §1.
+`BioTheme_Agent/2_Enrich/gosim/{wang.py, ic.py}`: **Wang graph semantic similarity** (edge-weight propagation over the term-DAG, S-value aggregation; actually used by the pipeline), cached in `main/species/wang_sv_cache/`. Used by the rescue v5 semantic gate (≥0.70). `ic.py` additionally implements four IC-type similarities (Resnik/Lin/Rel/Jiang), **exported but unused by the pipeline**. Full formulas in `SUPPLEMENT_FACTS.md` §1.
 
 ### 7.4 Species and Reference Data (main/species/)
 
@@ -556,10 +565,11 @@ Structure of `<output_name>/` after one fully successful run:
 ├── pipeline.log                      # Real-time per-stage log (tee)
 ├── timing_summary.json / .md         # stage + step two-level timings
 ├── BioTheme_Agent/
-│   ├── 1_Enrich/gokegg/*.json + rescue_filter/go_sig_merged.json
-│   ├── 2_Themebuild/{Thememiner.json, 01_term_table.csv, 03_module_themes.csv, …}
-│   ├── 3_Gene_annotate/GeneProfiler.json
-│   └── 4_Evidence_map/{final_mapping.json, theme_gene_pairs.json, stage*.json}
+│   ├── 1_Detect_extract/input_profile.json
+│   ├── 2_Enrich/gokegg/*.json + rescue_filter/go_sig_merged.json
+│   ├── 3_Themebuild/{Thememiner.json, 01_term_table.csv, 03_module_themes.csv, …}
+│   ├── 4_Gene_annotate/GeneProfiler.json
+│   └── 5_Evidence_map/{final_mapping.json, theme_gene_pairs.json, stage*.json}
 ├── GenePrioritizer_Agent/
 │   ├── 1_Gene_PPI/…(per theme) + all_themes/ + ppi_gene_features{,_summary}.json
 │   ├── 2_Gene_evidence/{gene_rank.json, deterministic/*.json}
@@ -580,6 +590,7 @@ Key "hand-off files" (upstream→downstream contracts):
 
 | File | Producer → Consumer |
 |---|---|
+| `1_Detect_extract/input_profile.json` (+ `<stem>.parsed/{genes,de_table,expression_table}.csv`) | BioTheme(1) → BioTheme(2–5) / GenePrioritizer(3) / Mechanism |
 | `Thememiner.json` / `01_term_table.csv` | BioTheme → GenePrioritizer/Mechanism/Traceviz |
 | `final_mapping.json` / `theme_gene_pairs.json` | BioTheme → GenePrioritizer (anchors/confidences) / Traceviz (provenance) |
 | `all_themes_ppi_edges.json` / `ppi_gene_features.json` | GenePrioritizer(1) → Mechanism (EV-PPI) / Traceviz |

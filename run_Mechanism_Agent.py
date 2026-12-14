@@ -8,8 +8,8 @@ mechanism regulatory network with per-edge evidence and mechanism explanation
 text (network first, text narrates the network).
 
 Inputs (mirroring the current main/agents/ layout, old directory names as automatic fallback):
-    <output>/BioTheme_Agent/2_Themebuild/Thememiner.json            theme definitions
-    <output>/BioTheme_Agent/4_Evidence_map/                          annotations/mappings
+    <output>/BioTheme_Agent/3_Themebuild/Thememiner.json            theme definitions
+    <output>/BioTheme_Agent/5_Evidence_map/                          annotations/mappings
     <output>/GenePrioritizer_Agent/1_Gene_PPI/                       PPI edges (optional)
     <output>/GenePrioritizer_Agent/2_Gene_evidence/gene_rank.json    scoring
     <output>/GenePrioritizer_Agent/3_Gene_Rank/
@@ -22,14 +22,7 @@ Outputs:
         00_evidence/  evidence graph and direction clues (offline queryable; includes EV-LIT-<gene> literature evidence)
         01_generator/ 02_review/  generation/audit intermediate artifacts
         03_final/     directed_network.tsv + network_summary.json + mechanism text
-        04_global/    (--global_synthesis global narrative; gene phenotype direction prediction
-                      artifacts such as gene_direction_prediction_direct.csv)
-
-Analysis flow: first run mechanism_generator_rank_aware.py to generate the mechanism
-regulatory network and mechanism text, then run gene_direction_predict.py for gene
-phenotype direction prediction (positive/negative/unknown, results written to
-<output>/Mechanism_Agent/04_global/); --no_direction_predict disables the direction
-prediction step.
+        04_global/    (--global_synthesis global narrative)
 
 Analysis scope (priority high to low, pick one of three):
     --gene_ids G1,G2      explicit gene list
@@ -43,7 +36,6 @@ Usage (defaults match the current task of this project):
     python run_Mechanism_Agent.py --gene_ids BnaC04G0050900ZS,BnaC01G0240100ZS
     python run_Mechanism_Agent.py --dry_run          # 0 LLM calls, validates batching only
     python run_Mechanism_Agent.py --no_literature    # disable literature search/summary extension
-    python run_Mechanism_Agent.py --no_direction_predict  # disable gene phenotype direction prediction
 
 Literature extension (enabled by default): two retrieval pools per gene — the
 gene id/symbol ladder pool plus the bare-symbol pool (species constraint removed,
@@ -66,11 +58,12 @@ exist under <output_name> (run run_BioTheme_Agent.py + run_GenePrioritizer_Agent
 
 LLM configuration is read from main/.env (GLM_* / BASE_URL / API_KEY / MODEL),
 overridable via --api_url / --api_key / --model. Expression direction extension:
-when dispatched by run_pipeline, the InputParse_Agent-derived DE table is forwarded
-automatically (canonical column names gene/logFC/padj/baseMean); when run
-standalone without --deg_table, the DE table is auto-discovered from the
-<output>/InputParse_Agent/ manifest, disabled if absent; pass a CSV path to
---deg_table to enable explicitly, or pass an empty string "" to force-disable.
+when dispatched by run_pipeline, the BioTheme_Agent/1_Detect_extract-derived DE
+table is forwarded automatically (canonical column names gene/logFC/padj/baseMean);
+when run standalone without --deg_table, the DE table is auto-discovered from the
+<output>/BioTheme_Agent/1_Detect_extract/ manifest (with legacy InputParse_Agent/
+fallback), disabled if absent; pass a CSV path to --deg_table to enable explicitly,
+or pass an empty string "" to force-disable.
 """
 
 from __future__ import annotations
@@ -79,7 +72,6 @@ import argparse
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -91,7 +83,6 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 ROOT_DIR = Path(__file__).resolve().parent
 MAIN_DIR = ROOT_DIR / "main"
 AGENT_SCRIPT = MAIN_DIR / "agents" / "Mechanism_Agent" / "mechanism_generator_rank_aware.py"
-PREDICT_SCRIPT = MAIN_DIR / "agents" / "Mechanism_Agent" / "gene_direction_predict.py"
 
 # Windows consoles default to GBK; printing Chinese/emoji triggers UnicodeEncodeError; force UTF-8.
 for _stream in (sys.stdout, sys.stderr):
@@ -155,7 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- expression direction extension (DEG table) ---
     parser.add_argument("--deg_table", default=None,
                         help="DEG table CSV (gene column + logFC column, enables the expression direction extension); "
-                             "by default auto-discovers the InputParse_Agent-derived DE table (disabled if absent); "
+                             "by default auto-discovers the BioTheme_Agent/1_Detect_extract-derived DE table (disabled if absent); "
                              "pass an empty string \"\" to force-disable")
     parser.add_argument("--deg_label", action="append", default=None,
                         help="label for each DEG table (defaults rep1/rep2/...)")
@@ -183,16 +174,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no_review", action="store_true", help="skip the independent audit")
     parser.add_argument("--thinking", action="store_true",
                         help="enable the model chain of thought (off by default to guarantee deterministic JSON)")
-    # --- gene phenotype direction prediction (gene_direction_predict.py, writes to 04_global/) ---
-    parser.add_argument("--no_direction_predict", action="store_true",
-                        help="disable the gene phenotype direction prediction step (by default runs after the mechanism network is generated, "
-                             "results written to <output>/Mechanism_Agent/04_global/)")
-    parser.add_argument("--direction_llm_workers", type=int, default=6,
-                        help="number of concurrent LLM threads for direction prediction (default 6)")
-    parser.add_argument("--direction_consistency_check", action="store_true",
-                        help="direction prediction: shuffle the literature order and re-judge once; inconsistent directions -> unknown")
-    parser.add_argument("--direction_model", default=None,
-                        help="model used for direction prediction (defaults to GLM_MODEL_NAME from main/.env)")
     # --- misc ---
     parser.add_argument("--dry_run", action="store_true",
                         help="only prepare batches and print the plan (0 LLM calls)")
@@ -259,52 +240,24 @@ def _emit_stage_timings(agent_dir: str, points: list[tuple[str, float]]) -> None
             print(f"[timing] {agent_dir}/{name}\t{t1 - t0:.1f}")
 
 
-def _run_direction_predict(args: argparse.Namespace, output_name: str,
-                           deg_table: str | None = None) -> bool:
-    """Run gene_direction_predict.py as a subprocess (results written to <output>/Mechanism_Agent/04_global/).
-
-    Returns True for a successful run/skip, False for a failure."""
-    if not PREDICT_SCRIPT.exists():
-        print(f"[Mechanism_Agent] direction prediction script not found, skipping: {PREDICT_SCRIPT}")
-        return True
-    cmd = [
-        sys.executable, str(PREDICT_SCRIPT),
-        "--output_name", output_name,
-        "--llm_workers", str(args.direction_llm_workers),
-    ]
-    if deg_table:
-        cmd += ["--deg_table", deg_table]
-    if args.direction_model:
-        cmd += ["--model", args.direction_model]
-    if args.direction_consistency_check:
-        cmd.append("--consistency_check")
-    print(f"\n[Mechanism_Agent] running gene phenotype direction prediction: {' '.join(cmd)}", flush=True)
-    t0 = time.perf_counter()
-    proc = subprocess.run(cmd)
-    elapsed = time.perf_counter() - t0
-    if proc.returncode != 0:
-        print(f"[Mechanism_Agent] direction prediction failed (rc={proc.returncode}, "
-              f"took {elapsed:.0f}s)", flush=True)
-        return False
-    print(f"[Mechanism_Agent] direction prediction done, took {elapsed:.0f}s "
-          f"(results: {Path(output_name) / 'Mechanism_Agent' / '04_global'})", flush=True)
-    return True
-
-
 def _manifest_de_table(output_name: str) -> Path | None:
-    """Discover the derived DE table from the InputParse_Agent manifest (expression tables are not consumed)."""
-    manifest = Path(output_name) / "InputParse_Agent" / "input_profile.json"
-    if not manifest.is_file():
+    """Discover the derived DE table from the BioTheme_Agent/1_Detect_extract manifest (with legacy InputParse_Agent fallback; expression tables are not consumed)."""
+    for manifest in (
+        Path(output_name) / "BioTheme_Agent" / "1_Detect_extract" / "input_profile.json",
+        Path(output_name) / "InputParse_Agent" / "input_profile.json",
+    ):
+        if not manifest.is_file():
+            continue
+        try:
+            obj = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        rel = (obj.get("outputs") or {}).get("de_table")
+        path = Path(rel) if rel else None
+        if path is not None and path.is_file():
+            print(f"[Mechanism_Agent] using BioTheme_Agent/1_Detect_extract-derived DE table: {path}")
+            return path
         return None
-    try:
-        obj = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    rel = (obj.get("outputs") or {}).get("de_table")
-    path = Path(rel) if rel else None
-    if path is not None and path.is_file():
-        print(f"[Mechanism_Agent] using InputParse_Agent-derived DE table: {path}")
-        return path
     return None
 
 
@@ -408,17 +361,6 @@ def main() -> None:
             print(f"    - {p.name}")
     print(f"  audit stats            : pass={result.get('n_pass')}, revise={result.get('n_revise')}, "
           f"edge claims={result.get('n_claims')}")
-
-    # step 2: gene phenotype direction prediction (enabled by default; skipped by --dry_run or --no_direction_predict)
-    if args.dry_run:
-        return
-    if args.no_direction_predict:
-        print("[Mechanism_Agent] gene phenotype direction prediction skipped (--no_direction_predict)")
-        return
-    if not _run_direction_predict(
-            args, config["output_name"],
-            deg_tables[0] if deg_tables else None):
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":

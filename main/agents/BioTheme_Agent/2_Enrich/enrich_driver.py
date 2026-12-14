@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""1_Enrich driver: orchestration and caching for primary enrichment +
+r"""2_Enrich driver: orchestration and caching for primary enrichment +
 quantitative GO/KEGG rescue.
 
 Migrated from main/run_enrich.py (that old driver has been deleted); the
 orchestration + caching logic lives alongside the analysis module in
-agents/BioTheme_Agent/1_Enrich/enrich.py.
+agents/BioTheme_Agent/2_Enrich/enrich.py.
 Functions and cache layout are unchanged: <output_name>/enrich_agent/{gokegg,rescue_filter}/.
 Directory names keep the old layout (run_BioTheme_Agent.py republishes into the
 new agent layout after the run).
 
 Standalone usage:
-    python main/agents/BioTheme_Agent/1_Enrich/enrich_driver.py \
+    python main/agents/BioTheme_Agent/2_Enrich/enrich_driver.py \
         --input_genes input-clean-new/DEG__M_N_intersection_genes.csv \
         --output_name out/new --species_id 3708 --genome_token ZS11.v0
 """
@@ -31,7 +31,7 @@ from typing import Any
 # numpy(MKL)+torch OpenMP conflict guard: must run before importing torch (enrich.py).
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-# This module lives under main/agents/BioTheme_Agent/1_Enrich/; main/ is four levels up.
+# This module lives under main/agents/BioTheme_Agent/2_Enrich/; main/ is four levels up.
 # go_enrich / the agents namespace package / utils/genome_resolver all resolve from main/.
 MAIN_DIR = Path(__file__).resolve().parents[3]
 for _p in (str(MAIN_DIR), str(MAIN_DIR / "utils")):
@@ -283,7 +283,7 @@ def _enrich_class():
     # Directories starting with a digit cannot be written as import statements;
     # use an importlib absolute dotted path (sys.modules caches automatically;
     # lazy import keeps torch load timing unchanged).
-    module = importlib.import_module("agents.BioTheme_Agent.1_Enrich.enrich")
+    module = importlib.import_module("agents.BioTheme_Agent.2_Enrich.enrich")
     return module.Enrich
 
 

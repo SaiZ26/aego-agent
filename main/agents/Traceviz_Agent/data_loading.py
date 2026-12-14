@@ -5,10 +5,11 @@ The dataset root supports multiple layout generations, uniformly resolved via re
 by "latest first, old name fallback":
 
   current layout (mirrors main/agents/<Agent>/<step>, e.g. out/new):
-    BioTheme_Agent/1_Enrich/             gokegg/*.json + rescue_filter/go_sig_merged.json
-    BioTheme_Agent/2_Themebuild/         Thememiner.json / 01_term_table.csv / 03_module_themes.csv
-    BioTheme_Agent/3_Gene_annotate/      GeneProfiler.json
-    BioTheme_Agent/4_Evidence_map/       final_mapping.json / theme_gene_pairs.json
+    BioTheme_Agent/1_Detect_extract/     input_profile.json
+    BioTheme_Agent/2_Enrich/             gokegg/*.json + rescue_filter/go_sig_merged.json
+    BioTheme_Agent/3_Themebuild/         Thememiner.json / 01_term_table.csv / 03_module_themes.csv
+    BioTheme_Agent/4_Gene_annotate/      GeneProfiler.json
+    BioTheme_Agent/5_Evidence_map/       final_mapping.json / theme_gene_pairs.json
     GenePrioritizer_Agent/1_Gene_PPI/        all_themes/all_themes_ppi_edges.json
     GenePrioritizer_Agent/2_Gene_evidence/   gene_rank.json / deterministic/theme_scores.json
     GenePrioritizer_Agent/3_Gene_Rank/       stage2_final_ranking.csv (RRA rank, rank-aware)
@@ -53,11 +54,11 @@ GENE_SYMBOL_MAP_FILENAMES = ("top20_gene_symbols.csv", "gene_symbol_map.csv")
 # input subdirectories: current layout (mirrors main/agents/) first, old numbered layout /
 # old directory names as fallback
 _DIRS = {
-    "enrich": ("BioTheme_Agent/1_Enrich", "enrich_agent"),
-    "themes": ("BioTheme_Agent/2_Themebuild", "thememiner_agent"),
-    "profiler": ("BioTheme_Agent/3_Gene_annotate",
+    "enrich": ("BioTheme_Agent/2_Enrich", "BioTheme_Agent/1_Enrich", "enrich_agent"),
+    "themes": ("BioTheme_Agent/3_Themebuild", "BioTheme_Agent/2_Themebuild", "thememiner_agent"),
+    "profiler": ("BioTheme_Agent/4_Gene_annotate", "BioTheme_Agent/3_Gene_annotate",
                  "GenePrioritizer_Agent/1_Gene_annotate", "geneprofiler_agent"),
-    "evidence": ("BioTheme_Agent/4_Evidence_map",
+    "evidence": ("BioTheme_Agent/5_Evidence_map", "BioTheme_Agent/4_Evidence_map",
                  "GenePrioritizer_Agent/2_Evidence_map", "evidence_agent"),
     "ppi": ("GenePrioritizer_Agent/1_Gene_PPI",
             "GenePrioritizer_Agent/3_Gene_PPI", "evidence_agent/ppi_api"),

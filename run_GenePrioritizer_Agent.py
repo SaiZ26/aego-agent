@@ -21,8 +21,8 @@ Usage (defaults match the current task of this project):
       --species_id 3708 --genome_token ZS11.v0 --species bnapus
 
 Output layout (mirrors the <Agent>/<step> directories of main/agents/):
-    <output_name>/BioTheme_Agent/{1_Enrich, 2_Themebuild, 3_Gene_annotate,
-        4_Evidence_map}/                              (produced by run_BioTheme_Agent.py)
+    <output_name>/BioTheme_Agent/{1_Detect_extract, 2_Enrich, 3_Themebuild,
+        4_Gene_annotate, 5_Evidence_map}/             (produced by run_BioTheme_Agent.py)
     <output_name>/GenePrioritizer_Agent/{1_Gene_PPI, 2_Gene_evidence,
         3_Gene_Rank}/
 The agent code internally still reads/writes the old directory names (evidence_agent/
@@ -105,13 +105,20 @@ def _load_step_module(step_dir: str, filename: str, module_name: str):
 # their artifacts.
 _STEP_DIR_MAP: list[tuple[str, str]] = [
     # (old relative path,                          new relative path)
-    ("enrich_agent", "BioTheme_Agent/1_Enrich"),
-    ("thememiner_agent", "BioTheme_Agent/2_Themebuild"),
-    ("evidence_agent", "BioTheme_Agent/4_Evidence_map"),
+    ("enrich_agent", "BioTheme_Agent/2_Enrich"),
+    ("thememiner_agent", "BioTheme_Agent/3_Themebuild"),
+    ("evidence_agent", "BioTheme_Agent/5_Evidence_map"),
     ("evidence_agent/ppi_api", "GenePrioritizer_Agent/1_Gene_PPI"),
     ("geneprioritizer_agent", "GenePrioritizer_Agent/2_Gene_evidence"),
     ("gene_rank_agent", "GenePrioritizer_Agent/3_Gene_Rank"),
 ]
+
+# Pre-migration BioTheme_Agent step paths (before 1_Detect_extract was merged in)
+_PREV_STEP_ALIASES: dict[str, str] = {
+    "enrich_agent": "BioTheme_Agent/1_Enrich",
+    "thememiner_agent": "BioTheme_Agent/2_Themebuild",
+    "evidence_agent": "BioTheme_Agent/4_Evidence_map",
+}
 
 
 def _move_merge(src: Path, dst: Path) -> None:
@@ -136,9 +143,17 @@ def _adopt_legacy_layout(output_base: Path) -> None:
     ppi_api), hence sorted by path depth ascending."""
     for legacy_rel, new_rel in sorted(_STEP_DIR_MAP, key=lambda p: p[0].count("/")):
         legacy, new = output_base / legacy_rel, output_base / new_rel
-        if new.is_dir() and not legacy.exists():
+        if legacy.exists():
+            continue
+        if new.is_dir():
             _move_merge(new, legacy)
             print(f"[layout] adopted {new_rel} -> {legacy_rel} (old directory names during runtime)")
+        elif legacy_rel in _PREV_STEP_ALIASES:
+            prev_rel = _PREV_STEP_ALIASES[legacy_rel]
+            prev = output_base / prev_rel
+            if prev.is_dir():
+                _move_merge(prev, legacy)
+                print(f"[layout] adopted {prev_rel} -> {legacy_rel} (old directory names during runtime)")
 
 
 def _publish_agent_layout(output_base: Path) -> None:
@@ -258,17 +273,22 @@ def step2_gene_evidence(config: dict[str, Any]) -> dict[str, Any]:
 # Step 3: 3_Gene_Rank — RRA multi-signal ranking (scheme 3)
 # =========================================================
 def _manifest_signal_tables(output_base: Path) -> tuple[Path | None, Path | None]:
-    """Read the InputParse_Agent manifest (new/old layouts), returning (de_table, expression_table).
+    """Read the BioTheme_Agent/1_Detect_extract manifest (with legacy InputParse_Agent fallback), returning (de_table, expression_table).
 
-    When the runner executes standalone, run_pipeline publishes a manifest copy to
-    <output_name>/InputParse_Agent/input_profile.json; on direct invocation it can
-    also point to <stem>.parsed/input_profile.json under the input directory
-    (located via the manifest's genes_csv).
+    run_BioTheme_Agent publishes a manifest copy to
+    <output_name>/BioTheme_Agent/1_Detect_extract/input_profile.json; pre-migration
+    runs wrote it to <output_name>/InputParse_Agent/input_profile.json.
     """
-    candidates = [Path(output_base) / "InputParse_Agent" / "input_profile.json"]
-    genes_csv = Path(output_base) / "InputParse_Agent" / "genes.csv"
-    if genes_csv.is_file():
-        candidates.append(genes_csv.parent / "input_profile.json")
+    candidates = [
+        Path(output_base) / "BioTheme_Agent" / "1_Detect_extract" / "input_profile.json",
+        Path(output_base) / "InputParse_Agent" / "input_profile.json",
+    ]
+    for genes_csv in (
+        Path(output_base) / "BioTheme_Agent" / "1_Detect_extract" / "genes.csv",
+        Path(output_base) / "InputParse_Agent" / "genes.csv",
+    ):
+        if genes_csv.is_file():
+            candidates.append(genes_csv.parent / "input_profile.json")
     for manifest in candidates:
         if not manifest.is_file():
             continue
@@ -285,11 +305,11 @@ def _manifest_signal_tables(output_base: Path) -> tuple[Path | None, Path | None
 
 
 def _resolve_de_table(config: dict[str, Any], output_base: Path) -> Path | None:
-    """Pre-check: DE differential analysis results (with logFC) / InputParse expression table.
+    """Pre-check: DE differential analysis results (with logFC) / BioTheme 1_Detect_extract expression table.
 
     Search order: explicit --de_table (missing treated as absent) > the manifest's
-    de_table from InputParse_Agent > its expression_table (no logFC, ranked by the
-    expression column) > project default input-clean-new/merged_DE_results_final_DEG.csv >
+    de_table from BioTheme_Agent/1_Detect_extract > its expression_table (no logFC,
+    ranked by the expression column) > project default input-clean-new/merged_DE_results_final_DEG.csv >
     legacy-layout candidates.
     Missing → the expression leg does not participate in RRA."""
     if config.get("de_table") is not None:
@@ -300,7 +320,7 @@ def _resolve_de_table(config: dict[str, Any], output_base: Path) -> Path | None:
     if de_from_manifest is not None:
         return de_from_manifest
     if expr_from_manifest is not None:
-        print("[3_Gene_Rank] InputParse_Agent provides an expression table (no logFC, "
+        print("[3_Gene_Rank] BioTheme_Agent/1_Detect_extract provides an expression table (no logFC, "
               "ranked by the expression column) → the expression leg participates in RRA")
         return expr_from_manifest
     candidates = [ROOT_DIR / "input-clean-new" / "merged_DE_results_final_DEG.csv"]
@@ -455,8 +475,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="gene annotation embedding cache npz (defaults to auto-resolving main/species/gene_rank_embedding_cache/)")
     # --- step3 arguments ---
     parser.add_argument("--de_table", default=None,
-                        help="DE differential gene results CSV (with logFC; by default prefers the InputParse_Agent "
-                             "derived DE/expression tables, then looks for "
+                        help="DE differential gene results CSV (with logFC; by default prefers the "
+                             "BioTheme_Agent/1_Detect_extract derived DE/expression tables, then looks for "
                              "input-clean-new/merged_DE_results_final_DEG.csv; if missing the "
                              "expression leg does not participate in RRA)")
     parser.add_argument("--network", default=None,
@@ -487,19 +507,25 @@ def main() -> None:
     _adopt_legacy_layout(output_base)
 
     # pre-check: theme and gene-theme mapping results must already exist (otherwise step1/step2 have no input).
-    # term_table/Thememiner.json is produced by BioTheme 2_Themebuild,
-    # theme_mappings_result.json by BioTheme 4_Evidence_map (the direct input of PPI).
-    themes_path = output_base / "thememiner_agent" / "Thememiner.json"
-    alt_themes = output_base / "BioTheme_Agent" / "2_Themebuild" / "Thememiner.json"
-    mapping_path = output_base / "evidence_agent" / "theme_mappings_result.json"
-    alt_mapping = output_base / "BioTheme_Agent" / "4_Evidence_map" / "theme_mappings_result.json"
-    for p, alt, hint in (
-        (themes_path, alt_themes, "generate themes with run_BioTheme_Agent.py"),
-        (mapping_path, alt_mapping, "generate gene-theme mappings with run_BioTheme_Agent.py"),
+    # term_table/Thememiner.json is produced by BioTheme 3_Themebuild,
+    # theme_mappings_result.json by BioTheme 5_Evidence_map (the direct input of PPI).
+    themes_candidates = (
+        output_base / "thememiner_agent" / "Thememiner.json",
+        output_base / "BioTheme_Agent" / "3_Themebuild" / "Thememiner.json",
+        output_base / "BioTheme_Agent" / "2_Themebuild" / "Thememiner.json",
+    )
+    mapping_candidates = (
+        output_base / "evidence_agent" / "theme_mappings_result.json",
+        output_base / "BioTheme_Agent" / "5_Evidence_map" / "theme_mappings_result.json",
+        output_base / "BioTheme_Agent" / "4_Evidence_map" / "theme_mappings_result.json",
+    )
+    for cands, hint in (
+        (themes_candidates, "generate themes with run_BioTheme_Agent.py"),
+        (mapping_candidates, "generate gene-theme mappings with run_BioTheme_Agent.py"),
     ):
-        if not (p.is_file() or alt.is_file()):
+        if not any(p.is_file() for p in cands):
             raise FileNotFoundError(
-                f"neither {p} nor {alt} exists — {hint} first and retry"
+                f"none of {', '.join(str(p) for p in cands)} exists — {hint} first and retry"
             )
 
     result = run_geneprioritizer_agent(config)

@@ -6,7 +6,7 @@ mechanistic hypotheses. Four sequential agents share one output tree:
 
 | Stage | Agent | What it does |
 |---|---|---|
-| 1 | **BioTheme_Agent** | GO/KEGG enrichment → LLM-curated biological themes → per-gene annotation → gene–theme evidence map |
+| 1 | **BioTheme_Agent** | Input CSV detection & split extraction (`1_Detect_extract`) → GO/KEGG enrichment → LLM-curated biological themes → per-gene annotation → gene–theme evidence map |
 | 2 | **GenePrioritizer_Agent** | protein–protein interaction scoring via an external PPI inference API + multi-source evidence fusion → Robust Rank Aggregation (RRA) gene ranking |
 | 3 | **Mechanism_Agent** | directed, per-edge-evidenced regulatory network + mechanistic narrative text (LLM generator/reviewer with a literature-expansion module: Europe PMC / PubMed / OpenAlex / Crossref retrieval, LLM screening and summarisation) |
 | 4 | **Traceviz_Agent** | interactive gene-traceability network HTML (ECharts) with LLM explanations |
@@ -60,7 +60,7 @@ assets are too large for the supplement and are distributed separately
 | Asset | Location | Size | Needed by | How to obtain |
 |---|---|---|---|---|
 | MedCPT article encoder | `main/embedding_model/medcpt/` | ~420 MB | BioTheme (semantic similarity) | `huggingface.co/ncbi/MedCPT-Article-Encoder` — download into that folder |
-| Species gene databases | `main/species/gene-info/`, `main/species/gokegg/`, `main/species/id_xref/` | ~3.7 GB | BioTheme stages 1, 3 | data deposit (see README there) |
+| Species gene databases | `main/species/gene-info/`, `main/species/gokegg/`, `main/species/id_xref/` | ~3.7 GB | BioTheme stages 2, 4 | data deposit (see README there) |
 | GO graph cache | `main/go_graph/go_graph.pkl` | 8 MB | **included**; rebuild with `python main/go_graph/build_go_graph.py --build` from the bundled `go-basic.obo` | — |
 
 Embedding caches under `main/species/*_embedding_cache/`, `obo_cache/` and
@@ -87,14 +87,16 @@ python run_pipeline.py ... --only traceviz     # single stage
 python run_pipeline.py ... --from_stage mechanism   # resume
 ```
 
-Before stage 1, `run_pipeline.py` always runs a lightweight pre-step
-(`run_InputParse_Agent.py`) that detects the input CSV type (gene list /
-DE table / expression table), splits out a deduplicated gene list plus the
-derived DE/expression tables (cached as `<input_stem>.parsed/` next to the
-input file) and feeds the split outputs downstream. `--no_input_llm` /
+As its first step (`1_Detect_extract`), `BioTheme_Agent` (`run_BioTheme_Agent.py`)
+detects the input CSV type (gene list / DE table / expression table), splits out
+a deduplicated gene list plus any derived DE/expression tables (cached as
+`<input_stem>.parsed/` next to the input file and published as
+`BioTheme_Agent/1_Detect_extract/input_profile.json`), and feeds the split
+outputs to the remaining BioTheme steps and downstream agents. `--no_input_llm` /
 `--force_inputparse` / `--input_type/--gene_col/--logfc_col/--padj_col/--expr_cols`
-control the detection; `--de_table` overrides the derived DE table
-(pass `""` to disable the expression-direction extension).
+control the detection (pass `--parse_only` to `run_BioTheme_Agent.py` to stop
+after step 1); `--de_table` overrides the derived DE table (pass `""` to disable
+the expression-direction extension).
 
 ### Single agents
 
@@ -119,8 +121,7 @@ validate wiring. A tiny example input lives in `examples/tpj_test100/`
 
 ```
 <output_name>/
-├── InputParse_Agent/      input_profile.json (manifest copy)
-├── BioTheme_Agent/       1_Enrich/ 2_Themebuild/ 3_Gene_annotate/ 4_Evidence_map/
+├── BioTheme_Agent/         1_Detect_extract/ 2_Enrich/ 3_Themebuild/ 4_Gene_annotate/ 5_Evidence_map/
 ├── GenePrioritizer_Agent/  1_Gene_PPI/ 2_Gene_evidence/ 3_Gene_Rank/stage2_final_ranking.csv
 ├── Mechanism_Agent/        00_literature/ 00_evidence/ 01_generator/ 02_review/
 │                           03_final/directed_network.tsv + network_summary.json + narrative
@@ -166,7 +167,7 @@ only.
 run_*.py            CLI entry points (thin wrappers, one per agent + pipeline)
 input/              example DEG list + experiment background YAML
 examples/tpj_test100/  minimal 100-gene example input
-main/agents/        agent sources (InputParse / BioTheme / GenePrioritizer / Mechanism / Traceviz)
+main/agents/        agent sources (BioTheme / GenePrioritizer / Mechanism / Traceviz)
 main/go_graph/      GO ontology graph builder + go-basic.obo
 main/go_enrich/     GO/KEGG enrichment adapters
 main/utils/         shared genome/reference resolvers

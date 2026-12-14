@@ -90,11 +90,11 @@
 
 | Purpose | New layout (current) | Legacy numbered layout | Flat legacy name | Files read |
 |---|---|---|---|---|
-| `evidence` | `BioTheme_Agent/4_Evidence_map` | `GenePrioritizer_Agent/2_Evidence_map` | `evidence_agent` | `final_mapping.json`★, `genes_with_planteome_annotations.json`★, `theme_gene_pairs.json` (theme confidence) |
+| `evidence` | `BioTheme_Agent/5_Evidence_map` | `BioTheme_Agent/4_Evidence_map` / `GenePrioritizer_Agent/2_Evidence_map` | `evidence_agent` | `final_mapping.json`★, `genes_with_planteome_annotations.json`★, `theme_gene_pairs.json` (theme confidence) |
 | `ppi` | `GenePrioritizer_Agent/1_Gene_PPI` | `GenePrioritizer_Agent/3_Gene_PPI` | `evidence_agent/ppi_api` | `theme_*/ppi_edges.tsv` (glob scan) |
 | `rank` | `GenePrioritizer_Agent/2_Gene_evidence` | `GenePrioritizer_Agent/4_Gene_evidence` | `geneprioritizer_agent` | `gene_rank.json`★ |
 | `rank_csv` | `GenePrioritizer_Agent/3_Gene_Rank` | `GenePrioritizer_Agent/5_Gene_Rank` | `gene_rank_agent` | `stage2_final_ranking.csv` (RRA ranks) |
-| `themes` | `BioTheme_Agent/2_Themebuild` | — | `thememiner_agent` | `Thememiner.json`★ |
+| `themes` | `BioTheme_Agent/3_Themebuild` | `BioTheme_Agent/2_Themebuild` | `thememiner_agent` | `Thememiner.json`★ |
 
 ★ = required (missing ones are listed individually as `FileNotFoundError`); plus `--background` (YAML/plain text, **required and non-empty**;
 `parse_background()` extracts six keyword categories: phenotype / trait / treatment / comparison / biological_context /

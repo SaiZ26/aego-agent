@@ -64,10 +64,10 @@ LLM and which from statistics" instead of blending the two into the same visual 
 
 | Upstream agent (step) | Output files | Traceviz usage |
 |---|---|---|
-| BioTheme/1_Enrich | `gokegg/go_{nonsig,highlighted,sig}_terms.json`, `rescue_filter/go_sig_merged.json`, `gokegg/kegg_{sig,nonsig}_terms.json` | Builds the GO/KEGG term statistics index (p-values/term_size/genes) → aggregated node details + each gene's most significant term |
-| BioTheme/2_Themebuild | `Thememiner.json` (**the sole authority for GO term aggregation counts**), `01_term_table.csv`, `03_module_themes.csv` | Theme nodes / GO aggregation / KEGG anchoring, term membership and rescued flags, theme Chinese/English names and rationale |
-| BioTheme/3_Gene_annotate | `GeneProfiler.json` (Function/Family/Domains/Subcellular/GO/KEGG) | Gene node evidence tooltips + LLM gene prompt input |
-| BioTheme/4_Evidence_map | `final_mapping.json`, `theme_gene_pairs.json` | gene↔theme provenance pairs (→ gene_theme edges and confidence), theme member gene tables |
+| BioTheme/2_Enrich | `gokegg/go_{nonsig,highlighted,sig}_terms.json`, `rescue_filter/go_sig_merged.json`, `gokegg/kegg_{sig,nonsig}_terms.json` | Builds the GO/KEGG term statistics index (p-values/term_size/genes) → aggregated node details + each gene's most significant term |
+| BioTheme/3_Themebuild | `Thememiner.json` (**the sole authority for GO term aggregation counts**), `01_term_table.csv`, `03_module_themes.csv` | Theme nodes / GO aggregation / KEGG anchoring, term membership and rescued flags, theme Chinese/English names and rationale |
+| BioTheme/4_Gene_annotate | `GeneProfiler.json` (Function/Family/Domains/Subcellular/GO/KEGG) | Gene node evidence tooltips + LLM gene prompt input |
+| BioTheme/5_Evidence_map | `final_mapping.json`, `theme_gene_pairs.json` | gene↔theme provenance pairs (→ gene_theme edges and confidence), theme member gene tables |
 | GenePrioritizer/1_Gene_PPI | `all_themes/all_themes_ppi_edges.json` (**optional**, empty when missing) | Per-gene Top-8 partners → PPI_support tooltip (the network is still built when missing) |
 | GenePrioritizer/2_Gene_evidence | `gene_rank.json` (ranking[]/fusion_weights/theme_weights), `deterministic/theme_scores.json` | **The network skeleton's starting point**: ranked genes + three components + theme weights |
 
